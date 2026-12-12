@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import decimal
 import json
 import random
 from decimal import Decimal
@@ -13,6 +14,7 @@ from core.money import (
     FloatMoneyError,
     MoneyError,
     MoneyParseError,
+    MoneyTypeError,
     RoundingPolicy,
     add,
     format_indian,
@@ -133,10 +135,18 @@ def test_error_messages_do_not_echo_input() -> None:
     assert "SECRET" not in str(info.value)
 
 
-@pytest.mark.parametrize("bad", [1.5, 0.0, True, False, None, b"1", [1], 1 + 2j])
-def test_to_decimal_rejects_non_money_types(bad: object) -> None:
+@pytest.mark.parametrize("bad", [1.5, 0.0, True, False])
+def test_to_decimal_rejects_float_and_bool(bad: object) -> None:
     with pytest.raises(FloatMoneyError):
         to_decimal(bad)
+
+
+@pytest.mark.parametrize("bad", [None, b"1", [1], 1 + 2j, D(1).__class__])
+def test_to_decimal_rejects_other_types(bad: object) -> None:
+    with pytest.raises(MoneyTypeError) as info:
+        to_decimal(bad)
+    assert not isinstance(info.value, FloatMoneyError)  # accurate error class
+    assert isinstance(info.value, TypeError)
 
 
 def test_float_rejected_everywhere() -> None:
@@ -244,11 +254,10 @@ def test_rounding_policy_is_required_keyword() -> None:
 def test_json_round_trip_exact_for_generated_values() -> None:
     rng = random.Random(7)
     for _ in range(3000):
-        digits = rng.randint(1, 28)
-        scale = rng.randint(0, 12)
-        sign = rng.choice([1, -1])
-        unscaled = rng.randrange(10**digits)
-        value = D(sign * unscaled).scaleb(-scale)
+        scale = rng.randint(0, money.MAX_PLACES)
+        digit_count = rng.randint(1, money.MAX_DIGITS + scale)
+        digits = tuple(rng.randrange(10) for _ in range(digit_count))
+        value = D((rng.choice([0, 1]), digits, -scale))  # exact construction, up to 42 digits
         if value.adjusted() >= money.MAX_DIGITS:
             continue
         text = to_json_str(value)
@@ -302,8 +311,14 @@ def test_format_indian(amount: str, expected: str) -> None:
 def test_format_indian_round_trips_through_parser() -> None:
     rng = random.Random(11)
     for _ in range(2000):
-        value = D(rng.randint(-(10**15), 10**15)).scaleb(-rng.randint(0, 4))
-        assert parse_amount(format_indian(value)) == value or value.is_zero()
+        scale = rng.randint(0, money.MAX_PLACES)
+        digits = tuple(rng.randrange(10) for _ in range(rng.randint(1, money.MAX_DIGITS + scale)))
+        value = D((rng.choice([0, 1]), digits, -scale))
+        if value.adjusted() >= money.MAX_DIGITS:
+            continue
+        text = format_indian(value)
+        assert parse_amount(text) == value or value.is_zero()
+        assert format_indian(parse_amount(text)) == text or value.is_zero()
 
 
 def test_money_module_has_no_float_calls_or_literals() -> None:
@@ -331,3 +346,105 @@ def test_hypothesis_properties_when_available() -> None:
         assert parse_amount(format_indian(value)) == value
 
     check()
+
+
+# ---- Regression and boundary tests added in the T-002 review/hardening pass ----
+
+MAX_WIDTH = (
+    "9" * money.MAX_DIGITS + "." + "9" * money.MAX_PLACES
+)  # 42 digits, the widest legal amount
+
+
+@pytest.mark.parametrize(
+    "template", ["{}", "-{}", "({})", "\u2212{}", "\u20b9-{}", "-\u20b9{}", "+{}"]
+)
+def test_widest_amount_survives_every_sign_form_exactly(template: str) -> None:
+    # Regression: unary minus used the 28-digit ambient context and silently rounded negatives.
+    text = template.format(MAX_WIDTH)
+    negative = "-" in text or "\u2212" in text or "(" in text
+    expected = ("-" if negative else "") + MAX_WIDTH
+    assert to_json_str(parse_amount(text)) == expected
+
+
+def test_29_digit_negative_is_not_rounded() -> None:
+    text = "-12345678901234567890123456789.123456"
+    assert to_json_str(parse_amount(text)) == text
+
+
+@pytest.mark.parametrize("prec", [1, 5, 28, 100])
+def test_results_do_not_depend_on_ambient_decimal_context(prec: int) -> None:
+    with decimal.localcontext() as ctx:
+        ctx.prec = prec
+        ctx.rounding = decimal.ROUND_DOWN
+        ctx.traps[decimal.Inexact] = False
+        assert to_json_str(parse_amount("-" + MAX_WIDTH)) == "-" + MAX_WIDTH
+        assert to_json_str(parse_amount("(123,456,789.12)")) == "-123456789.12"
+        assert to_json_str(add(D("123456789.12"), D("0.01"))) == "123456789.13"
+        assert to_json_str(subtract(D("0.01"), D("123456789.12"))) == "-123456789.11"
+        assert to_json_str(total([D("1.5")] * 3)) == "4.5"
+        rounded = quantize_amount(D("123456.785"), places=2, policy=RoundingPolicy.HALF_UP)
+        assert to_json_str(rounded) == "123456.79"
+        assert format_indian(D("-" + MAX_WIDTH)) == format_indian(parse_amount("-" + MAX_WIDTH))
+        assert from_json_str("-" + MAX_WIDTH) == D("-" + MAX_WIDTH)
+
+
+@pytest.mark.parametrize(
+    "text", ["Rs..5", "Rs .5", "INR.5", "inr .5", "\u20b9.5", "(Rs ..5)", "-Rs .5"]
+)
+def test_currency_symbol_before_bare_decimal_point_is_refused(text: str) -> None:
+    with pytest.raises(MoneyParseError):
+        parse_amount(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [(".5", "0.5"), ("Rs.5", "5"), ("Rs.5.50", "5.50"), ("Rs. 0.5", "0.5"), ("Rs.0.50", "0.50")],
+)
+def test_unambiguous_decimal_forms_still_parse(text: str, expected: str) -> None:
+    assert to_json_str(parse_amount(text)) == expected
+
+
+@pytest.mark.parametrize("text", ["0,123", "00,000", "007,123", "0,00,000", "01,234", "00,00,000"])
+def test_grouped_numbers_cannot_start_with_zero(text: str) -> None:
+    with pytest.raises(MoneyParseError):
+        parse_amount(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["999", "1,000", "999,999", "1,000,000", "10,00,000", "99,99,999", "1,00,00,000"]
+)
+def test_grouping_boundaries_accepted(text: str) -> None:
+    assert parse_amount(text) == D(text.replace(",", ""))
+
+
+def test_digit_scale_and_length_boundaries() -> None:
+    assert to_json_str(parse_amount("9" * 30)) == "9" * 30
+    assert to_json_str(parse_amount("0." + "1" * 12)) == "0." + "1" * 12
+    with pytest.raises(MoneyParseError):
+        parse_amount("1" + "0" * 30)  # 31 integer digits
+    with pytest.raises(MoneyParseError):
+        parse_amount("0." + "1" * 13)  # 13 places
+    assert parse_amount("0" * 63 + "1") == D(1)  # exactly 64 characters
+    with pytest.raises(MoneyParseError):
+        parse_amount("0" * 64 + "1")  # 65 characters
+    with pytest.raises(MoneyParseError):
+        parse_amount(" " * 3 + "1" * 70)
+
+
+def test_quantize_does_not_exceed_bounds_silently() -> None:
+    # Rounding 30 nines up carries into a 31st digit: must be an explicit error, not wrong output.
+    with pytest.raises(MoneyError):
+        quantize_amount(D("9" * 30 + ".5"), places=0, policy=RoundingPolicy.HALF_UP)
+
+
+def test_subtract_and_add_to_zero_give_unsigned_zero() -> None:
+    result = subtract(D("1.10"), D("1.10"))
+    assert result.is_zero() and not result.is_signed()
+    assert to_json_str(result) == "0.00"
+
+
+def test_from_json_str_rejects_non_canonical_and_bounds() -> None:
+    for bad in ["00", "-00", "1.", ".5", "1.2.3", "9" * 31, "0." + "1" * 13, "1\n", "\n1"]:
+        with pytest.raises(MoneyParseError):
+            from_json_str(bad)
+    assert from_json_str("-0") == D(0) and not from_json_str("-0").is_signed()

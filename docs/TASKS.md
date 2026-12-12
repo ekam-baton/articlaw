@@ -6,13 +6,18 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 
 **Claiming rule.** An agent may start a task only if its status is `READY` and every dependency is `MERGED`. The owner or architect sets `CLAIMED` with the agent name and branch before work starts. A claimed task is closed to other agents (MS §15.3). Only the claim holder edits its row, and only in the last commit of its PR (MS §16, ledger-file rule).
 
+**Status notes (verified against GitHub, 12 Dec 2026).**
+- T-000 stays `READY`: the documentation PR (#1) and `.gitignore` hardening are merged, but D-017 (licence decision) and the repository-settings record (O-10: no branch protection or ruleset on `main` yet) are still owner actions. T-001 was started on the strength of the merged docs; T-000 is not fully closed.
+- T-001 `MERGED` (PR #2); CI green on `main`.
+- T-002 `MERGED` (PR #4). It is R3 and has **not** been independently reviewed; the owner is arranging a ChatGPT review. A follow-up hardening PR fixes defects found in a self-review (see docs/agent_handoff/T-002.md). Do not record T-002 as independently approved until the review is in the repo.
+
 **Risk tiers:** R1 docs/tooling; R2 normal; R3 money, audit, policy, export gate, LLM gateway, Telegram auth, secrets (needs a second-AI diff review). **Optional** tasks never block other tasks.
 
 | ID | Title | Task status | Maturity | Risk | Depends on | Agent / branch |
 |---|---|---|---|---|---|---|
 | T-000 | Repository audit, baseline docs and safety hardening | READY | PLANNED | R1 | none | — |
 | T-001 | Project skeleton, quality tooling and CI | MERGED | TESTED | R2 | T-000 | Claude / task/T-001-skeleton |
-| T-002 | Decimal money module | IN_REVIEW | TESTED | R3 | T-001 | Claude / task/T-002-decimal-money |
+| T-002 | Decimal money module | MERGED | TESTED (independent R3 review pending) | R3 | T-001 | Claude / task/T-002-decimal-money (PR #4); hardening: task/T-002-hardening-and-doc-sync |
 | T-003 | Job state machine | BACKLOG | PLANNED | R2 | T-001 | — |
 | T-004 | Audit log with hash chain | BACKLOG | PLANNED | R3 | T-001 | — |
 | T-005 | Sensitivity classes and policy gate | BACKLOG | PLANNED | R3 | T-004 | — |

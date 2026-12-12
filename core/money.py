@@ -26,6 +26,7 @@ __all__ = [
     "FloatMoneyError",
     "MoneyError",
     "MoneyParseError",
+    "MoneyTypeError",
     "RoundingPolicy",
     "add",
     "format_indian",
@@ -52,8 +53,12 @@ class MoneyParseError(MoneyError, ValueError):
     """Text could not be read as an amount."""
 
 
-class FloatMoneyError(MoneyError, TypeError):
-    """A float (or other unsupported numeric type) was passed where money is required."""
+class MoneyTypeError(MoneyError, TypeError):
+    """A value of an unsupported type was passed where money is required."""
+
+
+class FloatMoneyError(MoneyTypeError):
+    """A float or bool was passed where money is required."""
 
 
 class RoundingPolicy(Enum):
@@ -83,10 +88,12 @@ _ROUNDING = decimal.Context(
     traps=[decimal.InvalidOperation, decimal.DivisionByZero, decimal.Overflow],
 )
 
-_NUMBER = r"(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})*,\d{3})(?:\.\d+)?|\.\d+"
+# Ungrouped digits, Western grouping (1,234,567) or Indian grouping (12,34,567). The first
+# group of a grouped number may not start with 0 ("0,123" and "007,123" are malformed).
+_NUMBER = r"(?:\d+|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d?(?:,\d{2})*,\d{3})(?:\.\d+)?|\.\d+"
 _AMOUNT_RE = re.compile(
     r"(?P<open>\()?\s*(?P<s1>[+\-−])?\s*"
-    r"(?:(?:₹|rs\.?|inr)\s*)?"
+    r"(?P<sym>(?:₹|rs\.?|inr)\s*)?"
     r"(?P<s2>[+\-−])?\s*(?P<num>" + _NUMBER + r")\s*(?P<close>\))?",
     re.IGNORECASE | re.ASCII,
 )
@@ -119,22 +126,23 @@ def to_decimal(value: object) -> Decimal:
         return _check(Decimal(value))
     if isinstance(value, str):
         return parse_amount(value)
-    raise FloatMoneyError(f"unsupported type for money: {type(value).__name__}")
+    raise MoneyTypeError(f"unsupported type for money: {type(value).__name__}")
 
 
 def parse_amount(text: str) -> Decimal:
     """Parse a money string exactly (no rounding). Blank input is an error.
 
     Accepted: plain digits, Western (1,234,567.89) and Indian (12,34,567.89) grouping,
-    optional leading ``Rs``/``Rs.``/``INR``/rupee symbol, a leading sign (``-``, ``+``,
-    or Unicode minus) before or after the symbol, and parentheses for negatives.
+    optional leading ``Rs``/``Rs.``/``INR``/rupee symbol (refused before a bare ``.5``),
+    a leading sign (``-``, ``+``, or Unicode minus) before or after the symbol, and
+    parentheses for negatives. A grouped number may not start with 0 (``0,123``).
     Rejected: malformed grouping, exponents, NaN/Infinity, Dr/Cr suffixes, European decimal
     commas, a sign combined with parentheses, and anything over 64 characters.
     """
     if isinstance(text, float):
         raise FloatMoneyError("float values are not accepted for money; use str, int or Decimal")
     if not isinstance(text, str):
-        raise FloatMoneyError(f"expected str, got {type(text).__name__}")
+        raise MoneyTypeError(f"expected str, got {type(text).__name__}")
     stripped = text.strip()
     if not stripped:
         raise MoneyParseError("blank amount")
@@ -149,10 +157,14 @@ def parse_amount(text: str) -> Decimal:
         raise MoneyParseError("unbalanced parentheses in amount")
     if len(signs) > 1 or (signs and paren_open):
         raise MoneyParseError("ambiguous sign in amount")
+    if match["sym"] and match["num"].startswith("."):
+        # "Rs .5" / "Rs..5" / "INR.5": refuse to guess between 0.5 and a typo for 5.
+        raise MoneyParseError("ambiguous currency symbol before a decimal point")
     negative = bool(paren_open) or (bool(signs) and signs[0] in ("-", "−"))
-    value = Decimal(match["num"].replace(",", ""))
+    value = Decimal(match["num"].replace(",", ""))  # exact: construction ignores the context
     try:
-        return _check(-value if negative else value)
+        # copy_negate is exact; unary minus would round to the ambient context precision.
+        return _check(value.copy_negate() if negative else value)
     except MoneyError as exc:
         raise MoneyParseError(str(exc)) from None
 
@@ -199,7 +211,7 @@ def _need_decimal(value: object) -> Decimal:
     if isinstance(value, (bool, float)):
         raise FloatMoneyError("float values are not accepted for money; use str, int or Decimal")
     if not isinstance(value, Decimal):
-        raise FloatMoneyError(f"expected Decimal, got {type(value).__name__}")
+        raise MoneyTypeError(f"expected Decimal, got {type(value).__name__}")
     return _check(value)
 
 
@@ -222,7 +234,7 @@ def to_json_str(amount: Decimal) -> str:
 def from_json_str(text: str) -> Decimal:
     """Strict inverse of ``to_json_str``. Only canonical ``-?digits[.digits]`` is accepted."""
     if not isinstance(text, str):
-        raise FloatMoneyError(f"expected str, got {type(text).__name__}")
+        raise MoneyTypeError(f"expected str, got {type(text).__name__}")
     if len(text) > _MAX_INPUT_CHARS or _CANONICAL_RE.fullmatch(text) is None:
         raise MoneyParseError("not a canonical money string")
     try:
