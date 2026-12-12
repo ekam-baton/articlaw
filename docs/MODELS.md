@@ -1,6 +1,6 @@
 # Dependency, model and runtime register
 
-Every dependency, model and external runtime used or evaluated is recorded here before adoption: name, version, licence, source, hash, role, optional or core, and who approved it. Licence text must be read, not assumed. Entries below are **candidates, not adopted**, and nothing here has been installed or tested (12 Dec 2026).
+Every dependency, model and external runtime used or evaluated is recorded here before adoption: name, version, licence, source, hash, role, optional or core, and who approved it. Licence text must be read, not assumed. Entries marked "Adopted" are in use; all other entries are **candidates, not adopted**, and nothing else here has been installed or tested (12 Dec 2026).
 
 | Item | Kind | Role | Optional? | Licence (as reported; verify) | Pinned version / hash | Status |
 |---|---|---|---|---|---|---|
@@ -13,5 +13,10 @@ Every dependency, model and external runtime used or evaluated is recorded here 
 | Ghostscript, PyMuPDF | Libraries | PDF rendering/compression | — | AGPL-related concerns flagged in the v3.0 review | — | Avoid unless licence reviewed; keep behind interfaces (U1). |
 | openpyxl (or similar) | Python package | Excel writing | Core | To verify | not pinned | Candidate for T-014. |
 | Telegram client library | Python package | Bot intake | Optional | To verify (licences differ between libraries) | not pinned | Candidate for T-016. |
+| pytest | Dev dependency | Test runner | Dev only | MIT (to verify at release) | `==9.1.1` (hash lock pending) | Adopted in T-001. |
+| mypy | Dev dependency | Type checking of `core/` (strict) | Dev only | MIT (to verify at release) | `==2.3.1` (hash lock pending) | Adopted in T-001. |
+| ruff | Dev dependency | Lint and format | Dev only | MIT (to verify at release) | `==0.16.9` (hash lock pending) | Adopted in T-001. |
+| setuptools | Build backend | Builds the `articlaw` package | Build only | MIT (to verify at release) | `>=68` (floor, not an exact pin) | Adopted in T-001. |
+| actions/checkout, actions/setup-python | GitHub Actions | CI | CI only | MIT (to verify) | tags `v4`, `v5` (not commit SHAs) | Adopted in T-001; pin to SHAs when network allows. |
 
 Rules: pin exact versions and (for models/runtimes) SHA-256; record where each came from; no auto-updates; note any licence condition that affects internal use, distribution or a future product.

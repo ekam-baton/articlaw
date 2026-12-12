@@ -43,3 +43,17 @@ See `LICENSE` (currently The Unlicense; the owner is reviewing this choice, see 
 ## Disclaimer
 
 This is an engineering project, not legal or professional advice. Professional outputs remain the responsibility of the qualified professional who signs them.
+
+## Development
+
+Requires Python 3.11 or newer.
+
+```
+python -m pip install -e ".[dev]"
+ruff check . && ruff format --check .
+mypy
+pytest
+python scripts/secret_scan.py
+```
+
+See `AGENTS.md` for the rules every contributor and coding agent follows.

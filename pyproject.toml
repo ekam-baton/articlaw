@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "articlaw"
+version = "0.0.1"
+description = "Local-first automation harness for a Chartered Accountant's office in India."
+readme = "README.md"
+# Minimum Python chosen deliberately (D-T001-1): 3.11 gives tomllib, ExceptionGroup and
+# stable typing features. Windows machines are not yet validated (T-020); raise or lower
+# only with a recorded decision.
+requires-python = ">=3.11"
+# Base package has NO runtime dependencies yet. Add one only with a licence check and a
+# docs/MODELS.md entry (AGENTS.md rule 13).
+dependencies = []
+
+[project.optional-dependencies]
+# Exact pins (see docs/MODELS.md). Lockfile approach: exact == pins here for T-001;
+# hash-locked requirements (pip-compile --generate-hashes) are a follow-up once network
+# access allows generating them.
+dev = [
+  "pytest==9.1.1",
+  "mypy==2.3.1",
+  "ruff==0.16.9",
+]
+
+[tool.setuptools.packages.find]
+# Flat layout (MS 4.2). Add tools*, utilities*, bot* when those packages exist.
+# Never name a source folder "lib" (ignored by the .gitignore template).
+include = ["core*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "scripts"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["core"]
