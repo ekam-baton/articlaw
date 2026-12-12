@@ -1,0 +1,789 @@
+# ARTICLAW — Implementation Task Guide
+
+**Version 2.0 | 12 December 2026 | Smartphone-first | Free tools | Synthetic data only**
+
+This guide turns Master Specification v3.1 (docs/MASTER_SPECIFICATION.md, cited as "MS §n") into small, sequential tasks. It replaces Task Guide v1.0. Task status lives in docs/TASKS.md; this guide holds the full scope, acceptance criteria, tests and security requirements.
+
+## 1. Working method
+
+- The repository already exists (public, `ekam-baton/articlaw`). Nothing in this guide is implemented yet; every task below is PLANNED until its handoff record and PROJECT_STATUS.md say otherwise.
+- Use synthetic data only. Never paste client documents, client details, secrets, bot tokens, API keys or local configuration into GitHub or any AI chat.
+- Work in order. A task starts only when its dependencies are MERGED. Do not skip acceptance criteria.
+- One agent implements one task on one branch (`task/T-0xx-short-name`). The owner merges. The roles, risk tiers, review protocol and token-saving rules are in MS §15 and AGENTS.md; they are not repeated here.
+- **OCRia (T-011) and BitNet.cpp (T-018) are optional.** Skipping either must not block any other task, and the base application, its tests and digital-PDF processing must work without them.
+
+## 2. Standard task template
+
+Each task below has: Objective, Scope, Dependencies, Acceptance criteria, Tests, Security requirements. Every task additionally ends with a handoff record (docs/agent_handoff/TEMPLATE.md).
+
+## 3. Definition of done for every task
+
+Small, reviewable diff. Tests pass in CI. No secrets or client data. Docs and handoff updated. Errors are explicit. Review and export gates cannot be bypassed. Limitations stated. Feature maturity is never overstated: mark a feature PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED or PRODUCTION-VALIDATED (MS §0) and only as the evidence supports.
+
+## 4. Dependency overview
+
+| Task | Title | Depends on | Optional | Risk |
+|---|---|---|---|---|
+| T-000 | Repository audit, baseline docs and safety hardening | none | no | R1 |
+| T-001 | Project skeleton, quality tooling and CI | T-000 | no | R2 |
+| T-002 | Decimal money module | T-001 | no | R3 |
+| T-003 | Job state machine | T-001 | no | R2 |
+| T-004 | Audit log with hash chain | T-001 | no | R3 |
+| T-005 | Sensitivity classes and policy gate | T-004 | no | R3 |
+| T-006 | SQLite job store, migrations and dummy job | T-003, T-004, T-005 | no | R2 |
+| T-007 | Synthetic bank statement fixture generator | T-002 | no | R2 |
+| T-008 | Document ingestion and workspace safety | T-004, T-006 | no | R3 |
+| T-009 | Native PDF text extraction and page routing | T-008, T-007 | no | R2 |
+| T-010 | OCR abstraction layer | T-009 | no | R2 |
+| T-011 | OCRia-nano-1.5 / LiteParse adapter (OPTIONAL) | T-010 | yes | R2 |
+| T-012 | Bank statement deterministic parser | T-007, T-009, T-010, T-002 | no | R2 |
+| T-013 | Bank statement verification | T-012 | no | R3 |
+| T-014 | Review interface and Excel export | T-013, T-006, T-004 | no | R3 |
+| T-015 | Golden tests and fault injection harness | T-014, T-007 | no | R2 |
+| T-016 | Telegram intake (optional interface) | T-014, T-008 | no | R3 |
+| T-017 | Provider-independent LLM gateway | T-005, T-004 | no | R3 |
+| T-018 | BitNet.cpp provider (OPTIONAL) | T-017 | yes | R3 |
+| T-019 | Model-assisted structure identification for unknown layouts | T-017, T-012, T-013 | no | R3 |
+| T-020 | Windows validation, backup/restore and W1 shadow-mode readiness | T-014, T-015 | no | R2 |
+| T-021 | Invoice workflow (W5) | T-020, T-017 | no | R3 |
+| T-022 | GST workflow (W6) | T-021 | no | R3 |
+| T-023 | Net worth certificate (W3) | T-022 | no | R3 |
+| T-024 | Annual reports (W2) | T-023 | no | R3 |
+| T-025 | Project report and CMA data (W4) | T-024 | no | R3 |
+| T-026 | Trademark screening (W7) | T-025 | no | R2 |
+| T-027 | Multi-currency amount formatter (U3) | T-002 | no | R3 |
+| T-028 | Live currency converter (U2) | T-027 | no | R2 |
+| T-029 | PDF compressor (U1) | T-001 | no | R2 |
+| T-030 | Compliance due-date calendar | T-025 | no | R2 |
+| T-031 | Operational hardening and licence audit | T-020 | no | R2 |
+
+Parallel work is allowed only when two tasks' file sets are disjoint and the owner records both claims. Example: T-016 (`bot/`) and T-017 (`core/llm/`). Sequential is the default because free usage limits and one reviewer make parallel work rarely worth it.
+
+## 5. Phase 0 - Safe start
+
+### T-000 — Repository audit, baseline docs and safety hardening
+**Risk tier:** R1 | **Depends on:** none | **Spec:** MS §0, §15.7, §19 (O-01, O-10)
+
+**Objective.** Turn the existing public repository (LICENSE, .gitignore, README stub, one commit) into a verified safe baseline and land this documentation set.
+
+**Scope.**
+- Review and merge the documentation PR (README, AGENTS.md, CLAUDE.md, GEMINI.md, PROJECT_STATUS.md, CHANGELOG.md, docs/*).
+- Append the hardening block to `.gitignore` (workspace/, data/, private/, runtimes/, *.sqlite, *.sqlite3, *.db, .env.* except .env.example, *.gguf, *.onnx, *.safetensors, model caches). Keep the existing template lines. Do NOT add a blanket `*.pdf` or `*.xlsx` ignore: synthetic fixtures must be committable.
+- Note template traps: `lib/` is ignored (do not name a source folder `lib`); `*.manifest` and `*.spec` are ignored (name manifests `*.manifest.json`).
+- Owner decides the licence deliberately (O-01): keep The Unlicense knowingly, or replace it. Record the outcome as D-017 in docs/DECISIONS.md.
+- Owner checks repository settings (O-10): pull requests required, branch protection or ruleset on `main`, secret scanning and push protection enabled. Record what was and was not available.
+- Confirm the single existing commit contains no secrets or client data.
+
+**Acceptance criteria.**
+- The documentation PR is merged by the owner after reviewing the full diff.
+- `.gitignore` ignores every item listed above while still allowing synthetic PDF/XLSX fixtures.
+- D-017 (licence) is marked ACCEPTED with the owner's choice, or explicitly deferred with a reason.
+- PROJECT_STATUS.md records which repository protections are on, off or unavailable.
+- `git ls-files` shows only intended files.
+
+**Tests.**
+- Manual checklist (no code). Verify ignore rules with `git check-ignore -v` on sample paths such as `workspace/a`, `x.sqlite3`, `.env.local`, `m.gguf`, and confirm `.env.example` and `tests/fixtures/a.pdf` are NOT ignored.
+
+**Security requirements.**
+- No secrets, tokens or client data anywhere in the PR.
+- No agent merges; the owner merges.
+
+### T-001 — Project skeleton, quality tooling and CI
+**Risk tier:** R2 | **Depends on:** T-000 | **Spec:** MS §4.2, §4.3, §13, §14
+
+**Objective.** Create the smallest installable Python package, quality tooling and CI so every later task has a safety net.
+
+**Scope.**
+- `pyproject.toml` with the `articlaw` package (flat layout per MS §4.2), pinned dev dependencies, and a documented lockfile approach. Choose the minimum Python version deliberately (3.11 or newer unless the Windows machines require otherwise) and record it.
+- ruff (lint and format), mypy on `core/`, pytest. Empty `tests/unit`, `tests/integration`, `tests/golden`.
+- GitHub Actions workflow: lint, type check, tests, secret scanning. Least-privilege `permissions`. A second job named `core-without-optional-deps` that installs only the base package and runs the suite.
+- An import-boundary test enforcing MS §4.3 (core never imports tools/UI/bot; no module outside `core/ocr/adapters` or `core/llm/providers` imports an adapter).
+- `.env.example` with placeholder names only. Optional pre-commit config.
+- No bank-statement code, no AI/cloud calls, no unused frameworks.
+
+**Acceptance criteria.**
+- A clean checkout installs dev dependencies and runs the smoke test locally and in CI.
+- CI fails if lint, types, tests or the secret scan fail.
+- The import-boundary test passes and fails on a deliberately bad import (tested once, then reverted).
+- No dependency beyond the minimum; each is justified in the handoff and listed in docs/MODELS.md.
+
+**Tests.**
+- Smoke test; import-boundary test; CI green on a fresh clone.
+
+**Security requirements.**
+- CI permissions are read-only unless a step needs more.
+- Third-party actions pinned at least to a version tag; record the choice.
+- No network calls in tests.
+
+## 6. Phase 1 - Foundation
+
+### T-002 — Decimal money module
+**Risk tier:** R3 | **Depends on:** T-001 | **Spec:** MS §11
+
+**Objective.** Provide the only sanctioned way to parse, compute, round, serialise and format money.
+
+**Scope.**
+- `core/money.py`: parse amounts from strings (commas including Indian grouping, currency symbols, parentheses as negatives, blanks, invalid values) into `Decimal`; reject `float` input with a clear error.
+- Named rounding policies (default stated explicitly); helpers for add/subtract/sum that never touch float.
+- Serialisation to and from JSON strings with no precision loss.
+- Indian lakh/crore digit-grouping formatter (amount-to-words belongs to T-027).
+
+**Acceptance criteria.**
+- Positive, negative, zero, blank, invalid, parenthesised and symbol-prefixed inputs behave as documented.
+- Any float argument raises; a static test finds no `float(` or float literal arithmetic in the module.
+- Round-trip through JSON string is exact for generated values.
+- Rounding policy is explicit in every function that rounds.
+
+**Tests.**
+- Unit tests for each input class and rounding mode; property-based tests (Hypothesis, optional dependency) for round trip and associativity of sums.
+
+**Security requirements.**
+- Error messages must not echo long input text.
+
+### T-003 — Job state machine
+**Risk tier:** R2 | **Depends on:** T-001 | **Spec:** MS §4.4
+
+**Objective.** Encode job states and legal transitions so illegal changes are impossible by construction.
+
+**Scope.**
+- `core/state_machine.py`: CREATED, INGESTED, EXTRACTED, VERIFIED, NEEDS_REVIEW, APPROVED, EXPORTED, FAILED, CANCELLED, SUPERSEDED with an explicit transition table.
+- `transition(job_state, target, reason, idempotency_key)`; FAILED requires a reason; bounded retry counter; terminal states have no outgoing transitions.
+- APPROVED is reachable only from NEEDS_REVIEW; EXPORTED only from APPROVED.
+
+**Acceptance criteria.**
+- Every legal transition passes; every other (from, to) pair is rejected, proven by an exhaustive matrix test.
+- Retries are bounded and counted; repeated identical requests are idempotent only with the same key.
+- Documented diagram or table in the module docstring matches the code (test compares).
+
+**Tests.**
+- Exhaustive matrix test; retry-limit test; interrupted-job path tests.
+
+**Security requirements.**
+- No shortcut path to APPROVED or EXPORTED; no override flag.
+
+### T-004 — Audit log with hash chain
+**Risk tier:** R3 | **Depends on:** T-001 | **Spec:** MS §4.5, §11
+
+**Objective.** Provide an append-only, tamper-evident audit trail that every later task writes to.
+
+**Scope.**
+- Event schema: actor, UTC timestamp, job ID, action, previous hash, optional override reason, object hashes. Allowlisted fields only.
+- Canonical serialisation (sorted keys, UTF-8), SHA-256 chain, `append()`, `verify_chain()`, head-hash export, verification at launch.
+- Storage: append-only JSON Lines file under the workspace with fsync on append, independent of the job database (task brief may revise).
+
+**Acceptance criteria.**
+- Editing, deleting a middle entry, or reordering entries is detected by `verify_chain()`.
+- Truncation of final entries is detected when compared with an externally stored head hash (documented limitation otherwise).
+- Events reject fields outside the allowlist and field names such as password or token.
+- The result of each verification is itself audited.
+
+**Tests.**
+- Tamper tests (edit, delete, reorder, truncate); canonicalisation stability test with fixed vectors; allowlist rejection test.
+
+**Security requirements.**
+- No document content, passwords, personal identifiers or secrets in any event.
+- Restrictive file permissions on creation where the OS allows.
+
+### T-005 — Sensitivity classes and policy gate
+**Risk tier:** R3 | **Depends on:** T-004 | **Spec:** MS §5, §6.4
+
+**Objective.** Enforce, before any provider call, where a job's data may go.
+
+**Scope.**
+- `core/policy.py`: PUBLIC, INTERNAL, CLIENT_CONFIDENTIAL; `decide_route(sensitivity, provider_locality, approval)` returning an auditable decision. Unknown values fail closed.
+- Approval object bound to (job, provider, SHA-256 of the exact redacted payload), with approver and timestamp; void if the payload hash changes.
+- Loopback resolution helper so a provider labelled LOCAL whose endpoint is not loopback is refused (D-013).
+- Redaction interface plus detectors for structured identifiers (PAN, Aadhaar, GSTIN, IFSC, email, phone). Names and free text are NOT detected and the preview must say so.
+- Every decision writes an audit event (T-004).
+
+**Acceptance criteria.**
+- Unauthorised cloud routing of CLIENT_CONFIDENTIAL data is denied by default and under every tested combination.
+- Approval for payload A cannot authorise payload B.
+- LOCAL label with a non-loopback host is refused at registration.
+- Decisions are audited without content.
+
+**Tests.**
+- Decision-table tests over every (sensitivity, locality, approval) combination; detector tests on synthetic identifiers; approval-binding tests.
+
+**Security requirements.**
+- Fail closed.
+- Heuristic redaction is documented as imperfect in code and UI text.
+
+### T-006 — SQLite job store, migrations and dummy job
+**Risk tier:** R2 | **Depends on:** T-003, T-004, T-005 | **Spec:** MS §4.4, §11
+
+**Objective.** Persist jobs and prove the foundation end to end with a dummy pipeline before any real parsing.
+
+**Scope.**
+- Versioned SQL migrations; job table; persisted state transitions using T-003; checkpoints; idempotency keys.
+- Minimal worker process running a dummy multi-stage job; cancellation; resume after interruption.
+- Audit events for transitions (T-004). No document content in the database beyond what later tasks explicitly add.
+
+**Acceptance criteria.**
+- A dummy job passes CREATED to EXPORTED through legal transitions; illegal attempts fail.
+- Killing the worker mid-job leaves a job that resumes or fails with a clear reason.
+- Migrations apply from an empty database and are idempotent.
+- The audit chain verifies after the run.
+
+**Tests.**
+- Integration tests on a temporary database; kill/resume test; migration test.
+
+**Security requirements.**
+- Database lives in the ignored workspace; parameterised SQL only.
+
+## 7. Phase 2 - Workflow W1 (bank statement to Excel)
+
+### T-007 — Synthetic bank statement fixture generator
+**Risk tier:** R2 | **Depends on:** T-002 | **Spec:** MS §10, §14
+
+**Objective.** Create the fixtures that all W1 tasks rely on, because no 'Synthetic Dataset 01' exists in the repository.
+
+**Scope.**
+- Seeded generator under `eval/` producing statement PDFs with a text layer in several fictional layouts, plus ground-truth JSON/XLSX.
+- Variants: rasterised image-only 'scanned' PDF (optional skew/noise), and a password-protected PDF.
+- Fictional bank names and obviously fake identifiers; every fixture visibly marked SYNTHETIC. No real bank logos or real-looking identifiers.
+- Commit only small outputs; keep the generator reproducible.
+
+**Acceptance criteria.**
+- Same seed gives identical ground truth and identical row content.
+- At least two layouts, each with digital and scanned variants, and one protected file.
+- Ground-truth balances are internally consistent (checked with Decimal).
+- A test fails if a fixture lacks the SYNTHETIC marker.
+
+**Tests.**
+- Determinism test; ground-truth consistency test; marker test.
+
+**Security requirements.**
+- Synthetic only. Reviewer confirms no identifier resembles a real account.
+
+### T-008 — Document ingestion and workspace safety
+**Risk tier:** R3 | **Depends on:** T-004, T-006 | **Spec:** MS §7.1, §5
+
+**Objective.** Accept a file into a job safely.
+
+**Scope.**
+- `core/ingest/`: SHA-256, magic-byte and extension check, size and page-count limits, safe filename normalisation, job workspace layout, copy-in with hash verification, CLIENT_CONFIDENTIAL classification.
+- Encrypted PDF detection and a per-job password interface held only in memory.
+- Audit events for ingestion (hash, size; no content, no filename if it could identify a client).
+
+**Acceptance criteria.**
+- Path traversal names, oversized files, zero-byte files, non-PDFs renamed .pdf and wrong passwords are rejected with explicit errors.
+- A scan of the database, logs and audit file after a password job finds no password.
+- Hashes match known vectors.
+
+**Tests.**
+- Security tests for each rejection; artefact scan for passwords; hash vectors.
+
+**Security requirements.**
+- No content or filenames in logs.
+- Treat PDFs as hostile input: limits enforced before parsing.
+
+### T-009 — Native PDF text extraction and page routing
+**Risk tier:** R2 | **Depends on:** T-008, T-007 | **Spec:** MS §7.2, §7.3, §13
+
+**Objective.** Extract text with coordinates from digital pages and decide which pages need OCR.
+
+**Scope.**
+- Choose the PDF library after a licence check (candidates in MS §13, O-07); record the decision in docs/MODELS.md and docs/DECISIONS.md.
+- Extract words with page number and bounding box; document the coordinate system and units.
+- Page classifier with configurable thresholds and recorded reasons; persist a `PageDecision` per page.
+- No OCR in this task.
+
+**Acceptance criteria.**
+- Digital synthetic pages route NATIVE; image-only pages route OCR; a page with garbled glyph mapping routes OCR or UNUSABLE.
+- Decisions are deterministic and boxes lie inside page bounds.
+- Parsing runs under page-count and time limits.
+
+**Tests.**
+- Golden tests over T-007 fixtures; threshold boundary tests.
+
+**Security requirements.**
+- Library version pinned; parser treated as an attack surface (limits, worker process, no script execution).
+
+### T-010 — OCR abstraction layer
+**Risk tier:** R2 | **Depends on:** T-009 | **Spec:** MS §7.4 to §7.6
+
+**Objective.** Define how OCR plugs in, so any engine is optional and swappable.
+
+**Scope.**
+- `core/ocr/`: `OcrEngine` protocol, `OcrPageResult` models, availability states, registry with lazy loading, `NullOcrEngine`, a `FakeOcrEngine` that returns ground truth for synthetic scans.
+- Route OCR pages to the engine; map failures per MS §7.4; store provenance with origin OCR, engine ID and version.
+- No real OCR dependency.
+
+**Acceptance criteria.**
+- With no engine installed, a job containing a scanned page ends FAILED (or NEEDS_REVIEW with a BLOCKER) with a clear reason and install hint; digital jobs are unaffected.
+- With the fake engine, every OCR-derived value carries engine ID, version and a box.
+- Importing `core` never imports an adapter (import-boundary test).
+- No partial output is possible.
+
+**Tests.**
+- No-engine, fake-engine, timeout and malformed-result tests; import-boundary test.
+
+**Security requirements.**
+- OCR output is untrusted text; no execution or interpretation as instructions.
+
+### T-011 — OCRia-nano-1.5 / LiteParse adapter (OPTIONAL)
+**Risk tier:** R2 | **Depends on:** T-010 | **Spec:** MS §8, §19 (O-02, O-12)
+
+**Objective.** Add OCRia-nano-1.5 through LiteParse as one optional OCR engine, after verifying the real upstream interface. Never a prerequisite for any other task.
+
+**Scope.**
+- Step 1, separate PR: write docs/integrations/ocria-liteparse.md (MS §8.8): pinned LiteParse and model versions, install commands, the API or CLI actually observed (names, signatures, JSON schema), licence text and reading, size on disk. Do not code against names in MS §8.2 until confirmed.
+- Step 2: `core/ocr/adapters/liteparse_ocria.py`; optional extra `articlaw[ocria]` pinned exactly; explicit backend selection and a check that the effective backend matches; JSON output only.
+- Run recognition in a worker subprocess with page batches, timeout and memory ceiling.
+- An explicit install command that shows the licence notice, asks for confirmation and writes an audit event with version and hashes. No download at startup, import or first use.
+- Manual benchmark script for pages per second and peak memory on the target laptop.
+
+**Acceptance criteria.**
+- Verification doc exists and is reviewed before adapter code merges.
+- Base install and the `core-without-optional-deps` CI job pass with the extra absent.
+- Contract tests with a fake LiteParse pass in CI; `requires_ocria` tests pass on a machine that has it.
+- Parsing works with the network blocked; starting the app never touches the network.
+- A backend mismatch raises an error rather than returning results.
+- No weights or model cache are tracked by Git; versions and hashes are in docs/MODELS.md.
+- WINDOWS-VALIDATED is claimed only after a run on the Windows laptop.
+
+**Tests.**
+- Contract tests with fakes; failure tests (not installed, model missing, timeout, crash, malformed JSON, empty result); offline test; no-download-at-startup test; optional integration tests on synthetic scans.
+
+**Security requirements.**
+- No shell invocation.
+- Licence acknowledged by the owner before first use.
+- Treat output as untrusted data.
+- Confidence is advisory only.
+
+### T-012 — Bank statement deterministic parser
+**Risk tier:** R2 | **Depends on:** T-007, T-009, T-010, T-002 | **Spec:** MS §10 steps 3 to 6
+
+**Objective.** Parse statements for known layouts without any AI.
+
+**Scope.**
+- `tools/bank_statement.py` with a template registry for the synthetic layouts: column boundaries, date formats (explicit, never guessed), debit/credit handling, multi-line narration, reference extraction.
+- Amounts parsed via the money module from source text only.
+- A `SourceRef` (MS §7.5) for every date, narration, reference, debit, credit and balance value.
+- Unknown layouts return `UNKNOWN_LAYOUT`; no guessing.
+
+**Acceptance criteria.**
+- Baseline fixtures parse to rows identical to ground truth.
+- Every value has provenance, including OCR-origin values via the fake engine.
+- An unrecognised layout fails explicitly and creates no rows.
+
+**Tests.**
+- Golden tests per layout; provenance completeness test; unknown-layout test.
+
+**Security requirements.**
+- Narration text is untrusted: never evaluated, never used as a path or command.
+
+### T-013 — Bank statement verification
+**Risk tier:** R3 | **Depends on:** T-012 | **Spec:** MS §10 step 7, §11
+
+**Objective.** Prove extracted rows are internally consistent, deterministically.
+
+**Scope.**
+- Rules: opening + credits - debits = closing; recomputed running balance row by row; date range and order; duplicate rows; debit and credit both set; missing pages by page continuity; multi-file continuity where inputs allow.
+- Findings with severity (BLOCKER, WARNING, INFO), an `overridable` flag per rule (D-016), and references to rows and source pages.
+- A broken balance chain on an OCR-origin page is a non-overridable BLOCKER.
+
+**Acceptance criteria.**
+- Altered digit, removed row, duplicated row, swapped debit/credit, altered balance and malformed date are each detected.
+- All arithmetic is Decimal.
+- Findings are reproducible and carry rule versions.
+
+**Tests.**
+- Fault-injection tests for each fault; clean-statement tests (no false positives); property tests on the identity.
+
+**Security requirements.**
+- No override path exists for non-overridable rules.
+
+### T-014 — Review interface and Excel export
+**Risk tier:** R3 | **Depends on:** T-013, T-006, T-004 | **Spec:** MS §10 steps 8 to 11, §12
+
+**Objective.** Let a human review every row beside its evidence and export only when everything is resolved.
+
+**Scope.**
+- Minimal Streamlit dashboard bound to localhost: job list; review screen with source preview and highlighted boxes beside rows; flagged rows pinned first; per-row review state; exception resolution (typed reason for overridable BLOCKERs); keyboard-friendly actions.
+- OCR-origin values flagged and requiring confirmation against the image.
+- Export gate: refuse while any row is unreviewed or any BLOCKER is unresolved.
+- Excel writer: six columns (date, narration, reference, debit, credit, balance), atomic write (temp file, verify, rename), manifest with hashes and versions.
+- Narration text written as plain strings; cells beginning with `=`, `+`, `-` or `@` must never become formulas.
+
+**Acceptance criteria.**
+- Export is impossible with an unreviewed row or unresolved BLOCKER.
+- The workbook for baseline fixtures matches the ground-truth workbook with no extra columns.
+- A simulated crash during export leaves no partial file.
+- The dashboard binds to 127.0.0.1 only (tested).
+- Audit events cover review actions, overrides and export.
+
+**Tests.**
+- Export-gate tests; atomic-write crash test; formula-injection test; localhost-binding test; dashboard logic tests without a browser.
+
+**Security requirements.**
+- No content in logs.
+- Overrides require a typed reason and an audit entry.
+
+### T-015 — Golden tests and fault injection harness
+**Risk tier:** R2 | **Depends on:** T-014, T-007 | **Spec:** MS §10 acceptance gate, §14
+
+**Objective.** Make accuracy a measured, repeatable property and grow the evaluation set toward the W1 gate.
+
+**Scope.**
+- `eval/run_eval.py`, `eval/fault_injection.py`, a golden runner and metrics (rows matched, exceptions raised).
+- CI runs the evaluation on synthetic data for every PR.
+- Adding a fixture requires only a PDF and a ground-truth file. Track fixture count toward 30 across at least five layouts in PROJECT_STATUS.md.
+- Private real or redacted-real evaluation runs locally from an ignored folder, never in CI or Git.
+
+**Acceptance criteria.**
+- Baseline output matches ground truth; every deliberately injected defect is detected.
+- Evaluation is deterministic and runs in CI.
+- The ignored private-evaluation path exists and is documented.
+
+**Tests.**
+- The harness is itself tested: a deliberately undetected fault makes the run fail.
+
+**Security requirements.**
+- No private data in CI artefacts or logs.
+
+### T-016 — Telegram intake (optional interface)
+**Risk tier:** R3 | **Depends on:** T-014, T-008 | **Spec:** MS §12
+
+**Objective.** Allow owner-only file intake through Telegram into the same local pipeline.
+
+**Scope.**
+- `bot/telegram_bot.py`: numeric owner user ID allowlist from configuration; reject others with a minimal security log; download via the ingestion module; create a job; reply with job ID and status.
+- Token from the environment; one configuration per machine; revocation steps documented. Optional auto-delete after pickup (off by default).
+- Library choice with a licence check (record in docs/MODELS.md).
+- The bot refuses to start if the owner ID is not configured.
+
+**Acceptance criteria.**
+- Unauthorised users create no job; the rejection is minimally logged.
+- An accepted upload creates a local job and never approves or exports.
+- Neither the token nor document content appears in logs (tested).
+- Network access is mocked in tests.
+
+**Tests.**
+- Authorisation tests; token and content log scan; fail-closed start test.
+
+**Security requirements.**
+- Telegram is not an encrypted vault; this is stated in the bot's help text.
+
+## 8. Phase 3 - Models (optional components)
+
+### T-017 — Provider-independent LLM gateway
+**Risk tier:** R3 | **Depends on:** T-005, T-004 | **Spec:** MS §6, §5
+
+**Objective.** Implement the gateway so models can be swapped without touching workflows, with local-first routing.
+
+**Scope.**
+- `core/llm/`: types, `LlmProvider` protocol, registry, error taxonomy, capability detection, structured-output validation (strict Pydantic, one repair attempt), timeouts, bounded retries, audit events.
+- Providers: `fake`, and `openai_compatible` with probed (not assumed) capabilities. Native adapters only when needed.
+- Policy integration (T-005) and the approval record API with redacted preview rendering; UI wiring may follow.
+- API keys by environment-variable name only; redacted in reprs, logs and audit.
+- A shared provider contract test suite.
+
+**Acceptance criteria.**
+- Confidential data to a REMOTE provider is denied without a valid approval; a changed payload voids it.
+- No fallback crosses the local/cloud boundary; a failure returns a typed error.
+- The OpenAI-compatible adapter passes the contract suite against a local mock HTTP server.
+- Keys never appear in logs, audit events or exception text (tested).
+- A prompt-injection fixture cannot change routing, policy or tool access.
+
+**Tests.**
+- Contract suite; routing-table tests; timeout and retry tests; key-leak scan; injection fixtures.
+
+**Security requirements.**
+- Fail closed on unknown provider or sensitivity.
+- No tool use by models.
+
+### T-018 — BitNet.cpp provider (OPTIONAL)
+**Risk tier:** R3 | **Depends on:** T-017 | **Spec:** MS §9, §19 (O-04 to O-06)
+
+**Objective.** Add Microsoft BitNet.cpp as one optional local inference provider, after verifying what the pinned runtime really offers. Never a prerequisite.
+
+**Scope.**
+- Step 1, separate PR: docs/integrations/bitnet-cpp.md recording the pinned commit, Windows toolchain result (O-06), what interface exists (loopback server and/or CLI), whether output is constrained, model licence and hash, and the chosen option under MS §9.3.
+- Step 2: `core/llm/providers/bitnet_cpp.py`, runtime manager (hash verification, health checks, supervision, process-tree kill), written install runbook under docs/runbooks. No vendored runtime, no submodule, no weights in the repository.
+- Benchmark script `eval/bakeoff.py` (synthetic data) and a recorded report from the target laptop.
+- Provider is disabled by default and enabled only by explicit configuration.
+
+**Acceptance criteria.**
+- Spike document merged and reviewed before adapter code.
+- Contract suite passes against a fake child process in CI; core CI is green without the runtime.
+- Non-loopback binding is refused; a hash mismatch refuses to load; a timeout kills the whole process tree (tested with the fake).
+- Benchmark results exist for the 8 GB laptop; the owner decides whether the §9.6 gates are met. Failing them keeps the provider disabled.
+- WINDOWS-VALIDATED only after running on the Windows laptop.
+
+**Tests.**
+- Fake-child-process contract tests; health-check tests; hash, timeout, malformed-output and loopback tests; optional `requires_bitnet` integration tests.
+
+**Security requirements.**
+- No `shell=True`; scrubbed environment; no elevation; pinned supply chain; never an authority for money, balances, GST, trademark or approvals.
+
+### T-019 — Model-assisted structure identification for unknown layouts
+**Risk tier:** R3 | **Depends on:** T-017, T-012, T-013 | **Spec:** MS §10 steps 4 and 5, §6.5
+
+**Objective.** Let an optional model propose table structure for unknown layouts without trusting it.
+
+**Scope.**
+- Versioned prompt templates and a strict `LayoutProposal` schema (column boundaries and header roles by position).
+- Parse using the proposal; compare with any deterministic parse; mismatch raises an exception row/finding.
+- Feature off or provider unavailable results in the normal `UNKNOWN_LAYOUT` failure.
+
+**Acceptance criteria.**
+- No numeric value is ever taken from model output.
+- Prompt-injection text in synthetic narration cannot alter the proposal handling or any gate.
+- Works with the fake provider in CI; disabled state behaves exactly as before.
+
+**Tests.**
+- Fake-provider tests; injection fixtures; disagreement tests.
+
+**Security requirements.**
+- Document text is delimited as data inside prompts; outputs validated before use.
+
+## 9. Phase 2/3 close - Windows validation and shadow mode
+
+### T-020 — Windows validation, backup/restore and W1 shadow-mode readiness
+**Risk tier:** R2 | **Depends on:** T-014, T-015 | **Spec:** MS §5, §10, §11, §17
+
+**Objective.** Prove the W1 pipeline on the real Windows machines and prepare the two-week shadow run. Requires the laptop.
+
+**Scope.**
+- Documented Windows install; launch-time warning when device encryption cannot be confirmed.
+- Backup and restore procedure and a restore test on a separate location; external storage of the audit head hash.
+- docs/SOPs/W1 and docs/runbook.md; shadow-mode log template (time saved, corrections, exceptions).
+- Run the private evaluation locally. Update maturity labels honestly (WINDOWS-VALIDATED only where run).
+- Before real client data: owner completes the pilot checklist, including the repository-visibility decision.
+
+**Acceptance criteria.**
+- A clean install works on each Windows machine.
+- A restore test succeeds and is recorded.
+- Shadow-mode instructions and metrics sheet exist; two-week run can begin.
+
+**Tests.**
+- Manual validation checklist recorded in a handoff file; automated checks where possible.
+
+**Security requirements.**
+- No client data in the repository, issues or coding chats at any step.
+
+## 10. Phase 4 - W5 and W6
+
+### T-021 — Invoice workflow (W5)
+**Risk tier:** R3 | **Depends on:** T-020, T-017 | **Spec:** MS §3 (W5)
+
+**Objective.** Extract and verify invoice fields in batches, reusing the W1 pipeline, review and export gate. Start only after W1 is proven in shadow mode.
+
+**Scope.**
+- Detailed scope is written by the architect at phase start. Expected: extraction (native, OCR, optional model-assisted layout), GSTIN format and checksum validation, duplicate detection, vendor matching, taxable value + tax = total, place-of-supply and tax-split flags, review and export.
+
+**Acceptance criteria.**
+- Golden and fault-injection tests pass; every row reviewed before export; provenance complete.
+
+**Tests.**
+- Golden, fault-injection, property tests for GSTIN and totals.
+
+**Security requirements.**
+- Same as W1; invoices are CLIENT_CONFIDENTIAL.
+
+### T-022 — GST workflow (W6)
+**Risk tier:** R3 | **Depends on:** T-021 | **Spec:** MS §3 (W6)
+
+**Objective.** Prepare structured inputs and reconcile books, GSTR-1, GSTR-3B and GSTR-2B against the purchase register.
+
+**Scope.**
+- Detailed scope written at phase start; versioned rule packs with effective dates; verify the target utility's current schema at that time.
+
+**Acceptance criteria.**
+- Reconciliation findings reproducible; schema validation passes; review and export gates complete.
+
+**Tests.**
+- Golden cases, fault injection, schema validation tests.
+
+**Security requirements.**
+- No hard-coded rates or due dates; sources and dates recorded.
+
+## 11. Phase 5 - W3, W2, W4
+
+### T-023 — Net worth certificate (W3)
+**Risk tier:** R3 | **Depends on:** T-022 | **Spec:** MS §3 (W3)
+**Epic.** Detailed scope is written by the architect when the phase starts; do not pre-implement.
+
+**Objective.** Draft from documented schedules with source references and a template manifest.
+
+**Scope.**
+- Detail at phase start.
+
+**Acceptance criteria.**
+- DRAFT watermark; signature and UDIN fields human-controlled; template versions recorded.
+
+**Tests.**
+- Template and schedule tests.
+
+**Security requirements.**
+- No automatic signing or UDIN.
+
+### T-024 — Annual reports (W2)
+**Risk tier:** R3 | **Depends on:** T-023 | **Spec:** MS §3 (W2)
+**Epic.** Detailed scope is written by the architect when the phase starts; do not pre-implement.
+
+**Objective.** Populate versioned templates with checks.
+
+**Scope.**
+- Detail at phase start.
+
+**Acceptance criteria.**
+- Balance sheet and retained-earnings checks; comparatives tied to approved sources.
+
+**Tests.**
+- Template, mapping and reconciliation tests.
+
+**Security requirements.**
+- Drafts remain DRAFT until a human approves.
+
+### T-025 — Project report and CMA data (W4)
+**Risk tier:** R3 | **Depends on:** T-024 | **Spec:** MS §3 (W4)
+**Epic.** Detailed scope is written by the architect when the phase starts; do not pre-implement.
+
+**Objective.** Deterministic schedules with cited sources.
+
+**Scope.**
+- Detail at phase start.
+
+**Acceptance criteria.**
+- Formulas verified; sensitivity scenarios; web facts cited with URL and date.
+
+**Tests.**
+- Formula and scenario tests.
+
+**Security requirements.**
+- Cite sources; label assumptions.
+
+## 12. Phase 6 - W7, utilities, calendar
+
+### T-026 — Trademark screening (W7)
+**Risk tier:** R2 | **Depends on:** T-025 | **Spec:** MS §3 (W7)
+**Epic.** Detailed scope is written by the architect when the phase starts; do not pre-implement.
+
+**Objective.** Variants, possible classes and sourced queries.
+
+**Scope.**
+- Detail at phase start.
+
+**Acceptance criteria.**
+- Every result labelled preliminary, never legal clearance; query, source and date recorded.
+
+**Tests.**
+- Variant generator tests.
+
+**Security requirements.**
+- No claim of legal clearance.
+
+### T-027 — Multi-currency amount formatter (U3)
+**Risk tier:** R3 | **Depends on:** T-002 | **Spec:** MS §3 (U3)
+**Epic.** Detailed scope is written by the architect when the phase starts; do not pre-implement.
+
+**Objective.** Deterministic amount formatting.
+
+**Scope.**
+- Detail at phase start; may be pulled earlier because it depends only on T-002.
+
+**Acceptance criteria.**
+- Property-tested grouping, decimals and words.
+
+**Tests.**
+- Property tests.
+
+**Security requirements.**
+- Decimal only.
+
+### T-028 — Live currency converter (U2)
+**Risk tier:** R2 | **Depends on:** T-027 | **Spec:** MS §3 (U2)
+**Epic.** Detailed scope is written by the architect when the phase starts; do not pre-implement.
+
+**Objective.** Rates with source, cache and manual override.
+
+**Scope.**
+- Detail at phase start.
+
+**Acceptance criteria.**
+- Rate source and timestamp always shown; stale and overridden rates marked.
+
+**Tests.**
+- Cache and staleness tests with mocked network.
+
+**Security requirements.**
+- Network only for rates; no client data sent.
+
+### T-029 — PDF compressor (U1)
+**Risk tier:** R2 | **Depends on:** T-001 | **Spec:** MS §3 (U1), §13
+**Epic.** Detailed scope is written by the architect when the phase starts; do not pre-implement.
+
+**Objective.** Compress PDFs through an isolated backend.
+
+**Scope.**
+- Detail at phase start; licence check first.
+
+**Acceptance criteria.**
+- Preset and fallback behaviours tested; licence recorded.
+
+**Tests.**
+- Backend interface tests.
+
+**Security requirements.**
+- Backend licence reviewed before adoption.
+
+### T-030 — Compliance due-date calendar
+**Risk tier:** R2 | **Depends on:** T-025 | **Spec:** MS §3
+**Epic.** Detailed scope is written by the architect when the phase starts; do not pre-implement.
+
+**Objective.** Calendar module after the seven workflows; a small prototype may come earlier if architecture allows.
+
+**Scope.**
+- Detail at phase start.
+
+**Acceptance criteria.**
+- Rules carry effective dates and verified sources.
+
+**Tests.**
+- Rule-pack tests.
+
+**Security requirements.**
+- Sources recorded.
+
+## 13. Phase 7 - Operational hardening
+
+### T-031 — Operational hardening and licence audit
+**Risk tier:** R2 | **Depends on:** T-020 | **Spec:** MS §17
+**Epic.** Detailed scope is written by the architect when the phase starts; do not pre-implement.
+
+**Objective.** Prepare for sustained internal use.
+
+**Scope.**
+- Detail at phase start.
+
+**Acceptance criteria.**
+- Dependencies and models licence-audited; restore test repeated; pilot checklist signed off.
+
+**Tests.**
+- Security and performance suites.
+
+**Security requirements.**
+- Review repository history and visibility before any pilot.
+
+## 14. First prompts
+
+**T-000 is mainly an owner and architect task** (review, licence decision, settings). The first agent task is T-001.
+
+Short brief for T-001 (give the agent this plus AGENTS.md, nothing else):
+
+```
+Task T-001: project skeleton, quality tooling and CI.
+Read AGENTS.md and docs/TASKS.md entry T-001, and docs/IMPLEMENTATION_TASK_GUIDE.md section T-001.
+Repository: ekam-baton/articlaw only. Branch: task/T-001-skeleton.
+Allowed files: pyproject.toml, articlaw/, tests/, .github/workflows/, .env.example, .pre-commit-config.yaml.
+Do not implement features, call AI or cloud APIs, or add data, secrets or databases.
+Keep the diff small. Run the tests. Write docs/agent_handoff/T-001.md from the template.
+Do not merge. Report: files changed, tests run and results, assumptions, limitations.
+```
+
+The reusable brief template is docs/agent_handoff/TASK_BRIEF_TEMPLATE.md.
+
+*End of guide. Update through reviewed pull requests.*
