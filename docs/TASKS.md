@@ -1,0 +1,210 @@
+# Task backlog
+
+Canonical, prioritised backlog. Full scope, tests and security requirements for each task are in docs/IMPLEMENTATION_TASK_GUIDE.md (same IDs). Specification references use "MS §n" (docs/MASTER_SPECIFICATION.md). If the headline criteria here and the guide ever differ, the guide wins; change both in the same PR.
+
+**Task status** values: `BACKLOG` (not yet specified for hand-off), `READY` (criteria and context pack written), `CLAIMED` (one agent and branch recorded), `IN_REVIEW`, `MERGED`, `REJECTED`. **Feature maturity** values: PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED (MS §0).
+
+**Claiming rule.** An agent may start a task only if its status is `READY` and every dependency is `MERGED`. The owner or architect sets `CLAIMED` with the agent name and branch before work starts. A claimed task is closed to other agents (MS §15.3). Only the claim holder edits its row, and only in the last commit of its PR (MS §16, ledger-file rule).
+
+**Risk tiers:** R1 docs/tooling; R2 normal; R3 money, audit, policy, export gate, LLM gateway, Telegram auth, secrets (needs a second-AI diff review). **Optional** tasks never block other tasks.
+
+| ID | Title | Task status | Maturity | Risk | Depends on | Agent / branch |
+|---|---|---|---|---|---|---|
+| T-000 | Repository audit, baseline docs and safety hardening | READY | PLANNED | R1 | none | — |
+| T-001 | Project skeleton, quality tooling and CI | READY | PLANNED | R2 | T-000 | — |
+| T-002 | Decimal money module | BACKLOG | PLANNED | R3 | T-001 | — |
+| T-003 | Job state machine | BACKLOG | PLANNED | R2 | T-001 | — |
+| T-004 | Audit log with hash chain | BACKLOG | PLANNED | R3 | T-001 | — |
+| T-005 | Sensitivity classes and policy gate | BACKLOG | PLANNED | R3 | T-004 | — |
+| T-006 | SQLite job store, migrations and dummy job | BACKLOG | PLANNED | R2 | T-003, T-004, T-005 | — |
+| T-007 | Synthetic bank statement fixture generator | BACKLOG | PLANNED | R2 | T-002 | — |
+| T-008 | Document ingestion and workspace safety | BACKLOG | PLANNED | R3 | T-004, T-006 | — |
+| T-009 | Native PDF text extraction and page routing | BACKLOG | PLANNED | R2 | T-008, T-007 | — |
+| T-010 | OCR abstraction layer | BACKLOG | PLANNED | R2 | T-009 | — |
+| T-011 | OCRia-nano-1.5 / LiteParse adapter (OPTIONAL) | BACKLOG | PLANNED | R2 | T-010 | — |
+| T-012 | Bank statement deterministic parser | BACKLOG | PLANNED | R2 | T-007, T-009, T-010, T-002 | — |
+| T-013 | Bank statement verification | BACKLOG | PLANNED | R3 | T-012 | — |
+| T-014 | Review interface and Excel export | BACKLOG | PLANNED | R3 | T-013, T-006, T-004 | — |
+| T-015 | Golden tests and fault injection harness | BACKLOG | PLANNED | R2 | T-014, T-007 | — |
+| T-016 | Telegram intake (optional interface) | BACKLOG | PLANNED | R3 | T-014, T-008 | — |
+| T-017 | Provider-independent LLM gateway | BACKLOG | PLANNED | R3 | T-005, T-004 | — |
+| T-018 | BitNet.cpp provider (OPTIONAL) | BACKLOG | PLANNED | R3 | T-017 | — |
+| T-019 | Model-assisted structure identification for unknown layouts | BACKLOG | PLANNED | R3 | T-017, T-012, T-013 | — |
+| T-020 | Windows validation, backup/restore and W1 shadow-mode readiness | BACKLOG | PLANNED | R2 | T-014, T-015 | — |
+| T-021 | Invoice workflow (W5) | BACKLOG | PLANNED | R3 | T-020, T-017 | — |
+| T-022 | GST workflow (W6) | BACKLOG | PLANNED | R3 | T-021 | — |
+| T-023 | Net worth certificate (W3) | BACKLOG | PLANNED | R3 | T-022 | — |
+| T-024 | Annual reports (W2) | BACKLOG | PLANNED | R3 | T-023 | — |
+| T-025 | Project report and CMA data (W4) | BACKLOG | PLANNED | R3 | T-024 | — |
+| T-026 | Trademark screening (W7) | BACKLOG | PLANNED | R2 | T-025 | — |
+| T-027 | Multi-currency amount formatter (U3) | BACKLOG | PLANNED | R3 | T-002 | — |
+| T-028 | Live currency converter (U2) | BACKLOG | PLANNED | R2 | T-027 | — |
+| T-029 | PDF compressor (U1) | BACKLOG | PLANNED | R2 | T-001 | — |
+| T-030 | Compliance due-date calendar | BACKLOG | PLANNED | R2 | T-025 | — |
+| T-031 | Operational hardening and licence audit | BACKLOG | PLANNED | R2 | T-020 | — |
+
+## Headline acceptance criteria
+
+### Phase 0 - Safe start
+
+**T-000 Repository audit, baseline docs and safety hardening** (Spec: MS §0, §15.7, §19 (O-01, O-10))
+- Docs PR reviewed and merged by owner
+- Licence decision recorded
+- .gitignore hardened; repo settings checked
+
+**T-001 Project skeleton, quality tooling and CI** (Spec: MS §4.2, §4.3, §13, §14)
+- Clean checkout installs and passes smoke test locally and in CI
+- CI runs lint, types, tests, secret scan
+
+### Phase 1 - Foundation
+
+**T-002 Decimal money module** (Spec: MS §11)
+- Decimal-only parsing, arithmetic, serialisation
+- float rejected
+- Indian digit grouping
+
+**T-003 Job state machine** (Spec: MS §4.4)
+- Only legal transitions succeed
+- Exhaustive invalid-transition matrix tested
+
+**T-004 Audit log with hash chain** (Spec: MS §4.5, §11)
+- Tamper detection for edit, delete, reorder
+- Head hash exportable
+- No content in events
+
+**T-005 Sensitivity classes and policy gate** (Spec: MS §5, §6.4)
+- Cloud denied for CLIENT_CONFIDENTIAL by default
+- Approval bound to payload hash
+- LOCAL label must be loopback
+
+**T-006 SQLite job store, migrations and dummy job** (Spec: MS §4.4, §11)
+- Dummy job completes legal path
+- Interrupted job resumes or fails clearly
+- Audit verifies afterwards
+
+### Phase 2 - Workflow W1 (bank statement to Excel)
+
+**T-007 Synthetic bank statement fixture generator** (Spec: MS §10, §14)
+- Deterministic synthetic PDFs plus ground truth
+- Digital, scanned-image and password-protected variants
+
+**T-008 Document ingestion and workspace safety** (Spec: MS §7.1, §5)
+- Hash, validate, store safely
+- Passwords never persisted
+- Path traversal blocked
+
+**T-009 Native PDF text extraction and page routing** (Spec: MS §7.2, §7.3, §13)
+- Words and boxes from text layers
+- Per-page NATIVE/OCR/UNUSABLE decision with reasons
+
+**T-010 OCR abstraction layer** (Spec: MS §7.4 to §7.6)
+- OcrEngine protocol, registry, null and fake engines
+- Scanned page with no engine fails explicitly
+
+**T-011 OCRia-nano-1.5 / LiteParse adapter (OPTIONAL)** (Spec: MS §8, §19 (O-02, O-12))
+- Verification doc merged first
+- Optional extra; core CI green without it
+- No download at startup
+
+**T-012 Bank statement deterministic parser** (Spec: MS §10 steps 3 to 6)
+- Rows equal ground truth for synthetic layouts
+- Provenance on every value
+- Unknown layout fails clearly
+
+**T-013 Bank statement verification** (Spec: MS §10 step 7, §11)
+- Balance identities and running-balance checks
+- Each injected fault detected
+
+**T-014 Review interface and Excel export** (Spec: MS §10 steps 8 to 11, §12)
+- Every row reviewed before export
+- Six columns only
+- No partial or unreviewed export
+
+**T-015 Golden tests and fault injection harness** (Spec: MS §10 acceptance gate, §14)
+- Repeatable evaluation on every PR
+- 100% of injected faults detected
+- Fixtures grow toward the gate
+
+**T-016 Telegram intake (optional interface)** (Spec: MS §12)
+- Only the owner's ID can create jobs
+- Upload never approves or exports
+
+### Phase 3 - Models (optional components)
+
+**T-017 Provider-independent LLM gateway** (Spec: MS §6, §5)
+- One gateway, policy before every call
+- No silent local-to-cloud move
+- Contract suite for every provider
+
+**T-018 BitNet.cpp provider (OPTIONAL)** (Spec: MS §9, §19 (O-04 to O-06))
+- Spike document first
+- Optional, disabled by default
+- Loopback only; hashes verified; timeouts kill the process tree
+
+**T-019 Model-assisted structure identification for unknown layouts** (Spec: MS §10 steps 4 and 5, §6.5)
+- Model proposes structure only
+- Python parses all numbers
+- Disagreement becomes an exception
+
+### Phase 2/3 close - Windows validation and shadow mode
+
+**T-020 Windows validation, backup/restore and W1 shadow-mode readiness** (Spec: MS §5, §10, §11, §17)
+- Clean install on both machines
+- Restore test passes
+- Shadow-mode process ready
+
+### Phase 4 - W5 and W6
+
+**T-021 Invoice workflow (W5)** (Spec: MS §3 (W5))
+- Batch invoices to reviewed Excel
+- GSTIN, totals, duplicate checks
+
+**T-022 GST workflow (W6)** (Spec: MS §3 (W6))
+- Reconciliation with evidence
+- Schema validation against current utility
+
+### Phase 5 - W3, W2, W4
+
+**T-023 Net worth certificate (W3)** (Spec: MS §3 (W3))
+- DRAFT only
+- Human-only signature and UDIN
+
+**T-024 Annual reports (W2)** (Spec: MS §3 (W2))
+- Schedule III mapping
+- Prior-year sources approved
+
+**T-025 Project report and CMA data (W4)** (Spec: MS §3 (W4))
+- Assumptions separate from facts
+- DSCR, current ratio, TOL/TNW
+
+### Phase 6 - W7, utilities, calendar
+
+**T-026 Trademark screening (W7)** (Spec: MS §3 (W7))
+- Preliminary screening only
+
+**T-027 Multi-currency amount formatter (U3)** (Spec: MS §3 (U3))
+- Lakh/crore grouping, amount-to-words
+
+**T-028 Live currency converter (U2)** (Spec: MS §3 (U2))
+- Timestamped rates
+- Stale and override marked
+
+**T-029 PDF compressor (U1)** (Spec: MS §3 (U1), §13)
+- Presets with lossless fallback
+- Licence-safe backend behind an interface
+
+**T-030 Compliance due-date calendar** (Spec: MS §3)
+- Versioned rules with effective dates
+
+### Phase 7 - Operational hardening
+
+**T-031 Operational hardening and licence audit** (Spec: MS §17)
+- Licence audit
+- Performance and security tests
+- Pilot checklist
+
+## Sequencing notes
+- T-011 and T-018 each begin with a verification document merged in its own PR, before adapter code.
+- T-016 and T-017 touch disjoint files and may run in parallel only with two recorded claims and owner approval.
+- T-020 needs the Windows laptop. T-021 onward waits for W1 to pass shadow mode.
+- T-027 (amount formatter) depends only on T-002 and may be pulled earlier if useful.

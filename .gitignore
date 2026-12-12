@@ -221,3 +221,33 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# ---- Articlaw hardening (append; keep the template above) ----
+# Private working areas
+/workspace/
+/data/
+/private/
+/runtimes/
+/exports/
+eval/private/
+# Databases
+*.sqlite
+*.sqlite3
+*.db
+# Secrets and local configuration (keep the example file)
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+config/local*.toml
+# Model weights, caches and external runtimes (never commit)
+*.gguf
+*.onnx
+*.safetensors
+/models/
+.cache/
+# NOTE: do not ignore *.pdf or *.xlsx globally; synthetic fixtures must be committable.
+# NOTE: the template ignores lib/, *.manifest and *.spec. Do not name a source folder lib;
+# name manifests *.manifest.json.
