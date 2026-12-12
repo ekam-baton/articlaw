@@ -11,7 +11,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | ID | Title | Task status | Maturity | Risk | Depends on | Agent / branch |
 |---|---|---|---|---|---|---|
 | T-000 | Repository audit, baseline docs and safety hardening | READY | PLANNED | R1 | none | — |
-| T-001 | Project skeleton, quality tooling and CI | READY | PLANNED | R2 | T-000 | — |
+| T-001 | Project skeleton, quality tooling and CI | IN_REVIEW | TESTED (locally) | R2 | T-000 | Claude / task/T-001-skeleton |
 | T-002 | Decimal money module | BACKLOG | PLANNED | R3 | T-001 | — |
 | T-003 | Job state machine | BACKLOG | PLANNED | R2 | T-001 | — |
 | T-004 | Audit log with hash chain | BACKLOG | PLANNED | R3 | T-001 | — |
