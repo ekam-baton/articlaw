@@ -18,5 +18,6 @@ Every dependency, model and external runtime used or evaluated is recorded here 
 | ruff | Dev dependency | Lint and format | Dev only | MIT (to verify at release) | `==0.16.9` (hash lock pending) | Adopted in T-001. |
 | setuptools | Build backend | Builds the `articlaw` package | Build only | MIT (to verify at release) | `>=68` (floor, not an exact pin) | Adopted in T-001. |
 | actions/checkout, actions/setup-python | GitHub Actions | CI | CI only | MIT (to verify) | tags `v4`, `v5` (not commit SHAs) | Adopted in T-001; pin to SHAs when network allows. |
+| Hypothesis | Dev dependency (optional) | Property-based tests | Optional, dev only | MPL-2.0 (secondary source; verify) | not pinned, not installed | Candidate, NOT adopted. `tests/unit/test_money.py` skips its Hypothesis test when absent; seeded random property tests run instead. |
 
 Rules: pin exact versions and (for models/runtimes) SHA-256; record where each came from; no auto-updates; note any licence condition that affects internal use, distribution or a future product.
