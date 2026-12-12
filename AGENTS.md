@@ -35,4 +35,5 @@ Acceptance criteria met; tests added and passing; lint and type checks pass; no 
 Diff read in full; CI green; no secrets or data; acceptance criteria checked one by one; R3 tasks have an independent second-AI review; handoff present; status files updated; then the owner merges.
 
 ## Pointers
+Starting or resuming in a new session (any device or chat): docs/RESUME.md.
 Task order and criteria: docs/TASKS.md, docs/IMPLEMENTATION_TASK_GUIDE.md. Decisions: docs/DECISIONS.md. Current state: PROJECT_STATUS.md. Licences and pins: docs/MODELS.md.
