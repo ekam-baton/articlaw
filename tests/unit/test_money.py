@@ -122,10 +122,10 @@ def test_parse_invalid(text: str) -> None:
 
 
 def test_error_messages_do_not_echo_input() -> None:
-    secret = "ACCOUNT-9876-5432-SECRET-" + "x" * 80
+    probe = "ACCOUNT-9876-5432-SECRET-" + "x" * 80
     for call in (parse_amount, from_json_str, parse_optional_amount):
         with pytest.raises(MoneyError) as info:
-            call(secret)
+            call(probe)
         assert "SECRET" not in str(info.value)
         assert "9876" not in str(info.value)
     with pytest.raises(MoneyError) as info:
