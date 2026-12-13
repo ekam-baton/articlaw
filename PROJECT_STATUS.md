@@ -11,7 +11,7 @@
 |---|---|---|
 | Documentation set (spec v3.1, task guide v2.0, AGENTS.md, decisions, backlog, RESUME.md) | Merged (PRs #1, #3) | Owner merged |
 | Package skeleton, ruff, mypy, pytest, import-boundary test, secret-scan script, CI (T-001) | TESTED | PR #2 merged; CI green on `main`: quality jobs on Python 3.11 and 3.13 plus `core-without-optional-deps` |
-| Decimal money module `core/money.py` (T-002) | TESTED, **not independently reviewed** | 170 passed, 1 skipped locally on Python 3.13 (skip: optional Hypothesis not installed). R3 second-AI review (ChatGPT) pending; do not treat as approved |
+| Decimal money module `core/money.py` (T-002) | TESTED, **not independently reviewed** | 195 passed, 1 skipped locally on Python 3.13 (skip: optional Hypothesis not installed). R3 second-AI review (ChatGPT) pending; do not treat as approved |
 | Everything else in docs/TASKS.md | PLANNED | No code |
 | Anything on the Windows machines | Nothing WINDOWS-VALIDATED | T-020 |
 
