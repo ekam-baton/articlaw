@@ -701,16 +701,20 @@ def test_each_verification_is_itself_audited(tmp_path: Path) -> None:
     assert log.verify().entries == 4 and log.verify().ok
 
 
-def test_failed_verification_is_recorded_when_the_tail_is_intact(tmp_path: Path) -> None:
+def test_failed_verification_in_the_middle_is_not_recorded_and_nothing_is_appended(
+    tmp_path: Path,
+) -> None:
+    """Replaces the old 'recorded when the tail is intact' test: that behaviour extended a log
+    past damage, which the full-chain append rule forbids (T-004 review finding)."""
     log = make_log(tmp_path, 4)
     data = lines(log)
     data[1] = data[1].replace(b"job.step", b"job.xtep")
     write(log, data)
+    before = log.path.read_bytes()
     result = log.verify_and_record()
-    assert not result.ok and result.recorded
-    last = json.loads(lines(log)[-1])
-    assert last["action"] == "audit.verify" and last["outcome"] == "failed"
-    # the chain still fails at the same place; the record sits after the damage
+    assert not result.ok and not result.recorded
+    assert result.failure is VerifyFailure.HASH_MISMATCH and result.failed_at == 1
+    assert log.path.read_bytes() == before
     assert log.verify().failed_at == 1
 
 
@@ -753,3 +757,242 @@ def test_nothing_is_logged_or_printed_and_no_network_is_imported() -> None:
 def test_public_exports_exist() -> None:
     for name in audit.__all__:
         assert hasattr(audit, name), name
+
+
+# ------------------------------------------------------------ full-chain verification before append
+# Regression tests for the independent review finding: append used to check only the final entry,
+# so damage anywhere earlier did not stop new entries being added.
+
+EVENT = {"actor": "owner", "action": "job.created"}
+
+
+def refuse_and_assert_unchanged(log: AuditLog) -> None:
+    before = log.path.read_bytes()
+    with pytest.raises(AuditCorruptError, match="refusing to append"):
+        log.append(EVENT)
+    assert log.path.read_bytes() == before  # not one byte was added
+    assert log.path.stat().st_size == len(before)
+
+
+def test_corruption_of_the_first_entry_blocks_append_while_the_last_is_intact(
+    tmp_path: Path,
+) -> None:
+    log = make_log(tmp_path, 4)
+    data = lines(log)
+    data[0] = data[0].replace(b"job.step", b"job.xtep")
+    write(log, data)
+    assert log.verify().failed_at == 0
+    refuse_and_assert_unchanged(log)
+
+
+def test_corruption_of_a_middle_entry_blocks_append_while_the_last_is_intact(
+    tmp_path: Path,
+) -> None:
+    log = make_log(tmp_path, 6)
+    data = lines(log)
+    data[3] = data[3].replace(b"job.step", b"job.xtep")
+    write(log, data)
+    last_before = lines(log)[-1]
+    assert audit.verify_chain(log.path).failed_at == 3
+    # the final entry is byte-for-byte valid on its own; only the history before it is damaged
+    assert lines(log)[-1] == last_before
+    refuse_and_assert_unchanged(log)
+
+
+def test_a_broken_predecessor_hash_in_the_middle_blocks_append(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 5)
+    data = lines(log)
+    raw = json.loads(data[2])
+    raw["prev_hash"] = "f" * 64  # wrong link, but the entry is re-hashed so it is self-consistent
+    raw = rehash(raw, "f" * 64)
+    data[2] = as_line(raw)
+    write(log, data)
+    assert log.verify().failure is VerifyFailure.BROKEN_LINK
+    refuse_and_assert_unchanged(log)
+
+
+def test_a_wrong_genesis_link_blocks_append(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 3)
+    data = lines(log)
+    raw = rehash(json.loads(data[0]), "a" * 64)
+    data[0] = as_line(raw)
+    write(log, data)
+    assert log.verify().failure is VerifyFailure.BROKEN_LINK
+    refuse_and_assert_unchanged(log)
+
+
+def test_a_deleted_middle_entry_blocks_append(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 5)
+    data = lines(log)
+    del data[2]
+    write(log, data)
+    refuse_and_assert_unchanged(log)
+
+
+def test_reordered_entries_block_append(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 5)
+    data = lines(log)
+    data[1], data[2] = data[2], data[1]
+    write(log, data)
+    refuse_and_assert_unchanged(log)
+
+
+def test_a_malformed_or_non_canonical_middle_line_blocks_append(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    pretty = json.dumps(json.loads(lines(make_log(tmp_path / "src", 1))[0]), indent=1).encode()
+    for index, bad in enumerate((b"not json\n", b'{"seq": 1}\n', pretty + b"\n")):
+        (tmp_path / f"case{index}").mkdir()
+        log = make_log(tmp_path / f"case{index}", 3)
+        data = lines(log)
+        data[1] = bad
+        write(log, data)
+        refuse_and_assert_unchanged(log)
+
+
+def test_the_refusal_is_explicit_and_names_no_content(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 3)
+    data = lines(log)
+    data[1] = data[1].replace(b"job.step", b"job.xtep")
+    write(log, data)
+    with pytest.raises(AuditCorruptError) as info:
+        log.append(EVENT)
+    message = str(info.value)
+    assert "hash mismatch" in message and "entry 1" in message
+    assert "not repaired" in message
+    assert "job.xtep" not in message
+
+
+def test_a_failed_append_does_not_repair_or_reset_the_log(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 3)
+    data = lines(log)
+    data[1] = data[1].replace(b"job.step", b"job.xtep")
+    write(log, data)
+    before = log.path.read_bytes()
+    for _ in range(3):
+        with pytest.raises(AuditCorruptError):
+            log.append(EVENT)
+    assert log.path.read_bytes() == before
+    assert log.verify().failed_at == 1
+
+
+def test_a_valid_chain_still_accepts_new_entries_and_stays_valid(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 5)
+    for _ in range(3):
+        log.append(EVENT)
+    result = log.verify()
+    assert result.ok and result.entries == 8
+    assert json.loads(lines(log)[-1])["seq"] == 7
+
+
+def test_an_empty_existing_file_accepts_the_first_entry(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "audit.jsonl")
+    log.path.write_bytes(b"")
+    entry = log.append(EVENT)
+    assert entry.seq == 0 and entry.prev_hash == GENESIS_HASH
+
+
+def test_append_verifies_the_whole_file_on_every_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = make_log(tmp_path, 3)
+    seen: list[int] = []
+    real = audit._verify_fd
+
+    def spy(fd: int, expected: object) -> audit.VerifyResult:
+        result = real(fd, expected)  # type: ignore[arg-type]
+        seen.append(result.entries)
+        return result
+
+    monkeypatch.setattr(audit, "_verify_fd", spy)
+    log.append(EVENT)
+    log.append(EVENT)
+    assert seen == [3, 4]  # every call re-read every existing entry
+
+
+def test_verify_and_record_never_extends_a_damaged_chain(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 4)
+    data = lines(log)
+    data[0] = data[0].replace(b"job.step", b"job.xtep")
+    write(log, data)
+    before = log.path.read_bytes()
+    result = log.verify_and_record()
+    assert not result.ok and not result.recorded and result.failed_at == 0
+    assert log.path.read_bytes() == before
+
+
+def test_verify_and_record_still_records_truncation_against_an_exported_head(
+    tmp_path: Path,
+) -> None:
+    log = make_log(tmp_path, 5)
+    exported = log.export_head()
+    write(log, lines(log)[:3])
+    result = log.verify_and_record(exported)
+    assert result.failure is VerifyFailure.TRUNCATED and result.recorded
+    assert log.verify().ok and log.verify().entries == 4  # intact chain, so it was extended
+
+
+def test_verify_and_record_and_append_do_not_deadlock_or_fork_under_threads(
+    tmp_path: Path,
+) -> None:
+    log = make_log(tmp_path, 2)
+    errors: list[BaseException] = []
+
+    def worker(n: int) -> None:
+        try:
+            for _ in range(10):
+                if n % 2:
+                    log.verify_and_record()
+                else:
+                    log.append(EVENT)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not any(t.is_alive() for t in threads), "deadlock"
+    assert errors == []
+    result = log.verify()
+    assert result.ok and result.entries == 2 + 60
+
+
+def test_a_concurrent_corruption_between_calls_is_caught_by_the_next_append(
+    tmp_path: Path,
+) -> None:
+    log = make_log(tmp_path, 3)
+    log.append(EVENT)  # fine
+    data = lines(log)
+    data[1] = data[1].replace(b"job.step", b"job.xtep")
+    write(log, data)
+    refuse_and_assert_unchanged(log)
+
+
+def test_verify_and_record_fsyncs_the_log_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = make_log(tmp_path, 2)
+    synced: list[bool] = []
+    real = os.fsync
+
+    def spy(fd: int) -> None:
+        synced.append(stat.S_ISREG(os.fstat(fd).st_mode))
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    assert log.verify_and_record().recorded
+    assert synced == [True]
+
+
+def test_verify_and_record_records_a_head_mismatch_on_an_intact_chain(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 3)
+    exported = log.export_head()
+    other = AuditLog(tmp_path / "other.jsonl", clock=Clock())
+    for n in range(3):  # same entry count, different history
+        other.append({"actor": "system", "action": "job.other", "job_id": f"x-{n}"})
+    log.path.write_bytes(other.path.read_bytes())
+    result = log.verify_and_record(exported)
+    assert result.failure is VerifyFailure.HEAD_MISMATCH and result.recorded
+    assert json.loads(lines(log)[-1])["outcome"] == "failed"
+    assert log.verify().ok

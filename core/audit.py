@@ -24,8 +24,12 @@ Event fields (allowlist, supplied by callers): ``actor``, ``action``, ``job_id``
 ``seq``, ``ts`` (UTC), ``prev_hash`` and ``entry_hash``; callers may not set them.
 
 Storage: one canonical JSON object per line (JSON Lines), opened append-only, written with a
-single write, flushed and fsynced. New files are created with mode 0o600 where the OS honours
-it. Appends hold an exclusive OS file lock so two processes (worker and dashboard) cannot fork
+single write, flushed and fsynced. EVERY append first verifies the WHOLE existing chain
+(every line, every link, the genesis link, the last entry) under the same lock that guards the
+write, and refuses, writing nothing and repairing nothing, if any part is damaged. That makes each
+append O(size of the log), a deliberate cost; rotation or checkpointing is a later task.
+New files are created with mode 0o600 where the OS honours it. Appends hold an exclusive OS
+file lock so two processes (worker and dashboard) cannot fork
 the chain. Symbolic links and non-regular files are refused where the OS supports it. The
 Windows lock path (``msvcrt``) is NOT validated yet (T-020).
 """
@@ -468,28 +472,18 @@ def _timestamp(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _read_tail_state(fd: int) -> tuple[int, str]:
-    """Return (next_seq, prev_hash) from the last entry, refusing an unusable tail."""
-    size = os.fstat(fd).st_size
-    if size == 0:
-        return 0, GENESIS_HASH
-    window = min(size, MAX_LINE_BYTES + 2)
-    os.lseek(fd, size - window, os.SEEK_SET)
-    data = os.read(fd, window)
-    if not data.endswith(b"\n"):
-        raise AuditCorruptError("final line is incomplete; verify and recover before appending")
-    start = data.rfind(b"\n", 0, len(data) - 1) + 1
-    if start == 0 and size > window:
-        raise AuditCorruptError("final line is too long")
-    try:
-        entry = _parse_line(data[start:-1])
-    except ValueError:
-        raise AuditCorruptError("final entry is unreadable") from None
-    if entry.line() != data[start:] or _hash_body(entry.body()) != entry.entry_hash:
-        raise AuditCorruptError("final entry fails its own integrity check")
-    if start == 0 and entry.seq != 0:
-        raise AuditCorruptError("first entry has a wrong sequence number")
-    return entry.seq + 1, entry.entry_hash
+# Failures that _verify_fd can only report after the WHOLE chain was read and found intact:
+# they compare the intact chain with an exported head. Every other failure means the stored
+# chain itself is damaged, and nothing may be appended to it.
+_CHAIN_INTACT_KINDS: Final = frozenset({VerifyFailure.TRUNCATED, VerifyFailure.HEAD_MISMATCH})
+
+
+def _refuse_damaged(result: VerifyResult) -> AuditCorruptError:
+    kind = result.failure.value.lower().replace("_", " ") if result.failure else "unknown"
+    return AuditCorruptError(
+        f"audit chain failed verification ({kind} at entry {result.failed_at}); "
+        "refusing to append; nothing was written and the log was not repaired"
+    )
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -520,8 +514,12 @@ class AuditLog:
         fd = _open_fd(self._path, create=True)
         try:
             with _locked(fd):
-                seq, prev = _read_tail_state(fd)
-                entry = _make_entry(fields, seq, ts, prev)
+                # Verify the WHOLE chain under the same lock that guards the write, so the
+                # chain that was checked is the chain that is extended.
+                chain = _verify_fd(fd, None)
+                if not chain.ok:
+                    raise _refuse_damaged(chain)
+                entry = _make_entry(fields, chain.entries, ts, chain.head_hash)
                 line = entry.line()
                 if len(line) > MAX_LINE_BYTES:
                     raise AuditSchemaError("event is too large")
@@ -542,21 +540,42 @@ class AuditLog:
     ) -> VerifyResult:
         """Verify the chain and append the result as an ``audit.verify`` event.
 
-        ``recorded`` is False when the result could not be written (for example the tail is
-        corrupt); the caller must then surface the failure itself.
+        Verification and append happen under one lock, so nothing can change the file between
+        them. If the stored chain is itself damaged, NOTHING is appended (the log is never
+        extended or repaired past damage) and ``recorded`` is False: the caller must surface the
+        failure. A truncation or head mismatch against ``expected`` leaves the stored chain
+        intact, so that result is recorded.
         """
-        result = self.verify(expected)
+        _validated_event({"actor": actor, "action": "audit.verify"}, _CALLER_FIELDS)
+        ts = _timestamp(self._clock())
+        if not self._path.parent.is_dir():
+            raise AuditCorruptError("audit log directory does not exist")
+        existed = self._path.exists()
+        fd = _open_fd(self._path, create=True)
         try:
-            self.append(
-                {
-                    "actor": actor,
-                    "action": "audit.verify",
-                    "outcome": "ok" if result.ok else "failed",
-                    "object_hashes": {"chain_head": result.head_hash},
-                }
-            )
-        except (AuditCorruptError, OSError):
-            return result
+            with _locked(fd):
+                result = _verify_fd(fd, expected)
+                if not result.ok and result.failure not in _CHAIN_INTACT_KINDS:
+                    return result
+                entry = _make_entry(
+                    {
+                        "actor": actor,
+                        "action": "audit.verify",
+                        "job_id": None,
+                        "object_hashes": {"chain_head": result.head_hash},
+                        "override_reason": None,
+                        "outcome": "ok" if result.ok else "failed",
+                    },
+                    result.entries,
+                    ts,
+                    result.head_hash,
+                )
+                _write_all(fd, entry.line())
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        if not existed:
+            _fsync_directory(self._path.parent)
         return replace(result, recorded=True)
 
     def export_head(self) -> HeadExport:
