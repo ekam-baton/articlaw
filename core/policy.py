@@ -18,8 +18,11 @@ any                 unknown   deny
 ==================  ========  =====================================================
 
 An approval is valid only if it binds exactly to this job, this provider and the SHA-256 of the
-exact redacted payload being sent. Change any of the three and it is void. This module does not
-expire approvals (an open proposal, see the T-005 handoff).
+exact redacted payload being sent. Change any of the three and it is void. Approvals also EXPIRE:
+each carries ``expires_at`` (at most ``MAX_APPROVAL_LIFETIME`` after it was granted; the default
+from ``Approval.grant`` is ``DEFAULT_APPROVAL_LIFETIME``). At or after ``expires_at``, or before
+``approved_at`` (clock skew), the approval is void. Approvals are not single-use: within their
+lifetime the same approval covers repeats of the identical payload to the same provider.
 
 Providers: ``register_provider`` refuses a LOCAL label on a non-loopback endpoint (D-013). It
 never resolves DNS: only the literal host ``localhost`` and loopback IP literals count as
@@ -33,8 +36,9 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Final, TypeGuard
 from urllib.parse import urlsplit
@@ -42,6 +46,8 @@ from urllib.parse import urlsplit
 from core.audit import AuditEntry, AuditLog
 
 __all__ = [
+    "DEFAULT_APPROVAL_LIFETIME",
+    "MAX_APPROVAL_LIFETIME",
     "Approval",
     "Decision",
     "Locality",
@@ -62,7 +68,9 @@ __all__ = [
 _NAME_RE: Final = re.compile(r"[a-z][a-z0-9_.\-]{0,31}", re.ASCII)
 _JOB_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,63}", re.ASCII)
 _HASH_RE: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
-_APPROVAL_DOMAIN: Final = b"articlaw-approval-v1\n"
+_APPROVAL_DOMAIN: Final = b"articlaw-approval-v2\n"
+DEFAULT_APPROVAL_LIFETIME: Final = timedelta(minutes=15)
+MAX_APPROVAL_LIFETIME: Final = timedelta(hours=24)
 _PROVIDER_DOMAIN: Final = b"articlaw-provider-v1\n"
 
 
@@ -108,6 +116,8 @@ class Reason(Enum):
     DENY_APPROVAL_JOB = "deny_approval_job"
     DENY_APPROVAL_PROVIDER = "deny_approval_provider"
     DENY_APPROVAL_PAYLOAD = "deny_approval_payload"
+    DENY_APPROVAL_EXPIRED = "deny_approval_expired"
+    DENY_APPROVAL_NOT_YET_VALID = "deny_approval_not_yet_valid"
 
 
 _ALLOW_REASONS: Final = frozenset(
@@ -124,6 +134,23 @@ class Approval:
     payload_sha256: str
     approver: str
     approved_at: datetime
+    expires_at: datetime
+
+    @classmethod
+    def grant(
+        cls,
+        *,
+        job_id: str,
+        provider: str,
+        payload_sha256: str,
+        approver: str,
+        now: datetime,
+        lifetime: timedelta = DEFAULT_APPROVAL_LIFETIME,
+    ) -> Approval:
+        """Create an approval granted at ``now`` that expires ``lifetime`` later."""
+        if type(lifetime) is not timedelta or type(now) is not datetime:
+            raise ValueError("invalid time")
+        return cls(job_id, provider, payload_sha256, approver, now, now + lifetime)
 
     def __post_init__(self) -> None:
         if not _is_job_id(self.job_id):
@@ -134,15 +161,26 @@ class Approval:
             raise ValueError("invalid payload hash")
         if not _is_name(self.approver):
             raise ValueError("invalid approver")
-        moment = self.approved_at
-        if type(moment) is not datetime or moment.tzinfo is None or moment.utcoffset() is None:
-            raise ValueError("approved_at must be a timezone-aware datetime")
+        for moment in (self.approved_at, self.expires_at):
+            if type(moment) is not datetime or moment.tzinfo is None or moment.utcoffset() is None:
+                raise ValueError("approval times must be timezone-aware datetimes")
+        if not self.approved_at < self.expires_at:
+            raise ValueError("expires_at must be after approved_at")
+        if self.expires_at - self.approved_at > MAX_APPROVAL_LIFETIME:
+            raise ValueError("approval lifetime is too long")
 
     def fingerprint(self) -> str:
         """Hash identifying this approval (for the audit log). Contains no payload."""
-        stamp = self.approved_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        fmt = "%Y-%m-%dT%H:%M:%S.%fZ"
         material = "\n".join(
-            (self.job_id, self.provider, self.payload_sha256, self.approver, stamp)
+            (
+                self.job_id,
+                self.provider,
+                self.payload_sha256,
+                self.approver,
+                self.approved_at.astimezone(UTC).strftime(fmt),
+                self.expires_at.astimezone(UTC).strftime(fmt),
+            )
         )
         return hashlib.sha256(_APPROVAL_DOMAIN + material.encode("ascii")).hexdigest()
 
@@ -187,10 +225,12 @@ def decide_route(
     job_id: object,
     provider: object,
     payload_sha256: object,
+    now: object,
 ) -> Decision:
     """Decide whether this exact payload may go to this provider. Total: never raises, fails closed.
 
-    ``payload_sha256`` is the hash of the exact (redacted) payload about to be sent.
+    ``payload_sha256`` is the hash of the exact (redacted) payload about to be sent. ``now`` is a
+    timezone-aware datetime from the caller's clock; it is used only to check approval expiry.
     """
     if type(sensitivity) is not Sensitivity:
         return Decision(Verdict.DENY, Reason.DENY_UNKNOWN_SENSITIVITY)
@@ -232,6 +272,12 @@ def decide_route(
         return make(Verdict.DENY, Reason.DENY_APPROVAL_PROVIDER)
     if approval.payload_sha256 != payload_sha256:
         return make(Verdict.DENY, Reason.DENY_APPROVAL_PAYLOAD)
+    if type(now) is not datetime or now.tzinfo is None or now.utcoffset() is None:
+        return make(Verdict.DENY, Reason.DENY_INVALID_REQUEST)
+    if now < approval.approved_at:
+        return make(Verdict.DENY, Reason.DENY_APPROVAL_NOT_YET_VALID)
+    if now >= approval.expires_at:
+        return make(Verdict.DENY, Reason.DENY_APPROVAL_EXPIRED)
     return make(Verdict.ALLOW, Reason.ALLOW_APPROVED_REMOTE, approval.fingerprint())
 
 
@@ -314,11 +360,18 @@ def register_provider(
 class PolicyGate:
     """Runs ``decide_route`` and writes one audit event per decision, without content."""
 
-    def __init__(self, audit: AuditLog, *, actor: str = "policy") -> None:
+    def __init__(
+        self,
+        audit: AuditLog,
+        *,
+        actor: str = "policy",
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         if not _is_name(actor):
             raise ValueError("invalid actor")
         self._audit = audit
         self._actor = actor
+        self._clock = clock or (lambda: datetime.now(UTC))
 
     def record_approval(self, approval: Approval) -> AuditEntry:
         """Audit that a human granted ``approval``. Call when the approval is created."""
@@ -361,6 +414,7 @@ class PolicyGate:
             job_id=job_id,
             provider=provider,
             payload_sha256=payload_sha256,
+            now=self._clock(),
         )
         event: dict[str, object] = {
             "actor": self._actor,

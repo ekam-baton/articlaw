@@ -14,13 +14,13 @@
 | Decimal money module `core/money.py` (T-002) | TESTED, **not independently reviewed** | 211 tests, merged (PRs #4 to #6, CI green on 3.11 and 3.13). R3 second-AI review (ChatGPT) pending; do not treat as approved |
 | Job state machine `core/state_machine.py` (T-003) | TESTED (R2) | Merged in PR #7; CI green on `main`; 62 state machine tests; transition table and retry policy are proposals (proposed D-028, D-029 in the T-003 handoff) |
 | Audit log `core/audit.py` (T-004) | TESTED (R3), **not independently reviewed**; merged (PR #10) | 113 audit tests plus 17 mutation checks; 391 passed, 1 skipped locally; truncation and rewrite detection need an off-machine head export; Windows locking not validated; proposed D-030 to D-032 in the T-004 handoff |
-| Policy gate `core/policy.py` and redaction `core/redaction.py` (T-005) | TESTED (R3), **not independently reviewed**, awaiting merge | 140 policy and 60 redaction tests plus 27 mutation checks; 591 passed, 1 skipped locally; redaction is heuristic and does not detect names or free text; no approval expiry; proposed D-033 to D-036 in the T-005 handoff |
+| Policy gate `core/policy.py` and redaction `core/redaction.py` (T-005) | TESTED (R3), **not independently reviewed**, awaiting merge | 158 policy and 60 redaction tests plus 37 mutation checks; 609 passed, 1 skipped locally; redaction is heuristic and does not detect names or free text; approvals expire (default 15 minutes, owner decision) but are not single-use; proposed D-033 to D-036 in the T-005 handoff |
 | 90% safe-landing protocol (AGENTS.md, docs/RESUME.md, handoff template, docs consistency test) | Merged (PR #8) | Process and documentation only; usage monitoring is best effort because the agent usually cannot see a usage meter |
 | Everything else in docs/TASKS.md | PLANNED | No code |
 | Anything on the Windows machines | Nothing WINDOWS-VALIDATED | T-020 |
 
 ## Completed and tested features
-Quality tooling and CI (T-001), the decimal money module (T-002), the job state machine (T-003) and the audit log (T-004). No user-facing workflow exists. Test count on `main`: 277 passed, 1 skipped (verified locally 13 Dec 2026); the T-005 branch has 591 passed, 1 skipped.
+Quality tooling and CI (T-001), the decimal money module (T-002), the job state machine (T-003) and the audit log (T-004). No user-facing workflow exists. Test count on `main`: 277 passed, 1 skipped (verified locally 13 Dec 2026); the T-005 branch has 609 passed, 1 skipped.
 
 ## Repository state, verified 12 Dec 2026 (read-only API queries; not re-verified on 13 Dec)
 - `.gitignore`: hardened block present (verified with `git check-ignore`: workspace/, data/, *.sqlite3, .env.* except .env.example, model weights, secrets/, *.pem ignored; synthetic fixture PDFs/XLSX not ignored).
