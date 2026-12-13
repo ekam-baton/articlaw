@@ -1,9 +1,9 @@
 # Project status
 
-**Last updated:** 12 December 2026 (verification and hardening pass after PR #4)
+**Last updated:** 13 December 2026 (total() and zero-exponent follow-up)
 **Stage:** Phase 1 (foundation). Docs, skeleton and CI, resume protocol and the decimal money module are merged. No workflow features exist.
-**Branch / commit:** `main` at merge commit d5145de (PR #4). Review-pass branch: `task/T-002-hardening-and-doc-sync`.
-**Next task:** Owner: (1) independent review of `core/money.py` (ChatGPT) and merge of the hardening PR; (2) T-000 leftovers: licence decision D-017 and repository protections (see below). Then T-003 (state machine) or T-004 (audit log, R3). T-007 and T-027 are also unblocked. Session start protocol: docs/RESUME.md.
+**Branch / commit:** `main` at merge commit 78f280f (PR #5). **`main` does not yet contain the `total()` order-independence fix or the zero-exponent handling**; both are in the follow-up branch `task/T-002-total-and-zero-exponent` (R3, awaiting independent review and merge).
+**Next task:** Owner: (1) independent review of `core/money.py` (ChatGPT) and of the follow-up PR from `task/T-002-total-and-zero-exponent`; (2) T-000 leftovers: licence decision D-017 and repository protections (see below). Then T-003 (state machine) or T-004 (audit log, R3). T-007 and T-027 are also unblocked. Session start protocol: docs/RESUME.md.
 
 ## Maturity (labels: PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED)
 
@@ -11,7 +11,7 @@
 |---|---|---|
 | Documentation set (spec v3.1, task guide v2.0, AGENTS.md, decisions, backlog, RESUME.md) | Merged (PRs #1, #3) | Owner merged |
 | Package skeleton, ruff, mypy, pytest, import-boundary test, secret-scan script, CI (T-001) | TESTED | PR #2 merged; CI green on `main`: quality jobs on Python 3.11 and 3.13 plus `core-without-optional-deps` |
-| Decimal money module `core/money.py` (T-002) | TESTED, **not independently reviewed** | 170 passed, 1 skipped locally on Python 3.13 (skip: optional Hypothesis not installed). R3 second-AI review (ChatGPT) pending; do not treat as approved |
+| Decimal money module `core/money.py` (T-002) | TESTED, **not independently reviewed** | `main`: 170 tests (PR #5). Follow-up branch: 211 passed, 1 skipped locally on Python 3.13 (skip: optional Hypothesis not installed). R3 second-AI review (ChatGPT) pending; do not treat as approved |
 | Everything else in docs/TASKS.md | PLANNED | No code |
 | Anything on the Windows machines | Nothing WINDOWS-VALIDATED | T-020 |
 

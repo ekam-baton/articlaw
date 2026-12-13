@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import decimal
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from enum import Enum
 
@@ -104,11 +104,21 @@ def _check(value: Decimal) -> Decimal:
     """Validate a Decimal is finite and within money bounds; normalise negative zero."""
     if not value.is_finite():
         raise MoneyError("amount must be finite")
+    exponent = value.as_tuple().exponent
+    assert isinstance(exponent, int)  # finite  # noqa: S101
     if value.adjusted() >= MAX_DIGITS:
-        raise MoneyError("amount too large")
-    if value.as_tuple().exponent < -MAX_PLACES:  # type: ignore[operator]
+        # The accepted range is unchanged. A zero has no magnitude, so name the real problem.
+        raise MoneyError(
+            "zero amount has an out-of-range exponent" if value.is_zero() else "amount too large"
+        )
+    if exponent < -MAX_PLACES:
         raise MoneyError("amount has too many decimal places")
-    return value.copy_abs() if value.is_zero() else value
+    if value.is_zero():
+        # Canonical zero: unsigned, and a positive exponent is dropped (0E+29 is just 0). A zero
+        # therefore never carries a scale larger than 0 into arithmetic or serialisation, and no
+        # code path ever has to rescale a zero coefficient by 10**exponent.
+        return Decimal((0, (0,), min(exponent, 0)))
+    return value
 
 
 def to_decimal(value: object) -> Decimal:
@@ -200,11 +210,35 @@ def _arith(op: Callable[[Decimal, Decimal], Decimal], a: Decimal, b: Decimal) ->
 
 
 def total(values: Iterable[Decimal]) -> Decimal:
-    """Exact sum; empty input gives ``Decimal('0')``. Order does not change the result."""
-    acc = Decimal(0)
+    """Exact sum of ``Decimal`` values; empty input gives ``Decimal('0')``.
+
+    Accumulates with Python integers, so it is exact and independent of the ambient decimal
+    context. Only the FINAL sum is bounds-checked (MAX_DIGITS), never the partial sums, so
+    the outcome (value, scale and success or failure) does not depend on the order of the
+    values. The result keeps the finest scale of the inputs (never coarser than 0 places). A
+    zero contributes its own scale if it has decimal places (``0.00`` gives ``0.00``) but its
+    exponent is never used to scale anything.
+    A bare string, bytes, mapping or non-iterable is refused rather than iterated.
+    """
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Iterable):
+        raise MoneyTypeError(f"total() needs an iterable of Decimal, got {type(values).__name__}")
+    acc = 0  # unscaled integer; value is acc * 10**exp
+    exp = 0
     for value in values:
-        acc = add(acc, value)
-    return acc
+        sign, digits, value_exp = _need_decimal(value).as_tuple()
+        assert isinstance(value_exp, int)  # finite: guaranteed by _need_decimal  # noqa: S101
+        coefficient = int("".join(map(str, digits)))
+        if value_exp < exp:  # value has a finer scale: rescale the accumulator down to it
+            acc *= 10 ** (exp - value_exp)
+            exp = value_exp
+        elif value_exp > exp and coefficient:  # never rescale a zero by 10**exponent
+            coefficient *= 10 ** (value_exp - exp)
+        acc += -coefficient if sign else coefficient
+    result = Decimal((1 if acc < 0 else 0, tuple(map(int, str(abs(acc)))), exp))
+    try:
+        return _check(result)
+    except MoneyError:
+        raise MoneyError("total out of range") from None
 
 
 def _need_decimal(value: object) -> Decimal:

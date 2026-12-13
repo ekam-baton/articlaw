@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import ast
 import decimal
+import itertools
 import json
 import random
+import tracemalloc
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -448,3 +451,181 @@ def test_from_json_str_rejects_non_canonical_and_bounds() -> None:
         with pytest.raises(MoneyParseError):
             from_json_str(bad)
     assert from_json_str("-0") == D(0) and not from_json_str("-0").is_signed()
+
+
+# ---- total(): order independence, exactness and input handling (independent review follow-up) ----
+
+BIG = D("9" * money.MAX_DIGITS)
+NEG_BIG = BIG.copy_negate()  # exact; unary minus would round at 28 digits
+
+
+def test_total_outcome_is_independent_of_order_even_when_partial_sums_overflow() -> None:
+    # Regression: [BIG, BIG, -BIG] raised (partial sum out of range); [BIG, -BIG, BIG] did not.
+    for perm in itertools.permutations([BIG, BIG, NEG_BIG]):
+        assert total(perm) == BIG
+    for perm in itertools.permutations([BIG, BIG, NEG_BIG, NEG_BIG]):
+        assert total(perm) == D(0)
+
+
+def test_total_final_overflow_raises_in_every_order() -> None:
+    for perm in itertools.permutations([BIG, BIG, D(1)]):
+        with pytest.raises(MoneyError, match="out of range"):
+            total(perm)
+    with pytest.raises(MoneyError):
+        total([BIG, D(1)])  # 10**30 is one digit too many
+    assert total([BIG, D(-1)]) == D("9" * 29 + "8")
+
+
+def test_total_matches_an_independent_exact_oracle() -> None:
+    rng = random.Random(424242)
+    for _ in range(1500):
+        values: list[Decimal] = []
+        for _ in range(rng.randint(0, 25)):
+            places = rng.randint(0, money.MAX_PLACES)
+            digit_count = rng.randint(1, 12 + places)
+            digits = tuple(rng.randrange(10) for _ in range(digit_count))
+            exponent = -places if rng.random() < 0.85 else rng.randint(0, 6)  # includes 1E+n forms
+            values.append(D((rng.choice([0, 1]), digits, exponent)))
+        expected = sum((Fraction(v) for v in values), Fraction(0))
+        result = total(values)
+        assert Fraction(result) == expected
+        shuffled = values[:]
+        rng.shuffle(shuffled)
+        again = total(shuffled)
+        assert again == result
+        assert to_json_str(again) == to_json_str(result)  # same scale, not just same value
+
+
+def test_total_scale_and_zero_forms() -> None:
+    assert to_json_str(total([D("1.1"), D("2.25"), D("3")])) == "6.35"
+    assert to_json_str(total([D("1E+3")])) == "1000"
+    assert to_json_str(total([D("1E+3"), D("0.5")])) == "1000.5"
+    assert to_json_str(total([D("1.10")])) == "1.10"
+    assert to_json_str(total([D("0.00"), D("-0.00")])) == "0.00"
+    assert to_json_str(total([])) == "0"
+    zero = total([D("1.25"), D("-1.25")])
+    assert zero.is_zero() and not zero.is_signed()
+
+
+def test_total_large_batch_is_exact() -> None:
+    assert to_json_str(total([D("0.01")] * 100_000)) == "1000.00"
+    assert to_json_str(total(D(i) for i in range(1, 10_001))) == "50005000"  # generators work
+
+
+@pytest.mark.parametrize("bad", ["", "12", b"", b"1", None, 5, D(1), {D(1): 1}, 1.5])
+def test_total_refuses_non_iterables_strings_and_mappings(bad: object) -> None:
+    with pytest.raises(MoneyTypeError):
+        total(bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("element", [1, "1", None, 1.5, True, D("NaN"), D("Infinity")])
+def test_total_refuses_bad_elements_without_partial_results(element: object) -> None:
+    with pytest.raises(MoneyError):
+        total([D(1), element, D(2)])  # type: ignore[list-item]
+
+
+def test_total_accepts_other_iterables_of_decimals() -> None:
+    assert total((D(1), D(2))) == D(3)
+    assert total({D(1), D(2)}) == D(3)
+    assert total(iter([D("0.5")] * 4)) == D(2)
+
+
+@pytest.mark.parametrize("prec", [1, 5, 28])
+def test_total_ignores_ambient_decimal_context(prec: int) -> None:
+    with decimal.localcontext() as ctx:
+        ctx.prec = prec
+        ctx.rounding = decimal.ROUND_DOWN
+        assert to_json_str(total([D(MAX_WIDTH_SHORT), D("0.000000000001")])) == MAX_WIDTH_SHORT_PLUS
+
+
+MAX_WIDTH_SHORT = "123456789012345678901234567.123456789012"
+MAX_WIDTH_SHORT_PLUS = "123456789012345678901234567.123456789013"
+
+
+# ---- zero values with large positive exponents (second review follow-up) ----
+
+
+@pytest.mark.parametrize("exponent", [0, 1, 3, 12, 28, 29])
+def test_zero_with_positive_exponent_is_accepted_as_plain_unsigned_zero(exponent: int) -> None:
+    for zero in (D(f"0E+{exponent}"), D(f"-0E+{exponent}")):
+        result = to_decimal(zero)
+        assert result == 0
+        assert not result.is_signed()
+        assert result.as_tuple().exponent == 0  # the positive exponent is dropped, not carried
+        assert to_json_str(zero) == "0"
+        assert format_indian(zero) == "0"
+        assert to_json_str(quantize_amount(zero, places=2, policy=RoundingPolicy.HALF_UP)) == "0.00"
+        assert to_json_str(add(zero, D("1.5"))) == "1.5"
+        assert to_json_str(subtract(D("1.5"), zero)) == "1.5"
+
+
+LARGEST_DECIMAL_EXPONENT = 999_999_999_999_999_999  # the default decimal context cannot build more
+
+
+@pytest.mark.parametrize("exponent", [30, 31, 100, 10**6, 10**9, LARGEST_DECIMAL_EXPONENT])
+def test_zero_with_out_of_range_exponent_is_still_rejected_quickly(exponent: int) -> None:
+    # The accepted range is unchanged (a zero was already rejected from exponent 30). The error
+    # must name the real problem and must never build a huge string or integer.
+    zero = D(f"0E+{exponent}")
+    for call in (
+        lambda: to_decimal(zero),
+        lambda: to_json_str(zero),
+        lambda: format_indian(zero),
+        lambda: add(zero, D(1)),
+        lambda: total([zero]),
+        lambda: total([D(1), zero, D(2)]),
+        lambda: quantize_amount(zero, places=2, policy=RoundingPolicy.HALF_UP),
+    ):
+        with pytest.raises(MoneyError, match="zero amount has an out-of-range exponent"):
+            call()
+
+
+def test_bounds_for_zero_and_nonzero_values_are_unchanged() -> None:
+    assert to_decimal(D("1E+29")) == D("1E+29")  # largest legal magnitude form
+    assert to_decimal(D("9" * 30)) == D("9" * 30)
+    for too_big in (D("1E+30"), D("1E+100"), D("1" + "0" * 30)):
+        with pytest.raises(MoneyError, match="amount too large"):
+            to_decimal(too_big)
+    # a zero's exponent is its adjusted exponent (Decimal strips leading zero digits): 29 ok, 30 not
+    assert to_decimal(D((0, (0, 0, 0), 29))) == 0
+    with pytest.raises(MoneyError):
+        to_decimal(D((0, (0, 0, 0), 30)))
+    # places bound applies to zeros too
+    assert to_decimal(D("0E-12")).as_tuple().exponent == -12
+    for bad in (D("0E-13"), D("0E-20")):
+        with pytest.raises(MoneyError, match="too many decimal places"):
+            to_decimal(bad)
+
+
+def test_total_ignores_positive_exponent_of_zeros() -> None:
+    assert to_json_str(total([D("0E+29")])) == "0"
+    assert to_json_str(total([D("0E+29")] * 1000)) == "0"
+    assert to_json_str(total([D("5.5"), D("0E+29")])) == "5.5"  # scale not changed by the zero
+    assert to_json_str(total([D("0E+29"), D("5.5")])) == "5.5"
+    assert to_json_str(total([D("1E+29"), D("0E+29")])) == "1" + "0" * 29
+    assert to_json_str(total([D("-0E+7"), D("0E+3"), D("-0")])) == "0"
+    with pytest.raises(MoneyError):
+        total([D(1), D("0E+1000000000"), D(2)])  # rejected, no partial result, no hang
+
+
+def test_total_scale_rule_for_zeros_with_decimal_places_is_explicit() -> None:
+    # A zero with decimal places keeps the finest-scale rule ("0.00" totals as "0.00").
+    assert to_json_str(total([D("0.00"), D("0.00")])) == "0.00"
+    assert to_json_str(total([D(5), D("0.000")])) == "5.000"
+
+
+def test_total_never_scales_a_zero_even_if_validation_were_bypassed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Defence in depth: total() itself must not compute 10**exponent for a zero coefficient.
+    # Bypass the validation gate so a zero with an enormous exponent reaches the accumulator.
+    monkeypatch.setattr(money, "_need_decimal", lambda value: value)
+    huge_zero = D("0E+10000000")  # 10**10000000 would allocate several MB and take noticeable time
+    tracemalloc.start()
+    try:
+        result = total([huge_zero, D(1), huge_zero])
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result == D(1) and result.as_tuple().exponent == 0
+    assert peak < 200_000, f"zero was rescaled (peak {peak} bytes)"
