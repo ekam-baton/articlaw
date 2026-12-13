@@ -1,9 +1,9 @@
 # Project status
 
-**Last updated:** 13 December 2026 (T-005 in review)
-**Stage:** Phase 1 (foundation). Merged: docs, skeleton and CI, RESUME.md and the safe-landing protocol, decimal money module (T-002), job state machine (T-003), audit log (T-004). T-005 (policy gate) is in review. No workflow features exist.
-**Branch / commit:** `main` at merge commit 6f55a27 (PR #10, T-004; PR #9 ledger sync also merged). Open: the T-005 PR from `task/T-005-policy-gate` (R3, awaiting independent review).
-**Next task:** Owner: independent second-AI review and merge of T-005 (policy gate, R3); independent reviews of `core/money.py` (ChatGPT) and `core/audit.py` (none recorded yet); T-000 leftovers (licence D-017, repository protections); accept or reject proposed decisions D-023 to D-033 (T-003, T-004, T-005 handoffs). After T-005 merges: T-006 (job store, R2). T-007 and T-027 are unblocked now. Session start and safe-landing procedure: docs/RESUME.md.
+**Last updated:** 13 December 2026 (T-005 merged; approval expiry in review)
+**Stage:** Phase 1 (foundation). Merged: docs, skeleton and CI, RESUME.md and the safe-landing protocol, decimal money module (T-002), job state machine (T-003), audit log (T-004), policy gate (T-005, merged without expiry; expiry follows in the open PR). No workflow features exist.
+**Branch / commit:** `main` at merge commit 9c42b0e (PR #11, T-005 as first pushed: it does NOT yet include approval expiry). Open: the expiry follow-up PR from `task/T-005-approval-expiry` (R3 code, awaiting independent review).
+**Next task:** Owner: merge the approval-expiry follow-up PR (until then `main` has approvals that never expire) and arrange an independent second-AI review of `core/policy.py` and `core/redaction.py`; independent reviews of `core/money.py` (ChatGPT) and `core/audit.py` (none recorded yet); T-000 leftovers (licence D-017, repository protections); accept or reject proposed decisions D-023 to D-033 (T-003, T-004, T-005 handoffs). After T-005 merges: T-006 (job store, R2). T-007 and T-027 are unblocked now. Session start and safe-landing procedure: docs/RESUME.md.
 
 ## Maturity (labels: PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED)
 
@@ -14,7 +14,7 @@
 | Decimal money module `core/money.py` (T-002) | TESTED, **not independently reviewed** | 211 tests, merged (PRs #4 to #6, CI green on 3.11 and 3.13). R3 second-AI review (ChatGPT) pending; do not treat as approved |
 | Job state machine `core/state_machine.py` (T-003) | TESTED (R2) | Merged in PR #7; CI green on `main`; 62 state machine tests; transition table and retry policy are proposals (proposed D-028, D-029 in the T-003 handoff) |
 | Audit log `core/audit.py` (T-004) | TESTED (R3), **not independently reviewed**; merged (PR #10) | 113 audit tests plus 17 mutation checks; 391 passed, 1 skipped locally; truncation and rewrite detection need an off-machine head export; Windows locking not validated; proposed D-030 to D-032 in the T-004 handoff |
-| Policy gate `core/policy.py` and redaction `core/redaction.py` (T-005) | TESTED (R3), **not independently reviewed**, awaiting merge | 158 policy and 60 redaction tests plus 37 mutation checks; 609 passed, 1 skipped locally; redaction is heuristic and does not detect names or free text; approvals expire (default 15 minutes, owner decision) but are not single-use; proposed D-033 to D-036 in the T-005 handoff |
+| Policy gate `core/policy.py` and redaction `core/redaction.py` (T-005) | TESTED (R3), **not independently reviewed**; PR #11 merged, expiry in the follow-up PR | 158 policy and 60 redaction tests plus 37 mutation checks; 609 passed, 1 skipped locally; redaction is heuristic and does not detect names or free text; approvals expire (default 15 minutes, owner decision) but are not single-use; proposed D-033 to D-036 in the T-005 handoff |
 | 90% safe-landing protocol (AGENTS.md, docs/RESUME.md, handoff template, docs consistency test) | Merged (PR #8) | Process and documentation only; usage monitoring is best effort because the agent usually cannot see a usage meter |
 | Everything else in docs/TASKS.md | PLANNED | No code |
 | Anything on the Windows machines | Nothing WINDOWS-VALIDATED | T-020 |

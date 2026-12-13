@@ -3,7 +3,7 @@
 Records merged, user-visible changes only. Format: newest first. Maintained by the owner at merge time.
 
 ## Unreleased
-- T-005: policy gate `core/policy.py` and heuristic redaction `core/redaction.py` (sensitivity classes, fail-closed routing, payload-bound approvals that expire, loopback check for LOCAL providers, audited decisions). Pending merge; independent review pending.
+- T-005: policy gate `core/policy.py` and heuristic redaction `core/redaction.py` (sensitivity classes, fail-closed routing, payload-bound approvals that expire, loopback check for LOCAL providers, audited decisions). Merged in PR #11 without approval expiry; expiry follows in a separate PR. Independent review pending.
 - T-004: audit log `core/audit.py` (hash-chained append-only JSON Lines, allowlisted events, tamper detection, head export, audited verification). Independent review not recorded.
 - T-003: job state machine `core/state_machine.py` (explicit transition table, bounded retries, idempotency keys, APPROVED only from NEEDS_REVIEW). Proposed decisions D-023 to D-029 are in the T-003 handoff.
 - Process: 90% safe-landing protocol (AGENTS.md, docs/RESUME.md, handoff template) so unfinished work is pushed and handed off before an account's usage runs out.
