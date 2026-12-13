@@ -81,6 +81,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - No content in events
 
 **T-005 Sensitivity classes and policy gate** (Spec: MS §5, §6.4)
+- Approvals expire (owner decision, 13 Dec 2026)
 - Cloud denied for CLIENT_CONFIDENTIAL by default
 - Approval bound to payload hash
 - LOCAL label must be loopback
