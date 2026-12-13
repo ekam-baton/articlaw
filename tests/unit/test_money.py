@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import ast
 import decimal
+import itertools
 import json
 import random
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -448,3 +450,92 @@ def test_from_json_str_rejects_non_canonical_and_bounds() -> None:
         with pytest.raises(MoneyParseError):
             from_json_str(bad)
     assert from_json_str("-0") == D(0) and not from_json_str("-0").is_signed()
+
+
+# ---- total(): order independence, exactness and input handling (independent review follow-up) ----
+
+BIG = D("9" * money.MAX_DIGITS)
+NEG_BIG = BIG.copy_negate()  # exact; unary minus would round at 28 digits
+
+
+def test_total_outcome_is_independent_of_order_even_when_partial_sums_overflow() -> None:
+    # Regression: [BIG, BIG, -BIG] raised (partial sum out of range); [BIG, -BIG, BIG] did not.
+    for perm in itertools.permutations([BIG, BIG, NEG_BIG]):
+        assert total(perm) == BIG
+    for perm in itertools.permutations([BIG, BIG, NEG_BIG, NEG_BIG]):
+        assert total(perm) == D(0)
+
+
+def test_total_final_overflow_raises_in_every_order() -> None:
+    for perm in itertools.permutations([BIG, BIG, D(1)]):
+        with pytest.raises(MoneyError, match="out of range"):
+            total(perm)
+    with pytest.raises(MoneyError):
+        total([BIG, D(1)])  # 10**30 is one digit too many
+    assert total([BIG, D(-1)]) == D("9" * 29 + "8")
+
+
+def test_total_matches_an_independent_exact_oracle() -> None:
+    rng = random.Random(424242)
+    for _ in range(1500):
+        values: list[Decimal] = []
+        for _ in range(rng.randint(0, 25)):
+            places = rng.randint(0, money.MAX_PLACES)
+            digit_count = rng.randint(1, 12 + places)
+            digits = tuple(rng.randrange(10) for _ in range(digit_count))
+            exponent = -places if rng.random() < 0.85 else rng.randint(0, 6)  # includes 1E+n forms
+            values.append(D((rng.choice([0, 1]), digits, exponent)))
+        expected = sum((Fraction(v) for v in values), Fraction(0))
+        result = total(values)
+        assert Fraction(result) == expected
+        shuffled = values[:]
+        rng.shuffle(shuffled)
+        again = total(shuffled)
+        assert again == result
+        assert to_json_str(again) == to_json_str(result)  # same scale, not just same value
+
+
+def test_total_scale_and_zero_forms() -> None:
+    assert to_json_str(total([D("1.1"), D("2.25"), D("3")])) == "6.35"
+    assert to_json_str(total([D("1E+3")])) == "1000"
+    assert to_json_str(total([D("1E+3"), D("0.5")])) == "1000.5"
+    assert to_json_str(total([D("1.10")])) == "1.10"
+    assert to_json_str(total([D("0.00"), D("-0.00")])) == "0.00"
+    assert to_json_str(total([])) == "0"
+    zero = total([D("1.25"), D("-1.25")])
+    assert zero.is_zero() and not zero.is_signed()
+
+
+def test_total_large_batch_is_exact() -> None:
+    assert to_json_str(total([D("0.01")] * 100_000)) == "1000.00"
+    assert to_json_str(total(D(i) for i in range(1, 10_001))) == "50005000"  # generators work
+
+
+@pytest.mark.parametrize("bad", ["", "12", b"", b"1", None, 5, D(1), {D(1): 1}, 1.5])
+def test_total_refuses_non_iterables_strings_and_mappings(bad: object) -> None:
+    with pytest.raises(MoneyTypeError):
+        total(bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("element", [1, "1", None, 1.5, True, D("NaN"), D("Infinity")])
+def test_total_refuses_bad_elements_without_partial_results(element: object) -> None:
+    with pytest.raises(MoneyError):
+        total([D(1), element, D(2)])  # type: ignore[list-item]
+
+
+def test_total_accepts_other_iterables_of_decimals() -> None:
+    assert total((D(1), D(2))) == D(3)
+    assert total({D(1), D(2)}) == D(3)
+    assert total(iter([D("0.5")] * 4)) == D(2)
+
+
+@pytest.mark.parametrize("prec", [1, 5, 28])
+def test_total_ignores_ambient_decimal_context(prec: int) -> None:
+    with decimal.localcontext() as ctx:
+        ctx.prec = prec
+        ctx.rounding = decimal.ROUND_DOWN
+        assert to_json_str(total([D(MAX_WIDTH_SHORT), D("0.000000000001")])) == MAX_WIDTH_SHORT_PLUS
+
+
+MAX_WIDTH_SHORT = "123456789012345678901234567.123456789012"
+MAX_WIDTH_SHORT_PLUS = "123456789012345678901234567.123456789013"

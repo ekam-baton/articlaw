@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import decimal
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal
 from enum import Enum
 
@@ -200,11 +200,33 @@ def _arith(op: Callable[[Decimal, Decimal], Decimal], a: Decimal, b: Decimal) ->
 
 
 def total(values: Iterable[Decimal]) -> Decimal:
-    """Exact sum; empty input gives ``Decimal('0')``. Order does not change the result."""
-    acc = Decimal(0)
+    """Exact sum of ``Decimal`` values; empty input gives ``Decimal('0')``.
+
+    Accumulates with Python integers, so it is exact and independent of the ambient decimal
+    context. Only the FINAL sum is bounds-checked (MAX_DIGITS), never the partial sums, so
+    the outcome (value, scale and success or failure) does not depend on the order of the
+    values. The result keeps the finest scale of the inputs (never coarser than 0 places).
+    A bare string, bytes, mapping or non-iterable is refused rather than iterated.
+    """
+    if isinstance(values, (str, bytes, bytearray, Mapping)) or not isinstance(values, Iterable):
+        raise MoneyTypeError(f"total() needs an iterable of Decimal, got {type(values).__name__}")
+    acc = 0  # unscaled integer; value is acc * 10**exp
+    exp = 0
     for value in values:
-        acc = add(acc, value)
-    return acc
+        sign, digits, value_exp = _need_decimal(value).as_tuple()
+        assert isinstance(value_exp, int)  # finite: guaranteed by _need_decimal  # noqa: S101
+        coefficient = int("".join(map(str, digits)))
+        if value_exp < exp:  # value has a finer scale: rescale the accumulator down to it
+            acc *= 10 ** (exp - value_exp)
+            exp = value_exp
+        elif value_exp > exp:
+            coefficient *= 10 ** (value_exp - exp)
+        acc += -coefficient if sign else coefficient
+    result = Decimal((1 if acc < 0 else 0, tuple(map(int, str(abs(acc)))), exp))
+    try:
+        return _check(result)
+    except MoneyError:
+        raise MoneyError("total out of range") from None
 
 
 def _need_decimal(value: object) -> Decimal:
