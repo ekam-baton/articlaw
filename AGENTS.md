@@ -28,8 +28,16 @@ Articlaw is a local-first automation harness for a Chartered Accountant's office
 - Stay inside the task's allowed files. Put questions or proposed decisions in the handoff record; do not edit docs/DECISIONS.md unless the task says so.
 - Shared ledger files (PROJECT_STATUS.md, docs/TASKS.md, CHANGELOG.md, docs/DECISIONS.md) are edited only in the last commit of a task PR and only when no other implementation PR is open; otherwise leave them for the owner.
 
+## 90% safe-landing protocol (mandatory for every session)
+Unfinished work must never be stranded when an account reaches its usage limit. The procedure is in docs/RESUME.md, section "Safe landing". The rules:
+- At about 90% of your usage allowance, or at the first usage warning, stop starting new work and land safely: preserve and check what exists, push it to the task branch, write the handoff, open a draft PR. Never use the remaining allowance to squeeze in more features.
+- You usually cannot see a usage percentage. Never state one you cannot observe; act on the first warning or other sign that the limit is near. Because of this, commit and push at every checkpoint, not only at the end.
+- Mark the task `PARTIAL` in its handoff unless every acceptance criterion is genuinely met. Never discard unfinished work silently. Never claim work is saved unless you verified it on GitHub. Never merge.
+- If you cannot push, stop coding and say exactly what has not reached GitHub (RESUME.md, "If GitHub writing is unavailable").
+- The next account reads this file first, verifies the real branch state, and continues the SAME task on the SAME branch.
+
 ## Definition of done (every task)
-Acceptance criteria met; tests added and passing; lint and type checks pass; no secrets or client data; docs updated; handoff record written at docs/agent_handoff/T-0xx.md using docs/agent_handoff/TEMPLATE.md; known limitations listed; maturity labels honest (PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED).
+Acceptance criteria met; tests added and passing; lint and type checks pass; no secrets or client data; docs updated; handoff record written at docs/agent_handoff/T-0xx.md using docs/agent_handoff/TEMPLATE.md (PARTIAL if anything is unfinished); known limitations listed; maturity labels honest (PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED).
 
 ## Owner merge checklist
 Diff read in full; CI green; no secrets or data; acceptance criteria checked one by one; R3 tasks have an independent second-AI review; handoff present; status files updated; then the owner merges.
