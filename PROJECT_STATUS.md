@@ -1,9 +1,9 @@
 # Project status
 
-**Last updated:** 13 December 2026 (ledgers synced after PR #8; T-004 claimed)
+**Last updated:** 13 December 2026 (T-004 in review)
 **Stage:** Phase 1 (foundation). Merged: docs, skeleton and CI, RESUME.md and the safe-landing protocol, decimal money module (T-002), job state machine (T-003). No workflow features exist.
-**Branch / commit:** `main` at merge commit 3b988ae (PR #8). CI green on `main`. No open PRs when this was written. Active task branch: `task/T-004-audit-log` (T-004, R3).
-**Next task:** T-004 audit log with hash chain (R3) is in progress on `task/T-004-audit-log`; it needs an independent second-AI review before merge. Owner: independent review of `core/money.py` (ChatGPT); T-000 leftovers (licence D-017, repository protections); add or reject the proposed decisions D-023 to D-029 (listed in docs/agent_handoff/T-003.md). T-005 and T-006 wait for T-004. T-007 and T-027 are also unblocked. Session start and safe-landing procedure: docs/RESUME.md.
+**Branch / commit:** `main` at merge commit 3b988ae (PR #8), CI green. Open: PR #9 (ledger sync, docs only) and the T-004 PR from `task/T-004-audit-log` (R3, awaiting independent review).
+**Next task:** Owner: independent second-AI review and merge of T-004 (audit log, R3); then T-005 (policy gate, R3) and T-006 (job store). Owner: independent review of `core/money.py` (ChatGPT); T-000 leftovers (licence D-017, repository protections); add or reject the proposed decisions D-023 to D-029 (listed in docs/agent_handoff/T-003.md). T-005 and T-006 wait for T-004. T-007 and T-027 are also unblocked. Session start and safe-landing procedure: docs/RESUME.md.
 
 ## Maturity (labels: PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED)
 
@@ -13,12 +13,13 @@
 | Package skeleton, ruff, mypy, pytest, import-boundary test, secret-scan script, CI (T-001) | TESTED | PR #2 merged; CI green on `main`: quality jobs on Python 3.11 and 3.13 plus `core-without-optional-deps` |
 | Decimal money module `core/money.py` (T-002) | TESTED, **not independently reviewed** | 211 tests, merged (PRs #4 to #6, CI green on 3.11 and 3.13). R3 second-AI review (ChatGPT) pending; do not treat as approved |
 | Job state machine `core/state_machine.py` (T-003) | TESTED (R2) | Merged in PR #7; CI green on `main`; 62 state machine tests; transition table and retry policy are proposals (proposed D-028, D-029 in the T-003 handoff) |
+| Audit log `core/audit.py` (T-004) | TESTED (R3), **not independently reviewed**, awaiting merge | 113 audit tests plus 17 mutation checks; 391 passed, 1 skipped locally; truncation and rewrite detection need an off-machine head export; Windows locking not validated; proposed D-030 to D-032 in the T-004 handoff |
 | 90% safe-landing protocol (AGENTS.md, docs/RESUME.md, handoff template, docs consistency test) | Merged (PR #8) | Process and documentation only; usage monitoring is best effort because the agent usually cannot see a usage meter |
 | Everything else in docs/TASKS.md | PLANNED | No code |
 | Anything on the Windows machines | Nothing WINDOWS-VALIDATED | T-020 |
 
 ## Completed and tested features
-Quality tooling and CI (T-001), the decimal money module (T-002) and the job state machine (T-003). No user-facing workflow exists. Test count on `main`: 277 passed, 1 skipped (verified locally 13 Dec 2026).
+Quality tooling and CI (T-001), the decimal money module (T-002) and the job state machine (T-003). No user-facing workflow exists. Test count on `main`: 277 passed, 1 skipped (verified locally 13 Dec 2026); the T-004 branch has 391 passed, 1 skipped.
 
 ## Repository state, verified 12 Dec 2026 (read-only API queries; not re-verified on 13 Dec)
 - `.gitignore`: hardened block present (verified with `git check-ignore`: workspace/, data/, *.sqlite3, .env.* except .env.example, model weights, secrets/, *.pem ignored; synthetic fixture PDFs/XLSX not ignored).
