@@ -5,6 +5,7 @@ import decimal
 import itertools
 import json
 import random
+import tracemalloc
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -539,3 +540,92 @@ def test_total_ignores_ambient_decimal_context(prec: int) -> None:
 
 MAX_WIDTH_SHORT = "123456789012345678901234567.123456789012"
 MAX_WIDTH_SHORT_PLUS = "123456789012345678901234567.123456789013"
+
+
+# ---- zero values with large positive exponents (second review follow-up) ----
+
+
+@pytest.mark.parametrize("exponent", [0, 1, 3, 12, 28, 29])
+def test_zero_with_positive_exponent_is_accepted_as_plain_unsigned_zero(exponent: int) -> None:
+    for zero in (D(f"0E+{exponent}"), D(f"-0E+{exponent}")):
+        result = to_decimal(zero)
+        assert result == 0
+        assert not result.is_signed()
+        assert result.as_tuple().exponent == 0  # the positive exponent is dropped, not carried
+        assert to_json_str(zero) == "0"
+        assert format_indian(zero) == "0"
+        assert to_json_str(quantize_amount(zero, places=2, policy=RoundingPolicy.HALF_UP)) == "0.00"
+        assert to_json_str(add(zero, D("1.5"))) == "1.5"
+        assert to_json_str(subtract(D("1.5"), zero)) == "1.5"
+
+
+LARGEST_DECIMAL_EXPONENT = 999_999_999_999_999_999  # the default decimal context cannot build more
+
+
+@pytest.mark.parametrize("exponent", [30, 31, 100, 10**6, 10**9, LARGEST_DECIMAL_EXPONENT])
+def test_zero_with_out_of_range_exponent_is_still_rejected_quickly(exponent: int) -> None:
+    # The accepted range is unchanged (a zero was already rejected from exponent 30). The error
+    # must name the real problem and must never build a huge string or integer.
+    zero = D(f"0E+{exponent}")
+    for call in (
+        lambda: to_decimal(zero),
+        lambda: to_json_str(zero),
+        lambda: format_indian(zero),
+        lambda: add(zero, D(1)),
+        lambda: total([zero]),
+        lambda: total([D(1), zero, D(2)]),
+        lambda: quantize_amount(zero, places=2, policy=RoundingPolicy.HALF_UP),
+    ):
+        with pytest.raises(MoneyError, match="zero amount has an out-of-range exponent"):
+            call()
+
+
+def test_bounds_for_zero_and_nonzero_values_are_unchanged() -> None:
+    assert to_decimal(D("1E+29")) == D("1E+29")  # largest legal magnitude form
+    assert to_decimal(D("9" * 30)) == D("9" * 30)
+    for too_big in (D("1E+30"), D("1E+100"), D("1" + "0" * 30)):
+        with pytest.raises(MoneyError, match="amount too large"):
+            to_decimal(too_big)
+    # a zero's exponent is its adjusted exponent (Decimal strips leading zero digits): 29 ok, 30 not
+    assert to_decimal(D((0, (0, 0, 0), 29))) == 0
+    with pytest.raises(MoneyError):
+        to_decimal(D((0, (0, 0, 0), 30)))
+    # places bound applies to zeros too
+    assert to_decimal(D("0E-12")).as_tuple().exponent == -12
+    for bad in (D("0E-13"), D("0E-20")):
+        with pytest.raises(MoneyError, match="too many decimal places"):
+            to_decimal(bad)
+
+
+def test_total_ignores_positive_exponent_of_zeros() -> None:
+    assert to_json_str(total([D("0E+29")])) == "0"
+    assert to_json_str(total([D("0E+29")] * 1000)) == "0"
+    assert to_json_str(total([D("5.5"), D("0E+29")])) == "5.5"  # scale not changed by the zero
+    assert to_json_str(total([D("0E+29"), D("5.5")])) == "5.5"
+    assert to_json_str(total([D("1E+29"), D("0E+29")])) == "1" + "0" * 29
+    assert to_json_str(total([D("-0E+7"), D("0E+3"), D("-0")])) == "0"
+    with pytest.raises(MoneyError):
+        total([D(1), D("0E+1000000000"), D(2)])  # rejected, no partial result, no hang
+
+
+def test_total_scale_rule_for_zeros_with_decimal_places_is_explicit() -> None:
+    # A zero with decimal places keeps the finest-scale rule ("0.00" totals as "0.00").
+    assert to_json_str(total([D("0.00"), D("0.00")])) == "0.00"
+    assert to_json_str(total([D(5), D("0.000")])) == "5.000"
+
+
+def test_total_never_scales_a_zero_even_if_validation_were_bypassed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Defence in depth: total() itself must not compute 10**exponent for a zero coefficient.
+    # Bypass the validation gate so a zero with an enormous exponent reaches the accumulator.
+    monkeypatch.setattr(money, "_need_decimal", lambda value: value)
+    huge_zero = D("0E+10000000")  # 10**10000000 would allocate several MB and take noticeable time
+    tracemalloc.start()
+    try:
+        result = total([huge_zero, D(1), huge_zero])
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result == D(1) and result.as_tuple().exponent == 0
+    assert peak < 200_000, f"zero was rescaled (peak {peak} bytes)"
