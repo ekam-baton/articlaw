@@ -3,7 +3,7 @@
 **Last updated:** 13 December 2026 (T-003 in review)
 **Stage:** Phase 1 (foundation). Docs, skeleton and CI, resume protocol and the decimal money module are merged. No workflow features exist.
 **Branch / commit:** `main` at merge commit 35c3c8f (PR #6, includes the exact order-independent `total()` and canonical zeros). Active task branch: `task/T-003-job-state-machine`.
-**Next task:** Owner: review and merge T-003; independent review of `core/money.py` (ChatGPT); T-000 leftovers (licence D-017, repository protections). Then T-004 (audit log, R3). T-007 and T-027 are also unblocked. Decisions D-023 to D-029 await owner acceptance except D-026 (accepted under delegation). Session start protocol: docs/RESUME.md.
+**Next task:** Owner: review and merge T-003; independent review of `core/money.py` (ChatGPT); T-000 leftovers (licence D-017, repository protections). Then T-004 (audit log, R3). T-007 and T-027 are also unblocked. Proposed decisions D-023 to D-029 are listed in docs/agent_handoff/T-003.md for the owner to add to docs/DECISIONS.md (D-026 was decided under the owner's delegation). Session start protocol: docs/RESUME.md.
 
 ## Maturity (labels: PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED)
 
@@ -12,7 +12,7 @@
 | Documentation set (spec v3.1, task guide v2.0, AGENTS.md, decisions, backlog, RESUME.md) | Merged (PRs #1, #3) | Owner merged |
 | Package skeleton, ruff, mypy, pytest, import-boundary test, secret-scan script, CI (T-001) | TESTED | PR #2 merged; CI green on `main`: quality jobs on Python 3.11 and 3.13 plus `core-without-optional-deps` |
 | Decimal money module `core/money.py` (T-002) | TESTED, **not independently reviewed** | 211 tests on `main` (PR #6, CI green on 3.11 and 3.13). R3 second-AI review (ChatGPT) pending; do not treat as approved |
-| Job state machine `core/state_machine.py` (T-003) | TESTED (R2), awaiting merge | 273 passed, 1 skipped locally in total (62 state machine tests); transition table is a proposal (D-028, D-029) |
+| Job state machine `core/state_machine.py` (T-003) | TESTED (R2), awaiting merge | 273 passed, 1 skipped locally in total (62 state machine tests); transition table is a proposal (proposed D-028, D-029 in the T-003 handoff) |
 | Everything else in docs/TASKS.md | PLANNED | No code |
 | Anything on the Windows machines | Nothing WINDOWS-VALIDATED | T-020 |
 
@@ -34,7 +34,7 @@ Quality tooling and CI (T-001) and the decimal money module (T-002); job state m
 - The secret scanner (`scripts/secret_scan.py`) is regex-based and scans current tracked files only. A one-off scan of all 10 commits on 12 Dec 2026 found one hit: a dummy string in the test file at commit d2756c8 (a false positive, renamed in the next commit). Any future history-scanning CI step must allow-list that commit. GitHub secret scanning (enabled) covers server-side history.
 - No Windows validation yet (T-020). Minimum Python 3.11 is an unvalidated choice for the Windows machines.
 - Upstream interfaces for LiteParse/OCRia and BitNet.cpp are documented but unverified by running software (MS Appendix E).
-- Decisions D-023 to D-029 (min Python 3.11; in-repo secret scan; money bounds; zero canonicalisation; Dr/Cr and blank handling; state machine table; retry policy) are in docs/DECISIONS.md; all are PROPOSED except D-026. Owner to accept or reject. The hash-locked lockfile follow-up is still a separate task.
+- Proposed decisions D-023 to D-029 (min Python 3.11; in-repo secret scan; money bounds; zero canonicalisation; Dr/Cr and blank handling; state machine table; retry policy) are listed in docs/agent_handoff/T-003.md and are NOT yet in docs/DECISIONS.md. Owner to add or reject. The hash-locked lockfile follow-up is still a separate task.
 
 ## Open questions
 O-01 to O-12 in MS §19.
