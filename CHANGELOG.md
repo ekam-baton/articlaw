@@ -3,6 +3,7 @@
 Records merged, user-visible changes only. Format: newest first. Maintained by the owner at merge time.
 
 ## Unreleased
+- T-003: job state machine `core/state_machine.py` (explicit transition table, bounded retries, idempotency keys, APPROVED only from NEEDS_REVIEW). Decisions D-023 to D-029 recorded.
 - T-002: decimal money module `core/money.py` (exact parsing, explicit-policy rounding, Indian grouping, JSON string serialisation). Independent review pending. Hardening PR adds exact negation regardless of decimal context and stricter input rules; `total()` is now order-independent and exact, and zeros with positive exponents are canonicalised (follow-up branch, pending review).
 - T-001: package skeleton, ruff, mypy, pytest, import-boundary test, secret-scan script and GitHub Actions CI.
 - docs: RESUME.md session start and handoff protocol.
