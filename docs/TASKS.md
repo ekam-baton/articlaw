@@ -21,7 +21,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-001 | Project skeleton, quality tooling and CI | MERGED | TESTED | R2 | T-000 | Claude / task/T-001-skeleton |
 | T-002 | Decimal money module | MERGED | TESTED (independent R3 review pending) | R3 | T-001 | Claude / task/T-002-decimal-money (PR #4); hardening PRs #5, #6 |
 | T-003 | Job state machine | MERGED | TESTED | R2 | T-001 | Claude / task/T-003-job-state-machine (PR #7) |
-| T-004 | Audit log with hash chain | CLAIMED | PLANNED | R3 | T-001 | Claude / task/T-004-audit-log |
+| T-004 | Audit log with hash chain | IN_REVIEW | TESTED (independent R3 review pending) | R3 | T-001 | Claude / task/T-004-audit-log |
 | T-005 | Sensitivity classes and policy gate | BACKLOG | PLANNED | R3 | T-004 | — |
 | T-006 | SQLite job store, migrations and dummy job | BACKLOG | PLANNED | R2 | T-003, T-004, T-005 | — |
 | T-007 | Synthetic bank statement fixture generator | BACKLOG | PLANNED | R2 | T-002 | — |
