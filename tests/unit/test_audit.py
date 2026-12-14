@@ -996,3 +996,191 @@ def test_verify_and_record_records_a_head_mismatch_on_an_intact_chain(tmp_path: 
     assert result.failure is VerifyFailure.HEAD_MISMATCH and result.recorded
     assert json.loads(lines(log)[-1])["outcome"] == "failed"
     assert log.verify().ok
+
+
+# --------------------------------------------- read-only verification, head export, launch
+
+
+def test_verification_is_read_only_and_never_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = make_log(tmp_path, 3)
+    before = log.path.read_bytes()
+    stamp = log.path.stat().st_mtime_ns
+    opened: list[int] = []
+    real_open, real_write = os.open, os.write
+
+    def spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        opened.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    def no_write(*args: Any, **kwargs: Any) -> int:
+        raise AssertionError("verification must not write")
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "write", no_write)
+    assert log.verify().ok
+    assert audit.verify_chain(log.path).ok
+    assert log.export_head().entries == 3
+    monkeypatch.setattr(os, "write", real_write)
+    wr = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+    assert opened and all(flags & wr == 0 for flags in opened)
+    assert log.path.read_bytes() == before and log.path.stat().st_mtime_ns == stamp
+
+
+def test_verifying_a_missing_log_does_not_create_it(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "audit.jsonl")
+    assert log.verify().ok
+    assert not log.path.exists()
+
+
+def test_verification_never_appends_even_when_the_chain_is_damaged(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 3)
+    data = lines(log)
+    data[1] = data[1].replace(b"job.step", b"job.xtep")
+    write(log, data)
+    before = log.path.read_bytes()
+    assert not log.verify().ok and not audit.verify_chain(log.path).ok
+    assert log.path.read_bytes() == before
+
+
+def test_verify_and_record_is_not_recursive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It verifies and appends in one locked pass; it never calls verify() or append()."""
+    log = make_log(tmp_path, 2)
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("recursive call")
+
+    monkeypatch.setattr(AuditLog, "append", boom)
+    monkeypatch.setattr(AuditLog, "verify", boom)
+    monkeypatch.setattr(audit, "verify_chain", boom)
+    assert log.verify_and_record().recorded
+
+
+def test_head_export_file_round_trips_and_is_private(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 4)
+    head = log.export_head()
+    target = tmp_path / "head.txt"
+    audit.write_head_export(head, target)
+    assert audit.read_head_export(target) == head
+    assert target.read_text(encoding="ascii") == head.to_text()
+    assert not (tmp_path / "head.txt.tmp").exists()
+    if sys.platform != "win32":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    newer = log.append({"actor": "owner", "action": "job.created"})
+    audit.write_head_export(log.export_head(), target)  # replaced atomically
+    assert audit.read_head_export(target).head_hash == newer.entry_hash
+
+
+@posix_only
+def test_head_export_refuses_a_symlink_destination_and_a_missing_directory(
+    tmp_path: Path,
+) -> None:
+    head = make_log(tmp_path, 1).export_head()
+    other = tmp_path / "other.txt"
+    other.write_text("keep me")
+    link = tmp_path / "head.txt"
+    link.symlink_to(other)
+    with pytest.raises(AuditCorruptError):
+        audit.write_head_export(head, link)
+    assert other.read_text() == "keep me"
+    with pytest.raises(AuditCorruptError):
+        audit.write_head_export(head, tmp_path / "nope" / "head.txt")
+
+
+def test_reading_an_invalid_head_export_is_refused(tmp_path: Path) -> None:
+    for index, content in enumerate(
+        (
+            b"",
+            b"junk",
+            b"articlaw-audit-head-v1 entries=1 head=" + b"g" * 64,
+            b"x" * 1000,
+            "é".encode(),
+        )
+    ):
+        path = tmp_path / f"h{index}.txt"
+        path.write_bytes(content)
+        with pytest.raises(AuditSchemaError):
+            audit.read_head_export(path)
+
+
+def test_truncation_is_detected_against_a_stored_head_file_and_not_without_one(
+    tmp_path: Path,
+) -> None:
+    log = make_log(tmp_path, 5)
+    head_file = tmp_path / "head.txt"
+    audit.write_head_export(log.export_head(), head_file)
+    write(log, lines(log)[:3])  # the last two entries are deleted
+    assert audit.verify_chain(log.path).ok  # a chain alone cannot see this
+    assert audit.verify_chain(log.path, audit.read_head_export(head_file)).failure is (
+        VerifyFailure.TRUNCATED
+    )
+
+
+@posix_only
+def test_a_log_created_with_broad_permissions_is_tightened_on_append(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 1)
+    log.path.chmod(0o644)
+    log.append({"actor": "owner", "action": "job.created"})
+    assert stat.S_IMODE(log.path.stat().st_mode) == 0o600
+
+
+def test_launch_check_on_a_new_install_is_ok_and_warns_that_no_head_was_checked(
+    tmp_path: Path,
+) -> None:
+    log = AuditLog(tmp_path / "audit.jsonl", clock=Clock())
+    check = audit.launch_check(log, tmp_path / "head.txt")
+    assert check.ok and check.recorded and not check.head_checked
+    assert json.loads(lines(log)[-1])["action"] == "audit.verify"
+
+
+def test_launch_check_compares_with_the_stored_head_and_audits_the_result(
+    tmp_path: Path,
+) -> None:
+    log = make_log(tmp_path, 3)
+    head_file = tmp_path / "head.txt"
+    audit.write_head_export(log.export_head(), head_file)
+    check = audit.launch_check(log, head_file, actor="owner")
+    assert check.ok and check.head_checked and check.recorded
+    last = json.loads(lines(log)[-1])
+    assert last["action"] == "audit.verify" and last["actor"] == "owner"
+    assert last["outcome"] == "ok" and audit.verify_chain(log.path).ok
+
+
+def test_launch_check_reports_truncation_and_records_it_because_the_chain_is_intact(
+    tmp_path: Path,
+) -> None:
+    log = make_log(tmp_path, 5)
+    head_file = tmp_path / "head.txt"
+    audit.write_head_export(log.export_head(), head_file)
+    write(log, lines(log)[:3])
+    check = audit.launch_check(log, head_file)
+    assert not check.ok and check.head_checked and check.recorded
+    assert check.result.failure is VerifyFailure.TRUNCATED
+    assert json.loads(lines(log)[-1])["outcome"] == "failed"
+
+
+def test_launch_check_on_a_compromised_chain_fails_and_writes_nothing(tmp_path: Path) -> None:
+    log = make_log(tmp_path, 4)
+    data = lines(log)
+    data[1] = data[1].replace(b"job.step", b"job.xtep")
+    write(log, data)
+    before = log.path.read_bytes()
+    check = audit.launch_check(log)
+    assert not check.ok and not check.recorded
+    assert check.result.failure is VerifyFailure.HASH_MISMATCH
+    assert log.path.read_bytes() == before
+
+
+def test_launch_check_treats_an_unreadable_head_file_as_a_failure_not_as_no_head(
+    tmp_path: Path,
+) -> None:
+    log = make_log(tmp_path, 2)
+    head_file = tmp_path / "head.txt"
+    head_file.write_bytes(b"garbage")
+    before = log.path.read_bytes()
+    check = audit.launch_check(log, head_file)
+    assert not check.ok and not check.head_checked and not check.recorded
+    assert log.path.read_bytes() == before
