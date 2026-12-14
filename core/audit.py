@@ -24,14 +24,19 @@ Event fields (allowlist, supplied by callers): ``actor``, ``action``, ``job_id``
 ``seq``, ``ts`` (UTC), ``prev_hash`` and ``entry_hash``; callers may not set them.
 
 Storage: one canonical JSON object per line (JSON Lines), opened append-only, written with a
-single write, flushed and fsynced. New files are created with mode 0o600 where the OS honours
-it. Appends hold an exclusive OS file lock so two processes (worker and dashboard) cannot fork
+single write, flushed and fsynced. EVERY append first verifies the WHOLE existing chain
+(every line, every link, the genesis link, the last entry) under the same lock that guards the
+write, and refuses, writing nothing and repairing nothing, if any part is damaged. That makes each
+append O(size of the log), a deliberate cost; rotation or checkpointing is a later task.
+New files are created with mode 0o600 where the OS honours it. Appends hold an exclusive OS
+file lock so two processes (worker and dashboard) cannot fork
 the chain. Symbolic links and non-regular files are refused where the OS supports it. The
 Windows lock path (``msvcrt``) is NOT validated yet (T-020).
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -61,10 +66,14 @@ __all__ = [
     "AuditLog",
     "AuditSchemaError",
     "HeadExport",
+    "LaunchCheck",
     "VerifyFailure",
     "VerifyResult",
     "canonical_bytes",
+    "launch_check",
+    "read_head_export",
     "verify_chain",
+    "write_head_export",
 ]
 
 GENESIS_HASH: Final = "0" * 64
@@ -318,6 +327,48 @@ class HeadExport:
         return cls(entries=int(match[1]), head_hash=match[2])
 
 
+def write_head_export(head: HeadExport, destination: Path | str) -> None:
+    """Write ``head`` to ``destination`` atomically (temp file, fsync, rename), mode 0600.
+
+    ``destination`` should be a location that is NOT on the same machine's workspace (a USB
+    drive, a mail attachment, a cloud note): a head kept next to the log protects nothing against
+    someone who can rewrite both. Refuses to overwrite a symbolic link.
+    """
+    target = Path(destination)
+    if target.is_symlink():
+        raise AuditCorruptError("head export destination is a symbolic link")
+    if not target.parent.is_dir():
+        raise AuditCorruptError("head export directory does not exist")
+    temp = target.with_name(target.name + ".tmp")
+    fd = os.open(
+        temp,
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        _write_all(fd, head.to_text().encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temp, target)
+    _fsync_directory(target.parent)
+
+
+def read_head_export(source: Path | str) -> HeadExport:
+    """Read a head export file. Raises ``AuditSchemaError`` if it is not a valid export."""
+    data = Path(source).read_bytes()
+    if len(data) > 256:
+        raise AuditSchemaError("not a head export")
+    try:
+        return HeadExport.from_text(data.decode("ascii"))
+    except UnicodeDecodeError:
+        raise AuditSchemaError("not a head export") from None
+
+
 # ------------------------------------------------------------------ verification
 
 
@@ -345,14 +396,24 @@ class VerifyResult:
     recorded: bool = False  # True when this result was itself written to the log
 
 
-def _open_fd(path: Path, *, create: bool) -> int:
-    flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    if create:
-        flags |= os.O_CREAT
-    fd = os.open(path, flags, 0o600)
+def _open_fd(path: Path, *, create: bool, readonly: bool = False) -> int:
+    """Open the log. ``readonly`` is used by verification, which must never be able to write."""
+    extra = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if readonly:
+        fd = os.open(path, os.O_RDONLY | extra)
+    else:
+        flags = os.O_RDWR | os.O_APPEND | extra
+        if create:
+            flags |= os.O_CREAT
+        fd = os.open(path, flags, 0o600)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise AuditCorruptError("audit log path is not a regular file")
+    if not readonly and sys.platform != "win32":
+        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        if mode & 0o077:  # a log made earlier with broader rights: tighten, best effort
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
     return fd
 
 
@@ -360,7 +421,7 @@ _THREAD_LOCK = threading.Lock()  # fcntl.flock is per open file; this orders thr
 
 
 @contextmanager
-def _locked(fd: int) -> Iterator[None]:
+def _locked(fd: int, *, shared: bool = False) -> Iterator[None]:
     with _THREAD_LOCK:
         if sys.platform == "win32":  # pragma: no cover  (Windows is not validated yet, T-020)
             os.lseek(fd, 0, os.SEEK_SET)
@@ -371,7 +432,7 @@ def _locked(fd: int) -> Iterator[None]:
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             try:
                 yield
             finally:
@@ -437,9 +498,13 @@ def verify_chain(path: Path | str, expected: HeadExport | None = None) -> Verify
     lines, schema violations and an incomplete final line. Detects truncation and a rewritten
     history only when ``expected`` (a head exported earlier, ideally stored off this machine) is
     given. A missing file is an empty log, unless ``expected`` says entries should exist.
+
+    READ ONLY: the file is opened read-only under a shared lock; this function cannot write.
+    It does not append the result to the log; ``AuditLog.verify_and_record`` does that, and only
+    when the stored chain is intact (a compromised chain cannot reliably record its own failure).
     """
     try:
-        fd = _open_fd(Path(path), create=False)
+        fd = _open_fd(Path(path), create=False, readonly=True)
     except FileNotFoundError:
         if expected is not None and expected.entries > 0:
             return VerifyResult(False, 0, GENESIS_HASH, VerifyFailure.TRUNCATED, 0)
@@ -449,7 +514,7 @@ def verify_chain(path: Path | str, expected: HeadExport | None = None) -> Verify
     except OSError:  # for example a symbolic link refused with O_NOFOLLOW
         return VerifyResult(False, 0, GENESIS_HASH, VerifyFailure.NOT_A_REGULAR_FILE, 0)
     try:
-        with _locked(fd):
+        with _locked(fd, shared=True):  # read only: never writes, never repairs
             return _verify_fd(fd, expected)
     finally:
         os.close(fd)
@@ -468,28 +533,18 @@ def _timestamp(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _read_tail_state(fd: int) -> tuple[int, str]:
-    """Return (next_seq, prev_hash) from the last entry, refusing an unusable tail."""
-    size = os.fstat(fd).st_size
-    if size == 0:
-        return 0, GENESIS_HASH
-    window = min(size, MAX_LINE_BYTES + 2)
-    os.lseek(fd, size - window, os.SEEK_SET)
-    data = os.read(fd, window)
-    if not data.endswith(b"\n"):
-        raise AuditCorruptError("final line is incomplete; verify and recover before appending")
-    start = data.rfind(b"\n", 0, len(data) - 1) + 1
-    if start == 0 and size > window:
-        raise AuditCorruptError("final line is too long")
-    try:
-        entry = _parse_line(data[start:-1])
-    except ValueError:
-        raise AuditCorruptError("final entry is unreadable") from None
-    if entry.line() != data[start:] or _hash_body(entry.body()) != entry.entry_hash:
-        raise AuditCorruptError("final entry fails its own integrity check")
-    if start == 0 and entry.seq != 0:
-        raise AuditCorruptError("first entry has a wrong sequence number")
-    return entry.seq + 1, entry.entry_hash
+# Failures that _verify_fd can only report after the WHOLE chain was read and found intact:
+# they compare the intact chain with an exported head. Every other failure means the stored
+# chain itself is damaged, and nothing may be appended to it.
+_CHAIN_INTACT_KINDS: Final = frozenset({VerifyFailure.TRUNCATED, VerifyFailure.HEAD_MISMATCH})
+
+
+def _refuse_damaged(result: VerifyResult) -> AuditCorruptError:
+    kind = result.failure.value.lower().replace("_", " ") if result.failure else "unknown"
+    return AuditCorruptError(
+        f"audit chain failed verification ({kind} at entry {result.failed_at}); "
+        "refusing to append; nothing was written and the log was not repaired"
+    )
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -520,8 +575,12 @@ class AuditLog:
         fd = _open_fd(self._path, create=True)
         try:
             with _locked(fd):
-                seq, prev = _read_tail_state(fd)
-                entry = _make_entry(fields, seq, ts, prev)
+                # Verify the WHOLE chain under the same lock that guards the write, so the
+                # chain that was checked is the chain that is extended.
+                chain = _verify_fd(fd, None)
+                if not chain.ok:
+                    raise _refuse_damaged(chain)
+                entry = _make_entry(fields, chain.entries, ts, chain.head_hash)
                 line = entry.line()
                 if len(line) > MAX_LINE_BYTES:
                     raise AuditSchemaError("event is too large")
@@ -542,21 +601,42 @@ class AuditLog:
     ) -> VerifyResult:
         """Verify the chain and append the result as an ``audit.verify`` event.
 
-        ``recorded`` is False when the result could not be written (for example the tail is
-        corrupt); the caller must then surface the failure itself.
+        Verification and append happen under one lock, so nothing can change the file between
+        them. If the stored chain is itself damaged, NOTHING is appended (the log is never
+        extended or repaired past damage) and ``recorded`` is False: the caller must surface the
+        failure. A truncation or head mismatch against ``expected`` leaves the stored chain
+        intact, so that result is recorded.
         """
-        result = self.verify(expected)
+        _validated_event({"actor": actor, "action": "audit.verify"}, _CALLER_FIELDS)
+        ts = _timestamp(self._clock())
+        if not self._path.parent.is_dir():
+            raise AuditCorruptError("audit log directory does not exist")
+        existed = self._path.exists()
+        fd = _open_fd(self._path, create=True)
         try:
-            self.append(
-                {
-                    "actor": actor,
-                    "action": "audit.verify",
-                    "outcome": "ok" if result.ok else "failed",
-                    "object_hashes": {"chain_head": result.head_hash},
-                }
-            )
-        except (AuditCorruptError, OSError):
-            return result
+            with _locked(fd):
+                result = _verify_fd(fd, expected)
+                if not result.ok and result.failure not in _CHAIN_INTACT_KINDS:
+                    return result
+                entry = _make_entry(
+                    {
+                        "actor": actor,
+                        "action": "audit.verify",
+                        "job_id": None,
+                        "object_hashes": {"chain_head": result.head_hash},
+                        "override_reason": None,
+                        "outcome": "ok" if result.ok else "failed",
+                    },
+                    result.entries,
+                    ts,
+                    result.head_hash,
+                )
+                _write_all(fd, entry.line())
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        if not existed:
+            _fsync_directory(self._path.parent)
         return replace(result, recorded=True)
 
     def export_head(self) -> HeadExport:
@@ -565,6 +645,43 @@ class AuditLog:
         if not result.ok:
             raise AuditCorruptError("refusing to export the head of a log that fails verification")
         return HeadExport(entries=result.entries, head_hash=result.head_hash)
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchCheck:
+    """Outcome of the start-up verification. The application must not start normal work, and
+    must show the failure to the owner, unless ``ok`` is True."""
+
+    ok: bool
+    result: VerifyResult
+    head_checked: bool  # False when no externally stored head was available to compare with
+    recorded: bool  # the result was appended to the log (only possible when the chain is intact)
+
+
+def launch_check(
+    log: AuditLog, head_export_path: Path | str | None = None, *, actor: str = "system"
+) -> LaunchCheck:
+    """Verify the audit chain at application start (MS 4.5) and audit the result.
+
+    If ``head_export_path`` names an existing head export, the chain is also compared with it, so
+    truncation of the final entries is detected. With no head file, only internal consistency is
+    checked and ``head_checked`` is False: the caller should warn the owner. An unreadable or
+    invalid head file is a FAILURE (it is never treated as "no head").
+
+    A compromised chain is not appended to (it cannot reliably audit its own failure): ``ok`` is
+    False, ``recorded`` is False, and the caller must surface the failure by another route.
+    """
+    expected: HeadExport | None = None
+    if head_export_path is not None and Path(head_export_path).exists():
+        try:
+            expected = read_head_export(head_export_path)
+        except (AuditSchemaError, OSError):
+            result = VerifyResult(False, 0, GENESIS_HASH, VerifyFailure.HEAD_MISMATCH, 0)
+            return LaunchCheck(False, result, head_checked=False, recorded=False)
+    result = log.verify_and_record(expected, actor=actor)
+    return LaunchCheck(
+        ok=result.ok, result=result, head_checked=expected is not None, recorded=result.recorded
+    )
 
 
 def _fsync_directory(directory: Path) -> None:

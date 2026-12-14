@@ -11,7 +11,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - T-001 `MERGED` (PR #2); CI green on `main`.
 - T-002 `MERGED` (PR #4); hardening merged in PRs #5 and #6 (exact negation, order-independent exact `total()`, canonical zeros). It is R3 and has **not** been independently reviewed; the owner is arranging a ChatGPT review. Do not record T-002 as independently approved until the review is in the repo.
 - T-003 `MERGED` (PR #7); CI green on `main`. Its table and retry policy are proposals pending the owner's decision (proposed D-028, D-029).
-- T-004 `MERGED` (PR #10), started on the owner's instruction of 13 Dec 2026. R3: no independent second-AI review is recorded in the repo; do not record it as independently approved until one is.
+- T-004 `MERGED` (PR #10), started on the owner's instruction of 13 Dec 2026. R3: the independent review returned REJECT (append did not verify the whole chain); remediation is in PR #13 (`task/T-004-full-chain-verify`), awaiting re-review. Not independently approved.
 - T-005 `CLAIMED` by Claude on `task/T-005-policy-gate`, on the owner's instruction of 13 Dec 2026 (it was BACKLOG; the owner told the agent to continue). R3: needs an independent second-AI review before merge.
 
 **Risk tiers:** R1 docs/tooling; R2 normal; R3 money, audit, policy, export gate, LLM gateway, Telegram auth, secrets (needs a second-AI diff review). **Optional** tasks never block other tasks.
@@ -22,7 +22,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-001 | Project skeleton, quality tooling and CI | MERGED | TESTED | R2 | T-000 | Claude / task/T-001-skeleton |
 | T-002 | Decimal money module | MERGED | TESTED (independent R3 review pending) | R3 | T-001 | Claude / task/T-002-decimal-money (PR #4); hardening PRs #5, #6 |
 | T-003 | Job state machine | MERGED | TESTED | R2 | T-001 | Claude / task/T-003-job-state-machine (PR #7) |
-| T-004 | Audit log with hash chain | MERGED | TESTED (independent R3 review not recorded) | R3 | T-001 | Claude / task/T-004-audit-log |
+| T-004 | Audit log with hash chain | IN_REVIEW | TESTED (review REJECTED merged code; remediation re-review pending) | R3 | T-001 | Claude / task/T-004-full-chain-verify |
 | T-005 | Sensitivity classes and policy gate | IN_REVIEW | TESTED (independent R3 review pending) | R3 | T-004 | Claude / task/T-005-policy-gate |
 | T-006 | SQLite job store, migrations and dummy job | BACKLOG | PLANNED | R2 | T-003, T-004, T-005 | — |
 | T-007 | Synthetic bank statement fixture generator | BACKLOG | PLANNED | R2 | T-002 | — |
