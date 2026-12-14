@@ -11,8 +11,8 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - T-001 `MERGED` (PR #2); CI green on `main`.
 - T-002 `MERGED` (PR #4); hardening merged in PRs #5 and #6 (exact negation, order-independent exact `total()`, canonical zeros). It is R3 and has **not** been independently reviewed; the owner is arranging a ChatGPT review. Do not record T-002 as independently approved until the review is in the repo.
 - T-003 `MERGED` (PR #7); CI green on `main`. Its table and retry policy are proposals pending the owner's decision (proposed D-028, D-029).
-- T-004 `MERGED` (PR #10), started on the owner's instruction of 13 Dec 2026. R3: no independent second-AI review is recorded in the repo; do not record it as independently approved until one is.
-- T-005 `MERGED` (PR #11) at commit 14bb995, which lacks approval expiry. The owner decided on 13 Dec 2026 that approvals must expire; that landed too late for PR #11 and is in the follow-up PR from `task/T-005-approval-expiry` (still IN_REVIEW until merged). R3: no independent second-AI review is recorded; do not record T-005 as independently approved.
+- T-004 `MERGED` (PR #10), started on the owner's instruction of 13 Dec 2026. R3: the independent review returned REJECT (append did not verify the whole chain); the fix is in PR #13 (`task/T-004-full-chain-verify`) and is also contained in PR #12. Not independently approved.
+- T-005 `MERGED` (PR #11) at commit 14bb995, which lacks approval expiry. The owner decided on 13 Dec 2026 that approvals must expire; that landed too late for PR #11 and is in the follow-up PR from `task/T-005-approval-expiry` (still IN_REVIEW until merged). R3: the independent review returned REJECT (provider registration bypass, audit gate bypass, payload binding, approval reuse); the remediation is in PR #12 and is awaiting re-review. Do not record T-005 as independently approved.
 
 **Risk tiers:** R1 docs/tooling; R2 normal; R3 money, audit, policy, export gate, LLM gateway, Telegram auth, secrets (needs a second-AI diff review). **Optional** tasks never block other tasks.
 
@@ -142,6 +142,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 
 **T-017 Provider-independent LLM gateway** (Spec: MS §6, §5)
 - One gateway, policy before every call
+- Must follow the gateway contract in the `core/policy.py` docstring: redact with `core.redaction`, show `RedactionResult.preview()`, approve that exact result, call `PolicyGate.require` before every provider call, send exactly `result.text`, call `check_transfer` immediately before sending, never fall back to unredacted content, record the transfer
 - No silent local-to-cloud move
 - Contract suite for every provider
 

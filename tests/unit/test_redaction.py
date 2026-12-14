@@ -235,3 +235,59 @@ def test_redaction_time_stays_linear_on_hostile_input(hostile: str) -> None:
     start = time.perf_counter()
     R.redact(hostile)
     assert time.perf_counter() - start < 5.0  # measured ~0.02-0.06 s; quadratic took 38 s
+
+
+# ------------------------------------------------------------------ warning text and seal
+
+
+def test_the_preview_warning_states_every_known_way_redaction_can_fail() -> None:
+    lowered = PREVIEW_WARNING.lower()
+    for phrase in (
+        "heuristic",
+        "not guaranteed",
+        "split identifiers",
+        "unusually spaced identifiers",
+        "obfuscated identifiers",
+        "may evade detection",
+        "names, addresses, company names and free text are not detected",
+        "read every line",
+    ):
+        assert phrase in lowered, phrase
+    assert "does not replace a person" in lowered
+    for forbidden in ("guarantees", "perfect", "fully redacted", "safe to send"):
+        assert forbidden not in lowered
+
+
+def test_every_preview_starts_with_the_full_warning() -> None:
+    for text in ("", "plain text", "PAN ABCDE1234F"):
+        assert R.redact(text).preview().startswith(PREVIEW_WARNING)
+
+
+def test_results_made_by_the_redactor_are_recognised() -> None:
+    from core.redaction import is_issued_result
+
+    assert is_issued_result(R.redact("PAN ABCDE1234F"))
+    assert is_issued_result(R.redact(""))
+
+
+def test_a_hand_built_or_copied_result_is_not_recognised() -> None:
+    import dataclasses
+
+    from core.redaction import RedactionResult, is_issued_result
+
+    genuine = R.redact("PAN ABCDE1234F")
+    assert not is_issued_result(RedactionResult(text=genuine.text, findings=genuine.findings))
+    assert not is_issued_result(dataclasses.replace(genuine, text="PAN ABCDE1234F"))
+    assert not is_issued_result(dataclasses.replace(genuine, _seal="0" * 64))
+    assert not is_issued_result(dataclasses.replace(genuine, _seal=None))
+    assert dataclasses.replace(genuine, findings=()).text == genuine.text  # findings are not sealed
+    for bad in (None, "text", genuine.text, object(), genuine.sha256):
+        assert not is_issued_result(bad)
+
+
+def test_the_seal_does_not_show_in_the_repr_or_equality() -> None:
+    result = R.redact("PAN ABCDE1234F")
+    assert result._seal not in repr(result)
+    from core.redaction import RedactionResult
+
+    assert result == RedactionResult(text=result.text, findings=result.findings)

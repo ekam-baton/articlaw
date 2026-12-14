@@ -20,9 +20,11 @@ Design:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import re
+import secrets
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Final, Protocol
 
@@ -35,14 +37,18 @@ __all__ = [
     "Redactor",
     "RedactionResult",
     "StructuredIdentifierRedactor",
+    "is_issued_result",
     "payload_sha256",
 ]
 
 PREVIEW_WARNING: Final = (
-    "Redaction is heuristic and incomplete. Only structured identifiers (PAN, Aadhaar, GSTIN, "
-    "IFSC, e-mail, mobile numbers, long account-like numbers) are masked. Names, addresses, "
-    "company names and free text are NOT detected and remain visible. Read every line before "
-    "approving."
+    "Redaction is heuristic and NOT guaranteed to remove every sensitive detail. Only "
+    "structured identifiers (PAN, Aadhaar, GSTIN, IFSC, e-mail, mobile numbers, long "
+    "account-like numbers) are masked, and only when they appear in a recognisable shape. "
+    "Split identifiers, unusually spaced identifiers and obfuscated identifiers may evade "
+    "detection. Names, addresses, company names and free text are NOT detected and remain "
+    "visible. Automated redaction does not replace a person: read every line of this preview "
+    "before approving."
 )
 
 
@@ -78,6 +84,7 @@ class RedactionResult:
     text: str
     findings: tuple[Finding, ...]
     warning: str = PREVIEW_WARNING
+    _seal: object = field(default=None, repr=False, compare=False)
 
     @property
     def sha256(self) -> str:
@@ -93,6 +100,28 @@ class RedactionResult:
     def preview(self) -> str:
         """Text to show the approver: the warning first, then exactly what would be sent."""
         return f"{self.warning}\n\n{self.text}"
+
+
+_SEAL_KEY: Final = secrets.token_bytes(32)  # per process; never stored or logged
+
+
+def _seal_for(text: str) -> str:
+    return hmac.new(_SEAL_KEY, text.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
+
+
+def is_issued_result(result: object) -> bool:
+    """True only for a ``RedactionResult`` produced by a redactor of this module, whose text is
+    still exactly the text it produced.
+
+    The seal is a keyed hash of the text, so copying a result with different text (for example
+    ``dataclasses.replace``) invalidates it. The policy gate accepts payloads only in this form,
+    so a caller cannot hand it the hash of some other text. Python cannot stop deliberate forgery
+    by code running in the same process.
+    """
+    if type(result) is not RedactionResult or type(result.text) is not str:
+        return False
+    seal = result._seal
+    return type(seal) is str and hmac.compare_digest(seal, _seal_for(result.text))
 
 
 class Redactor(Protocol):
@@ -181,4 +210,5 @@ class StructuredIdentifierRedactor:
             pieces.append(f"[REDACTED:{finding.kind.value}]")
             cursor = finding.end
         pieces.append(text[cursor:])
-        return RedactionResult(text="".join(pieces), findings=findings)
+        text_out = "".join(pieces)
+        return RedactionResult(text=text_out, findings=findings, _seal=_seal_for(text_out))

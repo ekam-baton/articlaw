@@ -1,10 +1,37 @@
 """Sensitivity classes and the routing policy gate (MS sections 5 and 6.4, T-005). R3 tier.
 
-Rule of the module: FAIL CLOSED. Anything unknown, malformed, mismatched or unrecorded is denied.
-``decide_route`` never raises for bad input; it returns a denied ``Decision``. ``PolicyGate``
-refuses to hand out an allowed decision unless its audit event was written.
+THE PUBLIC INTERFACE IS ``PolicyGate`` AND NOTHING ELSE.
+-------------------------------------------------------
+``PolicyGate.authorise`` / ``require`` derive everything themselves and write the audit event
+BEFORE they hand out an ``Authorisation``. The gateway (T-017) must only send data when
+``PolicyGate.check_transfer`` accepts the ``Authorisation``. A ``Decision`` on its own, and the
+internal evaluator ``_evaluate_route``, grant NOTHING: ``Decision.allowed`` is advisory. Python
+cannot stop deliberately malicious code in the same process from forging objects; the aim is that
+the secure path is the only convenient one and that accidental bypass fails closed.
 
-Decision table (``decide_route``):
+What the gate refuses to trust from callers
+  - LOCALITY. Callers name a provider and the endpoint they are about to use. Locality comes from
+    the ``ProviderRegistry`` entry made at registration (LOCAL needs a loopback endpoint, D-013).
+    An unregistered provider, or one whose endpoint no longer matches its registration, is denied
+    until it is registered again.
+  - PAYLOAD HASH. A remote transfer of INTERNAL or CLIENT_CONFIDENTIAL data takes a genuine
+    ``RedactionResult`` from ``core.redaction``; the hash is ``RedactionResult.sha256`` and is
+    never caller-supplied.
+
+MANDATORY GATEWAY CONTRACT (for T-017; not implemented here, the gateway does not exist yet)
+  1. Redact with ``core.redaction`` and keep the ``RedactionResult``.
+  2. Show the approver ``RedactionResult.preview()`` (it carries the heuristic-redaction warning).
+  3. Create the approval for exactly that result (``Approval.grant_for``).
+  4. Call ``PolicyGate.require(..., payload=result, approval=approval)`` for every provider call.
+  5. Send exactly ``result.text``; call ``check_transfer(auth, ..., payload_text=result.text)``
+     immediately before sending. Never rebuild, edit or substitute the payload after approval and
+     never fall back to the unredacted content.
+  6. Record the transfer in the audit log yourself.
+
+Fail closed: anything unknown, malformed, mismatched or unrecorded is denied. The evaluator never
+raises for bad input; it returns a denied ``Decision``.
+
+Evaluation table (``_evaluate_route``):
 
 ==================  ========  =====================================================
 sensitivity         locality  result
@@ -21,8 +48,9 @@ An approval is valid only if it binds exactly to this job, this provider and the
 exact redacted payload being sent. Change any of the three and it is void. Approvals also EXPIRE:
 each carries ``expires_at`` (at most ``MAX_APPROVAL_LIFETIME`` after it was granted; the default
 from ``Approval.grant`` is ``DEFAULT_APPROVAL_LIFETIME``). At or after ``expires_at``, or before
-``approved_at`` (clock skew), the approval is void. Approvals are not single-use: within their
-lifetime the same approval covers repeats of the identical payload to the same provider.
+``approved_at`` (clock skew), the approval is void. Approvals are NOT single-use: within their
+lifetime the same approval covers repeats of the identical payload to the same provider. That
+reuse is a known risk; single use is an open owner decision (proposed D-035).
 
 Providers: ``register_provider`` refuses a LOCAL label on a non-loopback endpoint (D-013). It
 never resolves DNS: only the literal host ``localhost`` and loopback IP literals count as
@@ -36,30 +64,36 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
+import secrets
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Final, TypeGuard
 from urllib.parse import urlsplit
 
 from core.audit import AuditEntry, AuditLog
+from core.redaction import RedactionResult, is_issued_result
+from core.redaction import payload_sha256 as _sha256_text
 
 __all__ = [
     "DEFAULT_APPROVAL_LIFETIME",
     "MAX_APPROVAL_LIFETIME",
     "Approval",
+    "Authorisation",
     "Decision",
     "Locality",
     "PolicyAuditError",
     "PolicyDenied",
     "PolicyError",
     "PolicyGate",
+    "PolicyTransferError",
     "ProviderRegistration",
+    "ProviderRegistry",
     "Reason",
     "Sensitivity",
     "Verdict",
-    "decide_route",
     "fallback_permitted",
     "is_loopback_endpoint",
     "register_provider",
@@ -72,6 +106,10 @@ _APPROVAL_DOMAIN: Final = b"articlaw-approval-v2\n"
 DEFAULT_APPROVAL_LIFETIME: Final = timedelta(minutes=15)
 MAX_APPROVAL_LIFETIME: Final = timedelta(hours=24)
 _PROVIDER_DOMAIN: Final = b"articlaw-provider-v1\n"
+_ENDPOINT_DOMAIN: Final = b"articlaw-endpoint-v1\n"
+_REGISTRATION_DOMAIN: Final = b"articlaw-registration-v1\n"
+_MINT: Final = object()  # seal for objects only this module should create
+_NO_PAYLOAD: Final = _sha256_text("")  # placeholder hash when a route carries no payload binding
 
 
 class PolicyError(Exception):
@@ -82,6 +120,10 @@ class PolicyDenied(PolicyError):  # noqa: N818  (name fixed by MS 6.6 error taxo
     def __init__(self, decision: Decision) -> None:
         super().__init__(f"policy denied: {decision.reason.value}")
         self.decision = decision
+
+
+class PolicyTransferError(PolicyError):
+    """An authorisation does not cover the transfer that is about to happen."""
 
 
 class PolicyAuditError(PolicyError):
@@ -118,6 +160,9 @@ class Reason(Enum):
     DENY_APPROVAL_PAYLOAD = "deny_approval_payload"
     DENY_APPROVAL_EXPIRED = "deny_approval_expired"
     DENY_APPROVAL_NOT_YET_VALID = "deny_approval_not_yet_valid"
+    DENY_PROVIDER_UNREGISTERED = "deny_provider_unregistered"
+    DENY_PROVIDER_CHANGED = "deny_provider_changed"
+    DENY_PAYLOAD_NOT_REDACTED = "deny_payload_not_redacted"
 
 
 _ALLOW_REASONS: Final = frozenset(
@@ -151,6 +196,29 @@ class Approval:
         if type(lifetime) is not timedelta or type(now) is not datetime:
             raise ValueError("invalid time")
         return cls(job_id, provider, payload_sha256, approver, now, now + lifetime)
+
+    @classmethod
+    def grant_for(
+        cls,
+        result: RedactionResult,
+        *,
+        job_id: str,
+        provider: str,
+        approver: str,
+        now: datetime,
+        lifetime: timedelta = DEFAULT_APPROVAL_LIFETIME,
+    ) -> Approval:
+        """Approve exactly what a genuine ``RedactionResult`` holds (its own hash)."""
+        if not is_issued_result(result):
+            raise ValueError("approvals are granted for a genuine redaction result")
+        return cls.grant(
+            job_id=job_id,
+            provider=provider,
+            payload_sha256=result.sha256,
+            approver=approver,
+            now=now,
+            lifetime=lifetime,
+        )
 
     def __post_init__(self) -> None:
         if not _is_job_id(self.job_id):
@@ -186,6 +254,32 @@ class Approval:
 
 
 @dataclass(frozen=True, slots=True)
+class Authorisation:
+    """Capability issued by ``PolicyGate`` AFTER its audit event was written.
+
+    It cannot be built without the module seal, and the gate that issued it only accepts it back
+    if it is the very object it issued. It is bound to a job, a provider registration, the exact
+    payload hash (when one is required) and the approval's expiry.
+    """
+
+    nonce: str
+    job_id: str
+    provider: str
+    sensitivity: Sensitivity
+    locality: Locality
+    registration: str  # fingerprint of the registration it was issued under
+    payload_sha256: str | None
+    expires_at: datetime | None
+    audit_seq: int
+    audit_entry_hash: str
+    _seal: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._seal is not _MINT:
+            raise PolicyError("authorisations are issued only by PolicyGate")
+
+
+@dataclass(frozen=True, slots=True)
 class Decision:
     verdict: Verdict
     reason: Reason
@@ -195,13 +289,18 @@ class Decision:
     provider: str | None = None
     payload_sha256: str | None = None
     approval_fingerprint: str | None = None
+    authorisation: Authorisation | None = None
 
     def __post_init__(self) -> None:
         if (self.verdict is Verdict.ALLOW) != (self.reason in _ALLOW_REASONS):
             raise ValueError("verdict and reason disagree")
+        if self.authorisation is not None and self.verdict is not Verdict.ALLOW:
+            raise ValueError("a denied decision cannot carry an authorisation")
 
     @property
     def allowed(self) -> bool:
+        """ADVISORY: the evaluation result. It authorises nothing; only an ``Authorisation``
+        issued by ``PolicyGate`` (after the audit write) permits a transfer."""
         return self.verdict is Verdict.ALLOW and self.reason in _ALLOW_REASONS
 
 
@@ -217,7 +316,7 @@ def _is_hash(value: object) -> TypeGuard[str]:
     return type(value) is str and _HASH_RE.fullmatch(value) is not None
 
 
-def decide_route(
+def _evaluate_route(
     sensitivity: object,
     provider_locality: object,
     approval: object = None,
@@ -227,7 +326,9 @@ def decide_route(
     payload_sha256: object,
     now: object,
 ) -> Decision:
-    """Decide whether this exact payload may go to this provider. Total: never raises, fails closed.
+    """INTERNAL evaluator: decide whether this payload MAY go to this provider. Grants nothing.
+
+    Total: never raises, fails closed. Application code must use ``PolicyGate`` instead.
 
     ``payload_sha256`` is the hash of the exact (redacted) payload about to be sent. ``now`` is a
     timezone-aware datetime from the caller's clock; it is used only to check approval expiry.
@@ -323,15 +424,43 @@ def is_loopback_endpoint(base_url: object) -> bool:
     return address.is_loopback
 
 
+def _endpoint_fingerprint(base_url: str | None) -> str:
+    material = b"" if base_url is None else base_url.encode("utf-8", "surrogatepass")
+    return hashlib.sha256(_ENDPOINT_DOMAIN + material).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderRegistration:
-    """A provider whose label has been checked. Holds no URL, to keep it out of logs."""
+    """A provider whose label and endpoint were validated. Holds no URL, only its fingerprint."""
 
     name: str
     locality: Locality
+    endpoint_fingerprint: str
 
     def fingerprint(self) -> str:
-        return hashlib.sha256(_PROVIDER_DOMAIN + self.name.encode("ascii")).hexdigest()
+        """Identifies this exact (name, locality, endpoint) combination."""
+        material = f"{self.name}\n{self.locality.value}\n{self.endpoint_fingerprint}"
+        return hashlib.sha256(_REGISTRATION_DOMAIN + material.encode("ascii")).hexdigest()
+
+    def name_fingerprint(self) -> str:
+        return _provider_hash(self.name)
+
+
+def _provider_hash(name: str) -> str:
+    return hashlib.sha256(_PROVIDER_DOMAIN + name.encode("ascii")).hexdigest()
+
+
+def _valid_endpoint_text(base_url: object) -> TypeGuard[str]:
+    if type(base_url) is not str or not base_url or len(base_url) > 2048:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ch == "\\" for ch in base_url):
+        return False
+    try:
+        parts = urlsplit(base_url)
+        _ = parts.port
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and parts.hostname is not None
 
 
 def register_provider(
@@ -340,7 +469,11 @@ def register_provider(
     """Validate a provider label at registration. Raises ``PolicyError`` if it is not credible.
 
     - LOCAL needs either no endpoint (a controlled local process) or a loopback endpoint.
-    - REMOTE needs an endpoint. A REMOTE label on a loopback endpoint is allowed (stricter).
+    - REMOTE needs a well-formed http(s) endpoint. A REMOTE label on a loopback endpoint is
+      allowed (stricter).
+
+    The result only proves the combination was checked. ``PolicyGate`` trusts nothing but the
+    entries of its own ``ProviderRegistry``.
     """
     if not _is_name(name):
         raise PolicyError("invalid provider name")
@@ -351,27 +484,82 @@ def register_provider(
             raise PolicyError("provider labelled LOCAL has a non-loopback endpoint")
     elif base_url is None:
         raise PolicyError("a REMOTE provider needs an endpoint")
-    return ProviderRegistration(name=name, locality=declared_locality)
+    elif not _valid_endpoint_text(base_url):
+        raise PolicyError("a REMOTE provider needs a well-formed http(s) endpoint")
+    endpoint = base_url if isinstance(base_url, str) else None
+    return ProviderRegistration(
+        name=name, locality=declared_locality, endpoint_fingerprint=_endpoint_fingerprint(endpoint)
+    )
+
+
+class ProviderRegistry:
+    """The only source of truth about where a provider runs.
+
+    A provider is usable only under the (name, locality, endpoint) it was registered with. Any
+    change of endpoint, or a name that was never registered, is refused until ``register`` is
+    called again, which re-runs the loopback check.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[str, ProviderRegistration] = {}
+        self._lock = threading.Lock()
+
+    def register(
+        self, name: object, declared_locality: object, base_url: object = None
+    ) -> ProviderRegistration:
+        registration = register_provider(name, declared_locality, base_url)
+        with self._lock:
+            self._entries[registration.name] = registration
+        return registration
+
+    def unregister(self, name: object) -> None:
+        if _is_name(name):
+            with self._lock:
+                self._entries.pop(name, None)
+
+    def resolve(
+        self, name: object, base_url: object
+    ) -> tuple[ProviderRegistration | None, Reason | None]:
+        """Registration if ``name`` is registered for exactly this endpoint; else why not."""
+        if not _is_name(name):
+            return None, Reason.DENY_INVALID_REQUEST
+        with self._lock:
+            registration = self._entries.get(name)
+        if registration is None:
+            return None, Reason.DENY_PROVIDER_UNREGISTERED
+        if base_url is not None and type(base_url) is not str:
+            return None, Reason.DENY_PROVIDER_CHANGED
+        if _endpoint_fingerprint(base_url) != registration.endpoint_fingerprint:
+            return None, Reason.DENY_PROVIDER_CHANGED
+        return registration, None
 
 
 # ------------------------------------------------------------------ audited gate
 
 
 class PolicyGate:
-    """Runs ``decide_route`` and writes one audit event per decision, without content."""
+    """The public authorisation interface. Derives locality and payload hash itself, writes one
+    content-free audit event per decision, and issues an ``Authorisation`` only after that event
+    exists."""
 
     def __init__(
         self,
         audit: AuditLog,
+        registry: ProviderRegistry,
         *,
         actor: str = "policy",
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not _is_name(actor):
             raise ValueError("invalid actor")
+        if type(registry) is not ProviderRegistry:
+            raise TypeError("registry must be a ProviderRegistry")
         self._audit = audit
+        self._registry = registry
         self._actor = actor
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._issued: dict[str, Authorisation] = {}
+        self._lock = threading.Lock()
 
     def record_approval(self, approval: Approval) -> AuditEntry:
         """Audit that a human granted ``approval``. Call when the approval is created."""
@@ -386,9 +574,7 @@ class PolicyGate:
                     "object_hashes": {
                         "payload": approval.payload_sha256,
                         "approval": approval.fingerprint(),
-                        "provider": hashlib.sha256(
-                            _PROVIDER_DOMAIN + approval.provider.encode("ascii")
-                        ).hexdigest(),
+                        "provider": _provider_hash(approval.provider),
                     },
                     "outcome": "ok",
                 }
@@ -396,68 +582,175 @@ class PolicyGate:
         except Exception:  # noqa: BLE001  (fail closed: caller must treat as not recorded)
             raise PolicyAuditError("approval could not be recorded") from None
 
+    def _evaluate(
+        self,
+        sensitivity: object,
+        provider: object,
+        base_url: object,
+        approval: object,
+        job_id: object,
+        payload: object,
+        now: datetime,
+    ) -> tuple[Decision, ProviderRegistration | None]:
+        known_sensitivity = sensitivity if type(sensitivity) is Sensitivity else None
+        registration, why = self._registry.resolve(provider, base_url)
+        if registration is None or why is not None:
+            return (
+                Decision(
+                    Verdict.DENY,
+                    why or Reason.DENY_INVALID_REQUEST,
+                    sensitivity=known_sensitivity,
+                    job_id=job_id if _is_job_id(job_id) else None,
+                    provider=provider if _is_name(provider) else None,
+                ),
+                None,
+            )
+        needs_payload = (
+            registration.locality is Locality.REMOTE and sensitivity is not Sensitivity.PUBLIC
+        )
+        genuine = payload is not None and is_issued_result(payload)
+        if (payload is not None and not genuine) or (needs_payload and not genuine):
+            return (
+                Decision(
+                    Verdict.DENY,
+                    Reason.DENY_PAYLOAD_NOT_REDACTED,
+                    sensitivity=known_sensitivity,
+                    locality=registration.locality,
+                    job_id=job_id if _is_job_id(job_id) else None,
+                    provider=registration.name,
+                ),
+                registration,
+            )
+        digest = payload.sha256 if genuine and isinstance(payload, RedactionResult) else _NO_PAYLOAD
+        decision = _evaluate_route(
+            sensitivity,
+            registration.locality,
+            approval,
+            job_id=job_id,
+            provider=registration.name,
+            payload_sha256=digest,
+            now=now,
+        )
+        if not genuine:
+            decision = replace(decision, payload_sha256=None)
+        return decision, registration
+
     def authorise(
         self,
         sensitivity: object,
-        provider_locality: object,
-        approval: object = None,
         *,
-        job_id: object,
         provider: object,
-        payload_sha256: object,
+        base_url: object = None,
+        approval: object = None,
+        job_id: object,
+        payload: object = None,
     ) -> Decision:
-        """Decide and audit. An allowed Decision is returned only after its event is written."""
-        decision = decide_route(
-            sensitivity,
-            provider_locality,
-            approval,
-            job_id=job_id,
-            provider=provider,
-            payload_sha256=payload_sha256,
-            now=self._clock(),
+        """Decide and audit. An allowed Decision (with its ``Authorisation``) is returned only
+        after the audit event is written. ``base_url`` is the endpoint about to be used."""
+        now = self._clock()
+        decision, registration = self._evaluate(
+            sensitivity, provider, base_url, approval, job_id, payload, now
         )
+        hashes: dict[str, str] = {}
+        if decision.payload_sha256 is not None:
+            hashes["payload"] = decision.payload_sha256
+        if registration is not None:
+            hashes["provider"] = registration.name_fingerprint()
+            hashes["registration"] = registration.fingerprint()
+        elif decision.provider is not None:
+            hashes["provider"] = _provider_hash(decision.provider)
+        if decision.approval_fingerprint is not None:
+            hashes["approval"] = decision.approval_fingerprint
         event: dict[str, object] = {
             "actor": self._actor,
             "action": f"policy.route.{decision.reason.value}",
             "outcome": "ok" if decision.allowed else "denied",
+            "object_hashes": hashes,
         }
-        hashes: dict[str, str] = {}
         if decision.job_id is not None:
             event["job_id"] = decision.job_id
-        if decision.payload_sha256 is not None:
-            hashes["payload"] = decision.payload_sha256
-        if decision.provider is not None:
-            hashes["provider"] = hashlib.sha256(
-                _PROVIDER_DOMAIN + decision.provider.encode("ascii")
-            ).hexdigest()
-        if decision.approval_fingerprint is not None:
-            hashes["approval"] = decision.approval_fingerprint
-        event["object_hashes"] = hashes
         try:
-            self._audit.append(event)
+            entry = self._audit.append(event)
         except Exception:  # noqa: BLE001  (fail closed whatever went wrong)
             raise PolicyAuditError("decision could not be recorded; nothing is allowed") from None
-        return decision
+        if not decision.allowed or registration is None:
+            return decision
+        expires = None
+        if decision.approval_fingerprint is not None and type(approval) is Approval:
+            expires = approval.expires_at
+        if decision.sensitivity is None or decision.job_id is None:
+            raise PolicyAuditError("internal error: allowed decision is incomplete")
+        auth = Authorisation(
+            nonce=secrets.token_hex(16),
+            job_id=decision.job_id,
+            provider=registration.name,
+            sensitivity=decision.sensitivity,
+            locality=registration.locality,
+            registration=registration.fingerprint(),
+            payload_sha256=decision.payload_sha256,
+            expires_at=expires,
+            audit_seq=entry.seq,
+            audit_entry_hash=entry.entry_hash,
+            _seal=_MINT,
+        )
+        with self._lock:
+            self._issued[auth.nonce] = auth
+        return replace(decision, authorisation=auth)
 
     def require(
         self,
         sensitivity: object,
-        provider_locality: object,
-        approval: object = None,
         *,
-        job_id: object,
         provider: object,
-        payload_sha256: object,
-    ) -> Decision:
-        """Like ``authorise`` but raises ``PolicyDenied`` unless the route is allowed."""
+        base_url: object = None,
+        approval: object = None,
+        job_id: object,
+        payload: object = None,
+    ) -> Authorisation:
+        """Like ``authorise`` but returns the ``Authorisation`` or raises ``PolicyDenied``."""
         decision = self.authorise(
             sensitivity,
-            provider_locality,
-            approval,
-            job_id=job_id,
             provider=provider,
-            payload_sha256=payload_sha256,
+            base_url=base_url,
+            approval=approval,
+            job_id=job_id,
+            payload=payload,
         )
-        if not decision.allowed:
+        if decision.authorisation is None:
             raise PolicyDenied(decision)
-        return decision
+        return decision.authorisation
+
+    def check_transfer(
+        self,
+        authorisation: object,
+        *,
+        base_url: object = None,
+        payload_text: object = None,
+    ) -> None:
+        """Call immediately before sending. Raises ``PolicyTransferError`` unless the transfer is
+        exactly what ``authorisation`` was issued for. Returns None when it is covered.
+
+        Checks: issued by THIS gate and not forged; provider still registered for this endpoint;
+        approval not expired now; the text to send hashes to the approved payload.
+        """
+        if type(authorisation) is not Authorisation:
+            raise PolicyTransferError("not an authorisation issued by the policy gate")
+        with self._lock:
+            known = self._issued.get(authorisation.nonce)
+        if known is not authorisation:
+            raise PolicyTransferError("authorisation was not issued by this policy gate")
+        registration, _ = self._registry.resolve(authorisation.provider, base_url)
+        if registration is None or registration.fingerprint() != authorisation.registration:
+            raise PolicyTransferError(
+                "provider registration or endpoint changed since authorisation"
+            )
+        now = self._clock()
+        if authorisation.expires_at is not None and (
+            type(now) is not datetime or now >= authorisation.expires_at
+        ):
+            raise PolicyTransferError("authorisation has expired")
+        if authorisation.payload_sha256 is not None and (
+            type(payload_text) is not str
+            or _sha256_text(payload_text) != authorisation.payload_sha256
+        ):
+            raise PolicyTransferError("payload differs from the approved payload")

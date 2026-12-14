@@ -1,0 +1,677 @@
+"""T-005 policy gate tests: provider registry, audited authorisation, payload binding.
+
+Every identifier and payload is synthetic. These cover the independent review findings:
+1 provider registration bypass, 2 audit gate bypass, 3 payload hash / redaction binding,
+4 approval reuse and expiry.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import itertools
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from core import policy
+from core.audit import AuditLog, verify_chain
+from core.policy import (
+    Approval,
+    Authorisation,
+    Decision,
+    Locality,
+    PolicyAuditError,
+    PolicyDenied,
+    PolicyError,
+    PolicyGate,
+    PolicyTransferError,
+    ProviderRegistry,
+    Reason,
+    Sensitivity,
+    Verdict,
+)
+from core.redaction import RedactionResult, StructuredIdentifierRedactor, payload_sha256
+
+JOB = "job-0001"
+NOW = datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC)
+CHECK = NOW + timedelta(minutes=1)
+LOCAL_URL = "http://127.0.0.1:11434"
+CLOUD_URL = "https://api.cloud.test/v1"
+R = StructuredIdentifierRedactor()
+CC = Sensitivity.CLIENT_CONFIDENTIAL
+
+
+class Clock:
+    def __init__(self, now: datetime = CHECK) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class Env:
+    def __init__(self, tmp_path: Path) -> None:
+        self.path = tmp_path / "audit.jsonl"
+        self.log = AuditLog(self.path)
+        self.registry = ProviderRegistry()
+        self.registry.register("ollama", Locality.LOCAL, LOCAL_URL)
+        self.registry.register("bitnet", Locality.LOCAL)
+        self.registry.register("cloudlm", Locality.REMOTE, CLOUD_URL)
+        self.clock = Clock()
+        self.gate = PolicyGate(self.log, self.registry, clock=self.clock)
+
+    def events(self) -> list[dict[str, object]]:
+        if not self.path.exists():
+            return []
+        return [json.loads(x) for x in self.path.read_text(encoding="utf-8").splitlines()]
+
+    def result(self, text: str = "Statement for client one") -> RedactionResult:
+        return R.redact(text)
+
+    def approval(self, result: RedactionResult, **over: object) -> Approval:
+        args: dict[str, object] = {
+            "job_id": JOB,
+            "provider": "cloudlm",
+            "approver": "owner",
+            "now": NOW,
+        }
+        args.update(over)
+        return Approval.grant_for(result, **args)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Env:
+    return Env(tmp_path)
+
+
+# =============================================================== finding 1: provider registration
+
+
+def test_a_registered_loopback_provider_follows_the_local_policy(env: Env) -> None:
+    for sensitivity in Sensitivity:
+        decision = env.gate.authorise(
+            sensitivity, provider="ollama", base_url=LOCAL_URL, job_id=JOB
+        )
+        assert decision.allowed and decision.reason is Reason.ALLOW_LOCAL
+        assert decision.locality is Locality.LOCAL
+        assert decision.authorisation is not None
+    process = env.gate.require(CC, provider="bitnet", job_id=JOB)  # no endpoint: local process
+    assert process.locality is Locality.LOCAL
+
+
+def test_the_gate_has_no_way_to_pass_a_locality(env: Env) -> None:
+    result = env.result()
+    with pytest.raises(TypeError):
+        env.gate.authorise(  # type: ignore[call-arg]
+            CC,
+            Locality.LOCAL,
+            provider="cloudlm",
+            base_url=CLOUD_URL,
+            job_id=JOB,
+            payload=result,
+        )
+    with pytest.raises(TypeError):
+        env.gate.authorise(  # type: ignore[call-arg]
+            CC,
+            provider="cloudlm",
+            base_url=CLOUD_URL,
+            job_id=JOB,
+            provider_locality=Locality.LOCAL,
+        )
+    assert env.events() == []
+
+
+def test_a_remote_provider_is_never_treated_as_local_whatever_the_caller_claims(
+    env: Env,
+) -> None:
+    result = env.result()
+    denied = env.gate.authorise(
+        CC, provider="cloudlm", base_url=CLOUD_URL, job_id=JOB, payload=result
+    )
+    assert not denied.allowed and denied.reason is Reason.DENY_APPROVAL_REQUIRED
+    assert denied.locality is Locality.REMOTE and denied.authorisation is None
+    # the same request with no payload at all is also denied, for a different reason
+    no_payload = env.gate.authorise(CC, provider="cloudlm", base_url=CLOUD_URL, job_id=JOB)
+    assert no_payload.reason is Reason.DENY_PAYLOAD_NOT_REDACTED
+
+
+def test_a_remote_endpoint_cannot_get_confidential_access_by_claiming_to_be_local(
+    env: Env,
+) -> None:
+    for url in (CLOUD_URL, "http://10.0.0.5:8000", "http://localhost.evil.test"):
+        with pytest.raises(PolicyError):
+            env.registry.register("sneaky", Locality.LOCAL, url)
+        decision = env.gate.authorise(CC, provider="sneaky", base_url=url, job_id=JOB)
+        assert decision.reason is Reason.DENY_PROVIDER_UNREGISTERED
+        assert decision.authorisation is None
+
+
+def test_an_unregistered_provider_cannot_obtain_authorisation(env: Env) -> None:
+    for sensitivity in Sensitivity:
+        decision = env.gate.authorise(sensitivity, provider="nobody", base_url=None, job_id=JOB)
+        assert decision.reason is Reason.DENY_PROVIDER_UNREGISTERED
+        assert decision.authorisation is None
+    with pytest.raises(PolicyDenied):
+        env.gate.require(Sensitivity.PUBLIC, provider="nobody", job_id=JOB)
+
+
+@pytest.mark.parametrize("bad", [None, "", "Cloud", "a b", 5, b"ollama", ["ollama"], object()])
+def test_a_malformed_provider_name_is_denied_not_raised(env: Env, bad: object) -> None:
+    decision = env.gate.authorise(Sensitivity.PUBLIC, provider=bad, job_id=JOB)
+    assert not decision.allowed and decision.authorisation is None
+    assert decision.reason is Reason.DENY_INVALID_REQUEST
+
+
+def test_a_modified_endpoint_is_refused_until_registered_again(env: Env) -> None:
+    for changed in (
+        "http://127.0.0.1:9999",  # different port, still loopback
+        "http://localhost:11434",  # different spelling of the same machine
+        "http://10.0.0.9:11434",  # moved off the machine
+        "",
+        None,  # registered WITH an endpoint, none presented
+        5,
+    ):
+        decision = env.gate.authorise(CC, provider="ollama", base_url=changed, job_id=JOB)
+        assert decision.reason is Reason.DENY_PROVIDER_CHANGED, changed
+        assert decision.authorisation is None
+    # a process provider registered with no endpoint cannot suddenly gain one
+    again = env.gate.authorise(CC, provider="bitnet", base_url=LOCAL_URL, job_id=JOB)
+    assert again.reason is Reason.DENY_PROVIDER_CHANGED
+
+
+def test_registering_again_revalidates_and_replaces_the_old_configuration(env: Env) -> None:
+    with pytest.raises(PolicyError):  # the new endpoint is not loopback, so a LOCAL label fails
+        env.registry.register("ollama", Locality.LOCAL, "http://10.0.0.9:11434")
+    # the failed attempt changed nothing: the original configuration still works
+    assert env.gate.authorise(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB).allowed
+    env.registry.register("ollama", Locality.LOCAL, "http://127.0.0.1:9999")
+    assert env.gate.authorise(
+        CC, provider="ollama", base_url="http://127.0.0.1:9999", job_id=JOB
+    ).allowed
+    old = env.gate.authorise(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    assert old.reason is Reason.DENY_PROVIDER_CHANGED
+
+
+def test_a_provider_moved_from_local_to_remote_loses_local_treatment(env: Env) -> None:
+    before = env.gate.require(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    env.registry.register("ollama", Locality.REMOTE, "https://api.cloud.test/v2")
+    after = env.gate.authorise(
+        CC, provider="ollama", base_url="https://api.cloud.test/v2", job_id=JOB
+    )
+    assert after.reason is Reason.DENY_PAYLOAD_NOT_REDACTED  # now needs redaction and approval
+    with pytest.raises(PolicyTransferError):  # the earlier local authorisation is void too
+        env.gate.check_transfer(before, base_url=LOCAL_URL)
+
+
+def test_unregistering_a_provider_voids_its_authorisations(env: Env) -> None:
+    auth = env.gate.require(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    env.gate.check_transfer(auth, base_url=LOCAL_URL)
+    env.registry.unregister("ollama")
+    with pytest.raises(PolicyTransferError):
+        env.gate.check_transfer(auth, base_url=LOCAL_URL)
+    env.registry.unregister("never-registered")  # harmless
+    env.registry.unregister(5)  # harmless
+
+
+def test_remote_registration_requires_a_well_formed_endpoint() -> None:
+    registry = ProviderRegistry()
+    for bad in (None, "", "api.cloud.test", "ftp://api.cloud.test", "https://", 5, "http://a b/"):
+        with pytest.raises(PolicyError):
+            registry.register("cloudlm", Locality.REMOTE, bad)
+
+
+def test_the_registry_and_registration_never_keep_the_endpoint(env: Env) -> None:
+    registration = env.registry.register("cloudlm", Locality.REMOTE, CLOUD_URL + "?k=zz")
+    assert "api.cloud.test" not in repr(registration)
+    assert registration.endpoint_fingerprint != CLOUD_URL
+    assert len(registration.fingerprint()) == 64
+
+
+def test_registration_fingerprint_changes_with_name_locality_or_endpoint() -> None:
+    registry = ProviderRegistry()
+    base = registry.register("cloudlm", Locality.REMOTE, CLOUD_URL).fingerprint()
+    variants = {
+        registry.register("cloudlm", Locality.REMOTE, CLOUD_URL + "/x").fingerprint(),
+        registry.register("cloudlm", Locality.REMOTE, "http://localhost:5").fingerprint(),
+        registry.register("cloudlm2", Locality.REMOTE, CLOUD_URL).fingerprint(),
+    }
+    assert base not in variants and len(variants) == 3
+
+
+def test_gate_requires_a_real_registry_and_a_good_actor(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "a.jsonl")
+    for bad in (None, {}, object()):
+        with pytest.raises(TypeError):
+            PolicyGate(log, bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        PolicyGate(log, ProviderRegistry(), actor="Bad Actor")
+
+
+# =============================================================== finding 2: audit gate bypass
+
+
+def test_a_directly_built_allow_decision_cannot_authorise_a_transfer(env: Env) -> None:
+    forged = Decision(Verdict.ALLOW, Reason.ALLOW_LOCAL, sensitivity=CC, job_id=JOB)
+    assert forged.allowed  # advisory only
+    for bad in (forged, True, "allow", None, object()):
+        with pytest.raises(PolicyTransferError):
+            env.gate.check_transfer(bad)
+    assert env.events() == []
+
+
+def test_the_internal_evaluator_grants_nothing_and_writes_nothing(env: Env) -> None:
+    decision = policy._evaluate_route(
+        CC,
+        Locality.LOCAL,
+        None,
+        job_id=JOB,
+        provider="ollama",
+        payload_sha256=payload_sha256("x"),
+        now=CHECK,
+    )
+    assert decision.allowed and decision.authorisation is None
+    with pytest.raises(PolicyTransferError):
+        env.gate.check_transfer(decision)
+    assert env.events() == []  # an evaluation is not an audited authorisation
+    assert "decide_route" not in policy.__all__ and "_evaluate_route" not in policy.__all__
+
+
+def test_authorisations_cannot_be_built_outside_the_gate(env: Env) -> None:
+    fields: dict[str, object] = {
+        "nonce": "ab" * 16,
+        "job_id": JOB,
+        "provider": "ollama",
+        "sensitivity": CC,
+        "locality": Locality.LOCAL,
+        "registration": "0" * 64,
+        "payload_sha256": None,
+        "expires_at": None,
+        "audit_seq": 0,
+        "audit_entry_hash": "0" * 64,
+    }
+    with pytest.raises(PolicyError, match="issued only by PolicyGate"):
+        Authorisation(**fields)  # type: ignore[arg-type]
+    with pytest.raises(PolicyError):
+        Authorisation(**fields, _seal=object())  # type: ignore[arg-type]
+    with pytest.raises(PolicyError):
+        Authorisation(**fields, _seal=True)  # type: ignore[arg-type]
+
+
+def test_even_a_forged_sealed_authorisation_is_rejected_because_this_gate_did_not_issue_it(
+    env: Env,
+) -> None:
+    """Deliberate in-process forgery (importing the private seal) is out of scope for Python,
+    but the gate still checks that it issued the exact object."""
+    registration = env.registry.resolve("ollama", LOCAL_URL)[0]
+    assert registration is not None
+    forged = Authorisation(
+        nonce="cd" * 16,
+        job_id=JOB,
+        provider="ollama",
+        sensitivity=CC,
+        locality=Locality.LOCAL,
+        registration=registration.fingerprint(),
+        payload_sha256=None,
+        expires_at=None,
+        audit_seq=0,
+        audit_entry_hash="0" * 64,
+        _seal=policy._MINT,
+    )
+    with pytest.raises(PolicyTransferError, match="not issued by this policy gate"):
+        env.gate.check_transfer(forged, base_url=LOCAL_URL)
+
+
+def test_an_authorisation_from_one_gate_is_not_accepted_by_another(
+    env: Env, tmp_path: Path
+) -> None:
+    auth = env.gate.require(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    other = PolicyGate(AuditLog(tmp_path / "other.jsonl"), env.registry, clock=env.clock)
+    env.gate.check_transfer(auth, base_url=LOCAL_URL)
+    with pytest.raises(PolicyTransferError):
+        other.check_transfer(auth, base_url=LOCAL_URL)
+
+
+def test_a_copied_authorisation_with_changed_fields_is_rejected(env: Env) -> None:
+    auth = env.gate.require(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    for field, value in (("job_id", "job-9999"), ("provider", "bitnet"), ("expires_at", CHECK)):
+        copy = dataclasses.replace(auth, **{field: value})
+        with pytest.raises(PolicyTransferError):
+            env.gate.check_transfer(copy, base_url=LOCAL_URL)
+
+
+def test_a_successful_authorisation_is_audited_before_it_is_returned(env: Env) -> None:
+    decision = env.gate.authorise(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    (row,) = env.events()
+    auth = decision.authorisation
+    assert auth is not None
+    assert row["action"] == "policy.route.allow_local" and row["outcome"] == "ok"
+    assert row["actor"] == "policy" and row["job_id"] == JOB
+    assert row["seq"] == auth.audit_seq == 0
+    assert row["entry_hash"] == auth.audit_entry_hash
+    assert set(row["object_hashes"]) == {"provider", "registration"}  # type: ignore[arg-type]
+    assert verify_chain(env.path).ok
+
+
+def test_a_failed_authorisation_is_audited_and_cannot_become_an_allow(env: Env) -> None:
+    result = env.result()
+    denied = env.gate.authorise(
+        CC, provider="cloudlm", base_url=CLOUD_URL, job_id=JOB, payload=result
+    )
+    (row,) = env.events()
+    assert row["action"] == "policy.route.deny_approval_required" and row["outcome"] == "denied"
+    assert denied.authorisation is None
+    with pytest.raises(ValueError):  # a denied decision cannot carry an authorisation
+        Decision(Verdict.DENY, Reason.DENY_APPROVAL_REQUIRED, authorisation=object())  # type: ignore[arg-type]
+    flipped = dataclasses.replace(denied, verdict=Verdict.ALLOW, reason=Reason.ALLOW_LOCAL)
+    assert flipped.allowed  # a forged evaluation object...
+    with pytest.raises(PolicyTransferError):  # ...still authorises nothing
+        env.gate.check_transfer(flipped, base_url=CLOUD_URL, payload_text=result.text)
+    with pytest.raises(PolicyDenied) as info:
+        env.gate.require(CC, provider="cloudlm", base_url=CLOUD_URL, job_id=JOB, payload=result)
+    assert info.value.decision.authorisation is None
+    assert len(env.events()) == 2  # the second denial was audited too
+
+
+def test_no_authorisation_exists_when_the_audit_write_fails(tmp_path: Path) -> None:
+    registry = ProviderRegistry()
+    registry.register("ollama", Locality.LOCAL, LOCAL_URL)
+    gate = PolicyGate(AuditLog(tmp_path / "missing_dir" / "audit.jsonl"), registry)
+    with pytest.raises(PolicyAuditError):
+        gate.authorise(Sensitivity.PUBLIC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    with pytest.raises(PolicyAuditError):
+        gate.require(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    assert gate._issued == {}  # nothing was minted
+
+
+def test_audit_failure_does_not_leak_internal_details(tmp_path: Path) -> None:
+    registry = ProviderRegistry()
+    registry.register("ollama", Locality.LOCAL, LOCAL_URL)
+    gate = PolicyGate(AuditLog(tmp_path / "nope" / "secret_name.jsonl"), registry)
+    with pytest.raises(PolicyAuditError) as info:
+        gate.authorise(Sensitivity.PUBLIC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    assert "secret_name" not in str(info.value) and info.value.__cause__ is None
+
+
+def test_a_damaged_audit_chain_blocks_authorisation(env: Env) -> None:
+    env.gate.authorise(Sensitivity.PUBLIC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    env.gate.authorise(Sensitivity.PUBLIC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    data = env.path.read_bytes().split(b"\n")
+    data[0] = data[0].replace(b"allow_local", b"allow_xocal")
+    env.path.write_bytes(b"\n".join(data))
+    with pytest.raises(PolicyAuditError):  # relies on the T-004 full-chain check being present
+        env.gate.authorise(Sensitivity.PUBLIC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+
+
+def test_events_never_contain_the_payload_provider_name_or_endpoint(env: Env) -> None:
+    result = env.result("Client Ravi Kumar PAN ABCDE1234F account 123456789012")
+    env.gate.authorise(CC, provider="cloudlm", base_url=CLOUD_URL, job_id=JOB, payload=result)
+    text = env.path.read_text(encoding="utf-8")
+    for needle in ("Ravi", "ABCDE1234F", "123456789012", "cloudlm", "http", "api.cloud"):
+        assert needle not in text
+    assert result.sha256 in text
+
+
+def test_require_returns_the_authorisation_or_raises(env: Env) -> None:
+    auth = env.gate.require(Sensitivity.PUBLIC, provider="cloudlm", base_url=CLOUD_URL, job_id=JOB)
+    assert type(auth) is Authorisation and auth.locality is Locality.REMOTE
+    assert auth.payload_sha256 is None and auth.expires_at is None
+
+
+def test_record_approval_audits_the_grant_without_content(env: Env) -> None:
+    result = env.result()
+    approval = env.approval(result)
+    env.gate.record_approval(approval)
+    (row,) = env.events()
+    assert row["actor"] == "owner" and row["action"] == "policy.approval.granted"
+    assert row["object_hashes"]["payload"] == result.sha256  # type: ignore[index]
+    with pytest.raises(PolicyError):
+        env.gate.record_approval("approved")  # type: ignore[arg-type]
+
+
+def test_audit_outcome_mirrors_the_decision_for_every_combination(env: Env) -> None:
+    result = env.result()
+    approvals: dict[str, object] = {
+        "none": None,
+        "valid": env.approval(result),
+        "wrong_payload": env.approval(env.result("other text")),
+        "expired": env.approval(result, now=NOW - timedelta(hours=1)),
+        "text": "approved",
+    }
+    combos = list(itertools.product(Sensitivity, ("ollama", "cloudlm"), approvals))
+    urls = {"ollama": LOCAL_URL, "cloudlm": CLOUD_URL}
+    decisions = [
+        env.gate.authorise(
+            s, provider=p, base_url=urls[p], approval=approvals[a], job_id=JOB, payload=result
+        )
+        for s, p, a in combos
+    ]
+    rows = env.events()
+    assert len(rows) == len(combos)
+    for decision, row in zip(decisions, rows, strict=True):
+        assert (row["outcome"] == "ok") == decision.allowed
+        assert (decision.authorisation is not None) == decision.allowed
+        assert row["action"] == f"policy.route.{decision.reason.value}"
+    assert verify_chain(env.path).ok
+
+
+# =============================================================== finding 3: payload binding
+
+
+@pytest.mark.parametrize("sensitivity", [Sensitivity.INTERNAL, CC])
+def test_remote_transfer_of_non_public_data_needs_a_genuine_redaction_result(
+    env: Env, sensitivity: Sensitivity
+) -> None:
+    result = env.result()
+    approval = env.approval(result)
+    forged = RedactionResult(text="unredacted PAN ABCDE1234F", findings=())
+    caller_hash = payload_sha256("unredacted PAN ABCDE1234F")
+    for bad in (None, forged, caller_hash, "text", b"text", object()):
+        decision = env.gate.authorise(
+            sensitivity,
+            provider="cloudlm",
+            base_url=CLOUD_URL,
+            approval=approval,
+            job_id=JOB,
+            payload=bad,
+        )
+        assert decision.reason is Reason.DENY_PAYLOAD_NOT_REDACTED, bad
+        assert decision.authorisation is None
+    ok = env.gate.authorise(
+        sensitivity,
+        provider="cloudlm",
+        base_url=CLOUD_URL,
+        approval=approval,
+        job_id=JOB,
+        payload=result,
+    )
+    assert ok.reason is Reason.ALLOW_APPROVED_REMOTE and ok.authorisation is not None
+
+
+def test_a_redaction_result_copied_with_different_text_loses_its_seal(env: Env) -> None:
+    genuine = env.result("Statement for client one")
+    approval = env.approval(genuine)
+    swapped = dataclasses.replace(genuine, text="UNREDACTED statement PAN ABCDE1234F")
+    decision = env.gate.authorise(
+        CC,
+        provider="cloudlm",
+        base_url=CLOUD_URL,
+        approval=approval,
+        job_id=JOB,
+        payload=swapped,
+    )
+    assert decision.reason is Reason.DENY_PAYLOAD_NOT_REDACTED
+
+
+def test_a_forged_result_is_denied_even_for_local_and_public_routes(env: Env) -> None:
+    forged = RedactionResult(text="anything", findings=())
+    for provider, url, sensitivity in (
+        ("ollama", LOCAL_URL, CC),
+        ("cloudlm", CLOUD_URL, Sensitivity.PUBLIC),
+    ):
+        decision = env.gate.authorise(
+            sensitivity, provider=provider, base_url=url, job_id=JOB, payload=forged
+        )
+        assert decision.reason is Reason.DENY_PAYLOAD_NOT_REDACTED
+
+
+def test_local_and_public_routes_need_no_payload(env: Env) -> None:
+    assert env.gate.authorise(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB).allowed
+    assert env.gate.authorise(
+        Sensitivity.PUBLIC, provider="cloudlm", base_url=CLOUD_URL, job_id=JOB
+    ).allowed
+
+
+def test_the_approved_hash_is_the_redaction_results_own_hash(env: Env) -> None:
+    result = env.result("PAN ABCDE1234F paid rent")
+    approval = env.approval(result)
+    assert approval.payload_sha256 == result.sha256 == payload_sha256(result.text)
+    auth = env.gate.require(
+        CC, provider="cloudlm", base_url=CLOUD_URL, approval=approval, job_id=JOB, payload=result
+    )
+    assert auth.payload_sha256 == result.sha256
+    assert "ABCDE1234F" not in result.text
+
+
+def test_grant_for_refuses_a_forged_result() -> None:
+    forged = RedactionResult(text="anything", findings=())
+    with pytest.raises(ValueError):
+        Approval.grant_for(forged, job_id=JOB, provider="cloudlm", approver="owner", now=NOW)
+    for bad in (None, "text", object()):
+        with pytest.raises(ValueError):
+            Approval.grant_for(bad, job_id=JOB, provider="cloudlm", approver="owner", now=NOW)  # type: ignore[arg-type]
+
+
+def test_approval_for_one_redaction_result_cannot_authorise_another(env: Env) -> None:
+    first, second = env.result("Statement for client one"), env.result("Statement for client two")
+    approval = env.approval(first)
+    decision = env.gate.authorise(
+        CC, provider="cloudlm", base_url=CLOUD_URL, approval=approval, job_id=JOB, payload=second
+    )
+    assert decision.reason is Reason.DENY_APPROVAL_PAYLOAD
+
+
+def test_check_transfer_accepts_only_exactly_the_approved_text(env: Env) -> None:
+    result = env.result("Client PAN ABCDE1234F statement")
+    auth = env.gate.require(
+        CC,
+        provider="cloudlm",
+        base_url=CLOUD_URL,
+        approval=env.approval(result),
+        job_id=JOB,
+        payload=result,
+    )
+    env.gate.check_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    for wrong in (
+        "Client PAN ABCDE1234F statement",  # the unredacted original
+        result.text + " ",
+        result.text.upper(),
+        "",
+        None,
+        result.text.encode(),
+    ):
+        with pytest.raises(PolicyTransferError, match="payload differs"):
+            env.gate.check_transfer(auth, base_url=CLOUD_URL, payload_text=wrong)
+    with pytest.raises(PolicyTransferError):
+        env.gate.check_transfer(auth, base_url=CLOUD_URL)  # no text given for a bound payload
+
+
+def test_check_transfer_refuses_a_changed_endpoint(env: Env) -> None:
+    result = env.result()
+    auth = env.gate.require(
+        CC,
+        provider="cloudlm",
+        base_url=CLOUD_URL,
+        approval=env.approval(result),
+        job_id=JOB,
+        payload=result,
+    )
+    for url in ("https://api.other.test/v1", None, "http://127.0.0.1:1"):
+        with pytest.raises(PolicyTransferError, match="registration or endpoint changed"):
+            env.gate.check_transfer(auth, base_url=url, payload_text=result.text)
+
+
+# =============================================================== finding 4: expiry and reuse
+
+
+def test_confidential_remote_stays_denied_without_a_valid_unexpired_approval(env: Env) -> None:
+    result = env.result()
+    args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    assert env.gate.authorise(CC, **args).reason is Reason.DENY_APPROVAL_REQUIRED
+    expired = env.approval(result, now=NOW - timedelta(minutes=16))
+    assert env.gate.authorise(CC, approval=expired, **args).reason is Reason.DENY_APPROVAL_EXPIRED
+    future = env.approval(result, now=CHECK + timedelta(minutes=5))
+    assert (
+        env.gate.authorise(CC, approval=future, **args).reason is Reason.DENY_APPROVAL_NOT_YET_VALID
+    )
+    assert env.gate.authorise(CC, approval=env.approval(result), **args).allowed
+
+
+def test_gate_uses_its_clock_and_audits_the_expiry_denial(env: Env) -> None:
+    result = env.result()
+    approval = env.approval(result)
+    args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    assert env.gate.authorise(CC, approval=approval, **args).allowed
+    env.clock.now = NOW + timedelta(minutes=15)
+    with pytest.raises(PolicyDenied) as info:
+        env.gate.require(CC, approval=approval, **args)
+    assert info.value.decision.reason is Reason.DENY_APPROVAL_EXPIRED
+    assert [r["action"] for r in env.events()] == [
+        "policy.route.allow_approved_remote",
+        "policy.route.deny_approval_expired",
+    ]
+
+
+def test_an_authorisation_expires_with_its_approval_at_transfer_time(env: Env) -> None:
+    result = env.result()
+    auth = env.gate.require(
+        CC,
+        provider="cloudlm",
+        base_url=CLOUD_URL,
+        approval=env.approval(result),
+        job_id=JOB,
+        payload=result,
+    )
+    env.gate.check_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    env.clock.now = NOW + timedelta(minutes=15) - timedelta(microseconds=1)
+    env.gate.check_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    env.clock.now = NOW + timedelta(minutes=15)
+    with pytest.raises(PolicyTransferError, match="expired"):
+        env.gate.check_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+
+
+def test_known_limitation_an_approval_is_reusable_until_it_expires(env: Env) -> None:
+    """Characterisation test, not an endorsement: single use is an open owner decision (D-035)."""
+    result = env.result()
+    approval = env.approval(result)
+    args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    first = env.gate.require(CC, approval=approval, **args)
+    second = env.gate.require(CC, approval=approval, **args)
+    assert first.nonce != second.nonce  # each use is audited separately
+    assert len([r for r in env.events() if r["outcome"] == "ok"]) == 2
+
+
+def test_default_gate_clock_is_real_utc_time(tmp_path: Path) -> None:
+    registry = ProviderRegistry()
+    registry.register("cloudlm", Locality.REMOTE, CLOUD_URL)
+    gate = PolicyGate(AuditLog(tmp_path / "a.jsonl"), registry)
+    result = R.redact("Statement")
+    now = datetime.now(UTC)
+    args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    fresh = Approval.grant_for(result, job_id=JOB, provider="cloudlm", approver="owner", now=now)
+    stale = Approval.grant_for(
+        result, job_id=JOB, provider="cloudlm", approver="owner", now=now - timedelta(hours=2)
+    )
+    assert gate.authorise(CC, approval=fresh, **args).allowed
+    assert gate.authorise(CC, approval=stale, **args).reason is Reason.DENY_APPROVAL_EXPIRED
+
+
+def test_changing_only_the_locality_of_a_registration_voids_earlier_authorisations(
+    env: Env,
+) -> None:
+    auth = env.gate.require(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+    env.gate.check_transfer(auth, base_url=LOCAL_URL)
+    env.registry.register("ollama", Locality.REMOTE, LOCAL_URL)  # same endpoint, stricter label
+    with pytest.raises(PolicyTransferError, match="registration or endpoint changed"):
+        env.gate.check_transfer(auth, base_url=LOCAL_URL)
