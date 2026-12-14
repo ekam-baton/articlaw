@@ -19,14 +19,22 @@ What the gate refuses to trust from callers
     never caller-supplied.
 
 MANDATORY GATEWAY CONTRACT (for T-017; not implemented here, the gateway does not exist yet)
-  1. Redact with ``core.redaction`` and keep the ``RedactionResult``.
-  2. Show the approver ``RedactionResult.preview()`` (it carries the heuristic-redaction warning).
-  3. Create the approval for exactly that result (``Approval.grant_for``).
+  1. Redact with ``core.redaction`` (add the client's names as ``listed_terms``) and keep the
+     ``RedactionResult``.
+  2. Build ``build_transfer_preview(result, provider=..., base_url=...)`` and show the approver
+     ``preview.text``: the warning, what was masked and how, the EXACT content and the
+     destination. Nothing else may be shown as "what will be sent".
+  3. Create the approval for what was shown (``Approval.grant_for(result, preview=preview,
+     ...)``) and record it with ``PolicyGate.record_approval``. An approval that was not
+     recorded, or that was granted for a different preview (other content OR other
+     destination), is denied.
   4. Call ``PolicyGate.require(..., payload=result, approval=approval)`` for every provider call.
-  5. Send exactly ``result.text``; call ``check_transfer(auth, ..., payload_text=result.text)``
-     immediately before sending. Never rebuild, edit or substitute the payload after approval and
-     never fall back to the unredacted content.
-  6. Record the transfer in the audit log yourself.
+     A retry on another provider is a NEW request; pass ``fallback_from`` so that a move from a
+     local to a remote provider is denied (MS 6.4: local to local only, never automatic cloud).
+  5. Immediately before sending call ``begin_transfer(auth, base_url=..., payload_text=
+     result.text)`` and send ONLY if it returns; send exactly ``result.text``. Never rebuild,
+     edit or substitute the payload after approval and never fall back to the unredacted content.
+  6. Afterwards call ``end_transfer(auth, outcome="ok"|"failed")``.
 
 Fail closed: anything unknown, malformed, mismatched or unrecorded is denied. The evaluator never
 raises for bad input; it returns a denied ``Decision``.
@@ -93,7 +101,9 @@ __all__ = [
     "ProviderRegistry",
     "Reason",
     "Sensitivity",
+    "TransferPreview",
     "Verdict",
+    "build_transfer_preview",
     "fallback_permitted",
     "is_loopback_endpoint",
     "register_provider",
@@ -102,7 +112,9 @@ __all__ = [
 _NAME_RE: Final = re.compile(r"[a-z][a-z0-9_.\-]{0,31}", re.ASCII)
 _JOB_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,63}", re.ASCII)
 _HASH_RE: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
-_APPROVAL_DOMAIN: Final = b"articlaw-approval-v2\n"
+_APPROVAL_DOMAIN: Final = b"articlaw-approval-v3\n"
+_PREVIEW_DOMAIN: Final = b"articlaw-preview-v1\n"
+_AUTH_DOMAIN: Final = b"articlaw-authorisation-v1\n"
 DEFAULT_APPROVAL_LIFETIME: Final = timedelta(minutes=15)
 MAX_APPROVAL_LIFETIME: Final = timedelta(hours=24)
 _PROVIDER_DOMAIN: Final = b"articlaw-provider-v1\n"
@@ -163,6 +175,9 @@ class Reason(Enum):
     DENY_PROVIDER_UNREGISTERED = "deny_provider_unregistered"
     DENY_PROVIDER_CHANGED = "deny_provider_changed"
     DENY_PAYLOAD_NOT_REDACTED = "deny_payload_not_redacted"
+    DENY_APPROVAL_PREVIEW = "deny_approval_preview"
+    DENY_APPROVAL_NOT_RECORDED = "deny_approval_not_recorded"
+    DENY_FALLBACK_BOUNDARY = "deny_fallback_boundary"
 
 
 _ALLOW_REASONS: Final = frozenset(
@@ -180,6 +195,7 @@ class Approval:
     approver: str
     approved_at: datetime
     expires_at: datetime
+    preview_sha256: str | None = None  # hash of the exact preview (content AND destination) shown
 
     @classmethod
     def grant(
@@ -202,16 +218,24 @@ class Approval:
         cls,
         result: RedactionResult,
         *,
+        preview: TransferPreview,
         job_id: str,
         provider: str,
         approver: str,
         now: datetime,
         lifetime: timedelta = DEFAULT_APPROVAL_LIFETIME,
     ) -> Approval:
-        """Approve exactly what a genuine ``RedactionResult`` holds (its own hash)."""
+        """Approve exactly what a person was shown: the genuine result's own hash AND the
+        preview (exact content and destination) that was displayed for it."""
         if not is_issued_result(result):
             raise ValueError("approvals are granted for a genuine redaction result")
-        return cls.grant(
+        if (
+            type(preview) is not TransferPreview
+            or preview.payload_sha256 != result.sha256
+            or preview.provider != provider
+        ):
+            raise ValueError("the preview does not belong to this content and provider")
+        base = cls.grant(
             job_id=job_id,
             provider=provider,
             payload_sha256=result.sha256,
@@ -219,6 +243,7 @@ class Approval:
             now=now,
             lifetime=lifetime,
         )
+        return replace(base, preview_sha256=preview.sha256)
 
     def __post_init__(self) -> None:
         if not _is_job_id(self.job_id):
@@ -236,6 +261,8 @@ class Approval:
             raise ValueError("expires_at must be after approved_at")
         if self.expires_at - self.approved_at > MAX_APPROVAL_LIFETIME:
             raise ValueError("approval lifetime is too long")
+        if self.preview_sha256 is not None and not _is_hash(self.preview_sha256):
+            raise ValueError("invalid preview hash")
 
     def fingerprint(self) -> str:
         """Hash identifying this approval (for the audit log). Contains no payload."""
@@ -248,9 +275,46 @@ class Approval:
                 self.approver,
                 self.approved_at.astimezone(UTC).strftime(fmt),
                 self.expires_at.astimezone(UTC).strftime(fmt),
+                self.preview_sha256 or "-",
             )
         )
         return hashlib.sha256(_APPROVAL_DOMAIN + material.encode("ascii")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class TransferPreview:
+    """What the approver must be shown before CLIENT_CONFIDENTIAL (or INTERNAL) data goes to a
+    remote provider: the warning, what was masked, the EXACT content and the destination.
+
+    ``text`` may contain the destination URL and the content; show it to the person only and
+    never log it. ``sha256`` is what an approval binds to, so approving a preview approves that
+    content to that destination and nothing else.
+    """
+
+    text: str
+    sha256: str
+    provider: str
+    payload_sha256: str
+
+
+def build_transfer_preview(
+    result: RedactionResult, *, provider: str, base_url: str
+) -> TransferPreview:
+    """Build the preview for sending ``result`` to ``provider`` at ``base_url``."""
+    if not is_issued_result(result):
+        raise ValueError("a preview is built from a genuine redaction result")
+    if not _is_name(provider) or not _valid_endpoint_text(base_url):
+        raise ValueError("invalid provider or destination")
+    text = (
+        "TRANSFER PREVIEW: this content would LEAVE this computer\n"
+        f"Destination provider: {provider} (REMOTE)\n"
+        f"Destination address: {base_url}\n\n"
+        f"{result.preview()}\n"
+    )
+    digest = hashlib.sha256(_PREVIEW_DOMAIN + text.encode("utf-8", "surrogatepass")).hexdigest()
+    return TransferPreview(
+        text=text, sha256=digest, provider=provider, payload_sha256=result.sha256
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,6 +581,14 @@ class ProviderRegistry:
             with self._lock:
                 self._entries.pop(name, None)
 
+    def locality_of(self, name: object) -> Locality | None:
+        """Registered locality of ``name`` (endpoint not checked), or None if unregistered."""
+        if not _is_name(name):
+            return None
+        with self._lock:
+            registration = self._entries.get(name)
+        return None if registration is None else registration.locality
+
     def resolve(
         self, name: object, base_url: object
     ) -> tuple[ProviderRegistration | None, Reason | None]:
@@ -559,28 +631,36 @@ class PolicyGate:
         self._actor = actor
         self._clock = clock or (lambda: datetime.now(UTC))
         self._issued: dict[str, Authorisation] = {}
+        self._recorded_approvals: set[str] = set()
+        self._open_transfers: set[str] = set()
         self._lock = threading.Lock()
 
     def record_approval(self, approval: Approval) -> AuditEntry:
         """Audit that a human granted ``approval``. Call when the approval is created."""
         if type(approval) is not Approval:
             raise PolicyError("not an approval")
+        hashes = {
+            "payload": approval.payload_sha256,
+            "approval": approval.fingerprint(),
+            "provider": _provider_hash(approval.provider),
+        }
+        if approval.preview_sha256 is not None:
+            hashes["preview"] = approval.preview_sha256
         try:
-            return self._audit.append(
+            entry = self._audit.append(
                 {
                     "actor": approval.approver,
                     "action": "policy.approval.granted",
                     "job_id": approval.job_id,
-                    "object_hashes": {
-                        "payload": approval.payload_sha256,
-                        "approval": approval.fingerprint(),
-                        "provider": _provider_hash(approval.provider),
-                    },
+                    "object_hashes": hashes,
                     "outcome": "ok",
                 }
             )
         except Exception:  # noqa: BLE001  (fail closed: caller must treat as not recorded)
             raise PolicyAuditError("approval could not be recorded") from None
+        with self._lock:
+            self._recorded_approvals.add(approval.fingerprint())
+        return entry
 
     def _evaluate(
         self,
@@ -591,6 +671,7 @@ class PolicyGate:
         job_id: object,
         payload: object,
         now: datetime,
+        fallback_from: object = None,
     ) -> tuple[Decision, ProviderRegistration | None]:
         known_sensitivity = sensitivity if type(sensitivity) is Sensitivity else None
         registration, why = self._registry.resolve(provider, base_url)
@@ -605,6 +686,20 @@ class PolicyGate:
                 ),
                 None,
             )
+        if fallback_from is not None:
+            primary = self._registry.locality_of(fallback_from)
+            if primary is None or not fallback_permitted(primary, registration.locality):
+                return (
+                    Decision(
+                        Verdict.DENY,
+                        Reason.DENY_FALLBACK_BOUNDARY,
+                        sensitivity=known_sensitivity,
+                        locality=registration.locality,
+                        job_id=job_id if _is_job_id(job_id) else None,
+                        provider=registration.name,
+                    ),
+                    registration,
+                )
         needs_payload = (
             registration.locality is Locality.REMOTE and sensitivity is not Sensitivity.PUBLIC
         )
@@ -633,6 +728,26 @@ class PolicyGate:
         )
         if not genuine:
             decision = replace(decision, payload_sha256=None)
+        if decision.reason is Reason.ALLOW_APPROVED_REMOTE and type(approval) is Approval:
+            # The approval must be for the exact content AND destination a person was shown, and
+            # must have been recorded in the audit log before it is used.
+            if not isinstance(payload, RedactionResult) or not _valid_endpoint_text(base_url):
+                return replace(
+                    decision, verdict=Verdict.DENY, reason=Reason.DENY_APPROVAL_PREVIEW
+                ), registration
+            expected = build_transfer_preview(
+                payload, provider=registration.name, base_url=base_url
+            )
+            if approval.preview_sha256 != expected.sha256:
+                deny = Reason.DENY_APPROVAL_PREVIEW
+            elif approval.fingerprint() not in self._recorded_approvals:
+                deny = Reason.DENY_APPROVAL_NOT_RECORDED
+            else:
+                return decision, registration
+            return (
+                replace(decision, verdict=Verdict.DENY, reason=deny, approval_fingerprint=None),
+                registration,
+            )
         return decision, registration
 
     def authorise(
@@ -644,12 +759,18 @@ class PolicyGate:
         approval: object = None,
         job_id: object,
         payload: object = None,
+        fallback_from: object = None,
     ) -> Decision:
         """Decide and audit. An allowed Decision (with its ``Authorisation``) is returned only
-        after the audit event is written. ``base_url`` is the endpoint about to be used."""
+        after the audit event is written. ``base_url`` is the endpoint about to be used.
+
+        ``fallback_from`` names the provider that just failed when this call is a fallback. A
+        fallback may only go LOCAL to LOCAL (MS 6.4): moving to a remote provider is denied
+        however it is approved, and a new, separately approved request is needed instead.
+        """
         now = self._clock()
         decision, registration = self._evaluate(
-            sensitivity, provider, base_url, approval, job_id, payload, now
+            sensitivity, provider, base_url, approval, job_id, payload, now, fallback_from
         )
         hashes: dict[str, str] = {}
         if decision.payload_sha256 is not None:
@@ -706,6 +827,7 @@ class PolicyGate:
         approval: object = None,
         job_id: object,
         payload: object = None,
+        fallback_from: object = None,
     ) -> Authorisation:
         """Like ``authorise`` but returns the ``Authorisation`` or raises ``PolicyDenied``."""
         decision = self.authorise(
@@ -715,6 +837,7 @@ class PolicyGate:
             approval=approval,
             job_id=job_id,
             payload=payload,
+            fallback_from=fallback_from,
         )
         if decision.authorisation is None:
             raise PolicyDenied(decision)
@@ -754,3 +877,62 @@ class PolicyGate:
             or _sha256_text(payload_text) != authorisation.payload_sha256
         ):
             raise PolicyTransferError("payload differs from the approved payload")
+
+    def _transfer_event(
+        self, action: str, authorisation: Authorisation, outcome: str
+    ) -> dict[str, object]:
+        hashes = {
+            "provider": _provider_hash(authorisation.provider),
+            "registration": authorisation.registration,
+            "authorisation": hashlib.sha256(
+                _AUTH_DOMAIN + authorisation.nonce.encode("ascii")
+            ).hexdigest(),
+        }
+        if authorisation.payload_sha256 is not None:
+            hashes["payload"] = authorisation.payload_sha256
+        return {
+            "actor": self._actor,
+            "action": action,
+            "job_id": authorisation.job_id,
+            "object_hashes": hashes,
+            "outcome": outcome,
+        }
+
+    def begin_transfer(
+        self,
+        authorisation: object,
+        *,
+        base_url: object = None,
+        payload_text: object = None,
+    ) -> None:
+        """Validate the transfer (``check_transfer``) and audit that it is ABOUT to happen.
+
+        Call this immediately before sending and send only if it returns. If the audit write
+        fails it raises ``PolicyAuditError`` and the caller must not send. Pair every call with
+        ``end_transfer``.
+        """
+        self.check_transfer(authorisation, base_url=base_url, payload_text=payload_text)
+        if type(authorisation) is not Authorisation:  # check_transfer already refused this
+            raise PolicyTransferError("not an authorisation issued by the policy gate")
+        try:
+            self._audit.append(self._transfer_event("policy.transfer.begin", authorisation, "ok"))
+        except Exception:  # noqa: BLE001  (fail closed)
+            raise PolicyAuditError("transfer could not be recorded; do not send") from None
+        with self._lock:
+            self._open_transfers.add(authorisation.nonce)
+
+    def end_transfer(self, authorisation: object, *, outcome: str) -> None:
+        """Audit how a transfer that ``begin_transfer`` allowed ended (``ok`` or ``failed``)."""
+        if type(authorisation) is not Authorisation or outcome not in ("ok", "failed"):
+            raise PolicyTransferError("invalid transfer end")
+        with self._lock:
+            if self._issued.get(authorisation.nonce) is not authorisation:
+                raise PolicyTransferError("authorisation was not issued by this policy gate")
+            if authorisation.nonce not in self._open_transfers:
+                raise PolicyTransferError("no transfer was begun for this authorisation")
+        try:
+            self._audit.append(self._transfer_event("policy.transfer.end", authorisation, outcome))
+        except Exception:  # noqa: BLE001  (fail closed)
+            raise PolicyAuditError("transfer result could not be recorded") from None
+        with self._lock:
+            self._open_transfers.discard(authorisation.nonce)

@@ -598,3 +598,14 @@ def test_grant_defaults_to_the_short_lifetime() -> None:
     for bad in (timedelta(0), timedelta(days=2), timedelta(hours=-1), 900, "15m"):
         with pytest.raises(ValueError):
             grant(bad)
+
+
+def test_approval_fingerprint_binds_the_preview_hash() -> None:
+    import dataclasses
+
+    base = approval()
+    with_preview = dataclasses.replace(base, preview_sha256=HASH_A)
+    other_preview = dataclasses.replace(base, preview_sha256=HASH_B)
+    assert len({base.fingerprint(), with_preview.fingerprint(), other_preview.fingerprint()}) == 3
+    with pytest.raises(ValueError):
+        dataclasses.replace(base, preview_sha256="not-a-hash")
