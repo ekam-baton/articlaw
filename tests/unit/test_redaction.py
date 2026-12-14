@@ -335,8 +335,9 @@ def test_the_warning_cannot_be_swapped_out_on_a_result() -> None:
     assert result.warning == PREVIEW_WARNING
     with pytest.raises(TypeError):
         dataclasses.replace(result, warning="")  # type: ignore[call-arg]
-    with pytest.raises(AttributeError):
+    with pytest.raises((AttributeError, TypeError)):  # Python 3.11 raises TypeError here
         result.warning = ""  # type: ignore[misc]
+    assert result.warning == PREVIEW_WARNING
 
 
 def test_listed_names_are_masked_case_insensitively_across_whitespace() -> None:
