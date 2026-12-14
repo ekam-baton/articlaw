@@ -26,6 +26,7 @@ Status values: **ACCEPTED** (confirmed by the owner), **PROPOSED** (introduced i
 | D-020 | PROPOSED | Telegram intake is built after the local pipeline (T-016), not at the end of the project and not before review/export exist. | v3.0 required Telegram in v1 but its roadmap omitted it. |
 | D-021 | PROPOSED | A deterministic synthetic fixture generator (T-007) precedes the bank-statement parser. | "Synthetic Dataset 01" was referenced as provided but does not exist in the repository. |
 | D-022 | PROPOSED | Narration and other document text is written to Excel as plain strings; cells starting with `=`, `+`, `-` or `@` must never become formulas. | Documents are untrusted input; spreadsheet formula injection. |
+| D-038 | ACCEPTED | Audit-failure reporting (T-004). The result of a verification is audited only when the stored chain is intact (the failure kinds TRUNCATED and HEAD_MISMATCH are recorded, because the chain itself is sound). A chain that fails verification is never appended to: `verify_and_record` returns the failure with `recorded=False`, `append` refuses, and nothing is written or repaired. The caller (launch check, CI, later the dashboard) must surface the failure to the user; where else a compromised chain's failure is stored is a later, separate decision. | A compromised log cannot honestly audit itself, and appending past damage would hide it. Accepted by the owner on 14 Dec 2026 as the T-004 design decision. |
 
 ## Open questions
 

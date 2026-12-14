@@ -175,7 +175,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 - Editing, deleting a middle entry, or reordering entries is detected by `verify_chain()`.
 - Truncation of final entries is detected when compared with an externally stored head hash (documented limitation otherwise).
 - Events reject fields outside the allowlist and field names such as password or token.
-- The result of each verification is itself audited.
+- The result of each verification is itself audited when the stored chain is intact. A chain that fails verification is never appended to; the failure is returned to the caller to surface (D-038).
 
 **Tests.**
 - Tamper tests (edit, delete, reorder, truncate); canonicalisation stability test with fixed vectors; allowlist rejection test.

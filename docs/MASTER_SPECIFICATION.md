@@ -128,7 +128,7 @@ States: `CREATED → INGESTED → EXTRACTED → VERIFIED → NEEDS_REVIEW → AP
 
 ### 4.5 Audit logging
 
-Append-only, hash-chained events: actor, timestamp, job ID, action, previous-entry hash, override reason and relevant object hashes. Verify the chain at launch and in CI. Periodically store the latest chain hash outside the machine, because a chain alone cannot prove that the final entries were not deleted. Audit events never contain document content, passwords, personal identifiers or secrets. Settings changes affecting privacy, providers or retention are themselves audited.
+Append-only, hash-chained events: actor, timestamp, job ID, action, previous-entry hash, override reason and relevant object hashes. Verify the whole chain at launch and in CI, and before every append. The result of a verification is recorded in the log only when the stored chain is intact; a chain that fails verification is never appended to or repaired, and the failure must be reported to the user by the caller (D-038).  Periodically store the latest chain hash outside the machine, because a chain alone cannot prove that the final entries were not deleted. Audit events never contain document content, passwords, personal identifiers or secrets. Settings changes affecting privacy, providers or retention are themselves audited.
 
 ### 4.6 Human review and approval
 
