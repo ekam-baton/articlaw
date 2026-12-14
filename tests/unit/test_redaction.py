@@ -182,7 +182,7 @@ def test_the_payload_hash_changes_when_the_redacted_text_changes() -> None:
 
 
 def test_every_default_detector_kind_is_covered_by_a_test_here() -> None:
-    assert {d.kind for d in DEFAULT_DETECTORS} == set(IdentifierKind)
+    assert {d.kind for d in DEFAULT_DETECTORS} == set(IdentifierKind) - {IdentifierKind.LISTED_TERM}
 
 
 def test_non_string_input_is_refused() -> None:
@@ -235,3 +235,172 @@ def test_redaction_time_stays_linear_on_hostile_input(hostile: str) -> None:
     start = time.perf_counter()
     R.redact(hostile)
     assert time.perf_counter() - start < 5.0  # measured ~0.02-0.06 s; quadratic took 38 s
+
+
+# ------------------------------------------------------------------ warning text and seal
+
+
+def test_the_preview_warning_states_every_known_way_redaction_can_fail() -> None:
+    lowered = PREVIEW_WARNING.lower()
+    for phrase in (
+        "heuristic",
+        "not guaranteed",
+        "split identifiers",
+        "unusually spaced identifiers",
+        "obfuscated identifiers",
+        "may evade detection",
+        "residual sensitive information may remain",
+        "names that were not listed, addresses, company names and free text are not detected",
+        "read every line",
+    ):
+        assert phrase in lowered, phrase
+    assert "does not replace a person" in lowered
+    for forbidden in ("guarantees", "perfect", "fully redacted", "safe to send"):
+        assert forbidden not in lowered
+
+
+def test_every_preview_starts_with_the_full_warning() -> None:
+    for text in ("", "plain text", "PAN ABCDE1234F"):
+        assert R.redact(text).preview().startswith(PREVIEW_WARNING)
+
+
+def test_results_made_by_the_redactor_are_recognised() -> None:
+    from core.redaction import is_issued_result
+
+    assert is_issued_result(R.redact("PAN ABCDE1234F"))
+    assert is_issued_result(R.redact(""))
+
+
+def test_a_hand_built_or_copied_result_is_not_recognised() -> None:
+    import dataclasses
+
+    from core.redaction import RedactionResult, is_issued_result
+
+    genuine = R.redact("PAN ABCDE1234F")
+    assert not is_issued_result(RedactionResult(text=genuine.text, findings=genuine.findings))
+    assert not is_issued_result(dataclasses.replace(genuine, text="PAN ABCDE1234F"))
+    assert not is_issued_result(dataclasses.replace(genuine, _seal="0" * 64))
+    assert not is_issued_result(dataclasses.replace(genuine, _seal=None))
+    assert dataclasses.replace(genuine, findings=()).text == genuine.text  # findings are not sealed
+    for bad in (None, "text", genuine.text, object(), genuine.sha256):
+        assert not is_issued_result(bad)
+
+
+def test_the_seal_does_not_show_in_the_repr_or_equality() -> None:
+    result = R.redact("PAN ABCDE1234F")
+    assert result._seal not in repr(result)
+    from core.redaction import RedactionResult
+
+    assert result == RedactionResult(text=result.text, findings=result.findings)
+
+
+# ------------------------------------------------ detection modes and listed names
+
+
+def test_every_kind_declares_how_it_was_detected() -> None:
+    from core.redaction import DetectionMode
+
+    deterministic = {k for k in IdentifierKind if k.mode is DetectionMode.DETERMINISTIC}
+    heuristic = {k for k in IdentifierKind if k.mode is DetectionMode.HEURISTIC}
+    listed = {k for k in IdentifierKind if k.mode is DetectionMode.LISTED}
+    assert deterministic == {
+        IdentifierKind.PAN,
+        IdentifierKind.GSTIN,
+        IdentifierKind.IFSC,
+        IdentifierKind.EMAIL,
+    }
+    assert heuristic == {
+        IdentifierKind.AADHAAR,
+        IdentifierKind.PHONE,
+        IdentifierKind.ACCOUNT_NUMBER,
+    }
+    assert listed == {IdentifierKind.LISTED_TERM}
+    assert deterministic | heuristic | listed == set(IdentifierKind)
+
+
+def test_counts_by_mode_and_the_preview_summary_separate_reliable_from_heuristic() -> None:
+    result = R.redact("PAN ABCDE1234F mail a@example.test phone 9876543210 acct 1234567890123")
+    assert result.counts_by_mode() == {"deterministic": 2, "heuristic": 2, "listed": 0}
+    preview = result.preview()
+    assert "2 by fixed-format rules" in preview
+    assert "2 by shape-only heuristics" in preview
+    assert "0 by the firm's listed terms" in preview
+    assert preview.startswith(PREVIEW_WARNING) and preview.endswith(result.text)
+
+
+def test_the_warning_cannot_be_swapped_out_on_a_result() -> None:
+    import dataclasses
+
+    result = R.redact("PAN ABCDE1234F")
+    assert result.warning == PREVIEW_WARNING
+    with pytest.raises(TypeError):
+        dataclasses.replace(result, warning="")  # type: ignore[call-arg]
+    with pytest.raises((AttributeError, TypeError)):  # Python 3.11 raises TypeError here
+        result.warning = ""  # type: ignore[misc]
+    assert result.warning == PREVIEW_WARNING
+
+
+def test_listed_names_are_masked_case_insensitively_across_whitespace() -> None:
+    redactor = StructuredIdentifierRedactor(listed_terms=("Ravi Kumar", "Acme Traders"))
+    text = "Paid to ravi   KUMAR by Acme\nTraders; ravikumar and Ravi Kumarasamy stay"
+    result = redactor.redact(text)
+    assert result.text == (
+        "Paid to [REDACTED:LISTED_TERM] by [REDACTED:LISTED_TERM]; "
+        "ravikumar and Ravi Kumarasamy stay"
+    )
+    assert result.counts_by_mode() == {"deterministic": 0, "heuristic": 0, "listed": 2}
+
+
+def test_names_that_are_not_listed_remain_visible_and_the_warning_says_so() -> None:
+    redactor = StructuredIdentifierRedactor(listed_terms=("Ravi Kumar",))
+    result = redactor.redact("Ravi Kumar paid Sita Devi")
+    assert "Sita Devi" in result.text and "Ravi Kumar" not in result.text
+    assert "names that were not listed" in result.preview().lower()
+
+
+def test_listed_terms_combine_with_identifier_detectors_without_leaking_fragments() -> None:
+    redactor = StructuredIdentifierRedactor(listed_terms=("Ravi Kumar",))
+    result = redactor.redact("Ravi Kumar ABCDE1234F ravi.kumar@example.test")
+    assert "Ravi" not in result.text and "ABCDE" not in result.text
+    assert "example" not in result.text
+
+
+def test_a_listed_term_is_matched_literally_not_as_a_pattern() -> None:
+    redactor = StructuredIdentifierRedactor(listed_terms=("a.b (c)+",))
+    assert redactor.redact("a.b (c)+ x aXb (c)").text == "[REDACTED:LISTED_TERM] x aXb (c)"
+
+
+def test_invalid_listed_terms_are_refused() -> None:
+    from core.redaction import KNOWN_TERM_LIMITS
+
+    for bad in (
+        ("ab",),
+        (" Ravi",),
+        ("Ravi ",),
+        ("x" * 81,),
+        ("Ravi\nKumar",),
+        ("",),
+        (5,),
+        ("  ",),
+    ):
+        with pytest.raises(ValueError):
+            StructuredIdentifierRedactor(listed_terms=bad)  # type: ignore[arg-type]
+    too_many = tuple(f"client {n:03d}" for n in range(KNOWN_TERM_LIMITS["max_terms"] + 1))
+    with pytest.raises(ValueError):
+        StructuredIdentifierRedactor(listed_terms=too_many)
+
+
+def test_listed_term_matching_stays_fast_on_hostile_input() -> None:
+    import time
+
+    terms = tuple(f"client name {n:03d}" for n in range(100))
+    redactor = StructuredIdentifierRedactor(listed_terms=terms)
+    for hostile in ("client " * 20_000, "a" * 100_000, "client name 00" * 10_000):
+        start = time.perf_counter()
+        redactor.redact(hostile)
+        assert time.perf_counter() - start < 5.0
+
+
+def test_a_listed_term_inside_a_longer_word_is_not_masked_on_either_side() -> None:
+    redactor = StructuredIdentifierRedactor(listed_terms=("Ravi Kumar",))
+    assert redactor.redact("SRavi Kumar and Ravi Kumars").text == "SRavi Kumar and Ravi Kumars"

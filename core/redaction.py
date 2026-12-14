@@ -6,6 +6,15 @@ detect personal names, addresses, company names, narrations or any other free te
 be evaded by identifiers that are split, spaced oddly or spelt out. A person must always read the
 preview before approving a transfer. ``PREVIEW_WARNING`` is the text every preview must carry.
 
+Detection modes (every finding says which kind of evidence produced it):
+- DETERMINISTIC: a rule with a fixed, unambiguous structure (PAN, GSTIN, IFSC, e-mail). A match
+  is reliable; the ABSENCE of a match proves nothing (an identifier may be split or obfuscated).
+- HEURISTIC: shape only, so it can over-match and under-match (Aadhaar-shaped 12 digits, Indian
+  mobile numbers, 9 to 18 digit account-like numbers).
+- LISTED: an exact, case-insensitive match of a term the firm supplied for this job, for example
+  the client's name. This is how names are covered: names that are NOT on the list are NOT found.
+Names and addresses in general cannot be found by rules; free text always stays visible.
+
 Design:
 - Detection runs on a length-preserving ASCII-digit view of the text, so Unicode digits (for
   example Devanagari or full-width) cannot slip past the digit patterns. Offsets stay valid.
@@ -20,9 +29,11 @@ Design:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import re
+import secrets
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Final, Protocol
 
@@ -30,20 +41,33 @@ __all__ = [
     "DEFAULT_DETECTORS",
     "PREVIEW_WARNING",
     "Detector",
+    "DetectionMode",
     "Finding",
     "IdentifierKind",
+    "KNOWN_TERM_LIMITS",
     "Redactor",
     "RedactionResult",
     "StructuredIdentifierRedactor",
+    "is_issued_result",
     "payload_sha256",
 ]
 
 PREVIEW_WARNING: Final = (
-    "Redaction is heuristic and incomplete. Only structured identifiers (PAN, Aadhaar, GSTIN, "
-    "IFSC, e-mail, mobile numbers, long account-like numbers) are masked. Names, addresses, "
-    "company names and free text are NOT detected and remain visible. Read every line before "
-    "approving."
+    "Redaction is heuristic and NOT guaranteed to remove every sensitive detail; residual "
+    "sensitive information may remain in what is shown below. Only structured identifiers "
+    "(PAN, Aadhaar, GSTIN, IFSC, e-mail, mobile numbers, long account-like numbers) and terms "
+    "the firm listed for this job are masked, and only when they appear in a recognisable "
+    "shape. Split identifiers, unusually spaced identifiers and obfuscated identifiers may "
+    "evade detection. Names that were not listed, addresses, company names and free text are "
+    "NOT detected and remain visible. Automated redaction does not replace a person: read "
+    "every line of this preview before approving."
 )
+
+
+class DetectionMode(Enum):
+    DETERMINISTIC = "deterministic"
+    HEURISTIC = "heuristic"
+    LISTED = "listed"
 
 
 class IdentifierKind(Enum):
@@ -54,6 +78,23 @@ class IdentifierKind(Enum):
     AADHAAR = "AADHAAR"
     PHONE = "PHONE"
     ACCOUNT_NUMBER = "ACCOUNT_NUMBER"
+    LISTED_TERM = "LISTED_TERM"
+
+    @property
+    def mode(self) -> DetectionMode:
+        return _MODES[self]
+
+
+_MODES: Final = {
+    IdentifierKind.GSTIN: DetectionMode.DETERMINISTIC,
+    IdentifierKind.PAN: DetectionMode.DETERMINISTIC,
+    IdentifierKind.IFSC: DetectionMode.DETERMINISTIC,
+    IdentifierKind.EMAIL: DetectionMode.DETERMINISTIC,
+    IdentifierKind.AADHAAR: DetectionMode.HEURISTIC,
+    IdentifierKind.PHONE: DetectionMode.HEURISTIC,
+    IdentifierKind.ACCOUNT_NUMBER: DetectionMode.HEURISTIC,
+    IdentifierKind.LISTED_TERM: DetectionMode.LISTED,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +118,12 @@ class RedactionResult:
 
     text: str
     findings: tuple[Finding, ...]
-    warning: str = PREVIEW_WARNING
+    _seal: object = field(default=None, repr=False, compare=False)
+
+    @property
+    def warning(self) -> str:
+        """Always the full warning; it cannot be replaced on an instance."""
+        return PREVIEW_WARNING
 
     @property
     def sha256(self) -> str:
@@ -90,9 +136,44 @@ class RedactionResult:
             out[finding.kind.value] = out.get(finding.kind.value, 0) + 1
         return out
 
+    def counts_by_mode(self) -> dict[str, int]:
+        out = {mode.value: 0 for mode in DetectionMode}
+        for finding in self.findings:
+            out[finding.kind.mode.value] += 1
+        return out
+
     def preview(self) -> str:
-        """Text to show the approver: the warning first, then exactly what would be sent."""
-        return f"{self.warning}\n\n{self.text}"
+        """Text to show the approver: the warning, what was masked and by which kind of
+        detection, then exactly what would be sent."""
+        by_mode = self.counts_by_mode()
+        summary = (
+            f"Masked: {by_mode['deterministic']} by fixed-format rules (reliable when found), "
+            f"{by_mode['heuristic']} by shape-only heuristics (may over- or under-match), "
+            f"{by_mode['listed']} by the firm's listed terms."
+        )
+        return f"{PREVIEW_WARNING}\n\n{summary}\n\n{self.text}"
+
+
+_SEAL_KEY: Final = secrets.token_bytes(32)  # per process; never stored or logged
+
+
+def _seal_for(text: str) -> str:
+    return hmac.new(_SEAL_KEY, text.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
+
+
+def is_issued_result(result: object) -> bool:
+    """True only for a ``RedactionResult`` produced by a redactor of this module, whose text is
+    still exactly the text it produced.
+
+    The seal is a keyed hash of the text, so copying a result with different text (for example
+    ``dataclasses.replace``) invalidates it. The policy gate accepts payloads only in this form,
+    so a caller cannot hand it the hash of some other text. Python cannot stop deliberate forgery
+    by code running in the same process.
+    """
+    if type(result) is not RedactionResult or type(result.text) is not str:
+        return False
+    seal = result._seal
+    return type(seal) is str and hmac.compare_digest(seal, _seal_for(result.text))
 
 
 class Redactor(Protocol):
@@ -138,6 +219,30 @@ DEFAULT_DETECTORS: Final[tuple[Detector, ...]] = (
 )
 
 
+KNOWN_TERM_LIMITS: Final = {"max_terms": 100, "min_chars": 3, "max_chars": 80}
+
+
+def _listed_term_pattern(terms: tuple[str, ...]) -> re.Pattern[str]:
+    if type(terms) is not tuple or len(terms) > KNOWN_TERM_LIMITS["max_terms"]:
+        raise ValueError("listed terms must be a tuple of at most 100 terms")
+    low, high = KNOWN_TERM_LIMITS["min_chars"], KNOWN_TERM_LIMITS["max_chars"]
+    for term in terms:
+        if (
+            type(term) is not str
+            or not low <= len(term) <= high
+            or term != term.strip()
+            or not term.isprintable()
+        ):
+            raise ValueError("listed terms must be printable strings of 3 to 80 characters")
+    parts = [
+        r"\s+".join(re.escape(word) for word in term.split())
+        for term in sorted(set(terms), key=lambda t: (-len(t), t))
+    ]
+    if not parts:
+        raise ValueError("no listed terms")
+    return re.compile(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)", re.IGNORECASE)
+
+
 def _ascii_view(text: str) -> str:
     """Same length as ``text``, with every Unicode decimal digit replaced by its ASCII digit."""
     if text.isascii():
@@ -152,8 +257,18 @@ def _ascii_view(text: str) -> str:
 class StructuredIdentifierRedactor:
     """Masks PAN, Aadhaar, GSTIN, IFSC, e-mail, phone and account-like numbers. Heuristic."""
 
-    def __init__(self, detectors: tuple[Detector, ...] = DEFAULT_DETECTORS) -> None:
-        self._detectors = detectors
+    def __init__(
+        self,
+        detectors: tuple[Detector, ...] = DEFAULT_DETECTORS,
+        *,
+        listed_terms: tuple[str, ...] = (),
+    ) -> None:
+        """``listed_terms``: exact terms to mask for this job, such as the client's name and the
+        names of related persons. Names that are not listed are not detected."""
+        extra: tuple[Detector, ...] = ()
+        if listed_terms:
+            extra = (Detector(IdentifierKind.LISTED_TERM, _listed_term_pattern(listed_terms)),)
+        self._detectors = detectors + extra
 
     def redact(self, text: str) -> RedactionResult:
         if type(text) is not str:
@@ -181,4 +296,5 @@ class StructuredIdentifierRedactor:
             pieces.append(f"[REDACTED:{finding.kind.value}]")
             cursor = finding.end
         pieces.append(text[cursor:])
-        return RedactionResult(text="".join(pieces), findings=findings)
+        text_out = "".join(pieces)
+        return RedactionResult(text=text_out, findings=findings, _seal=_seal_for(text_out))
