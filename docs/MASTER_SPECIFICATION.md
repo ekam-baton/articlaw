@@ -146,7 +146,7 @@ OCRia-nano-1.5/LiteParse and BitNet.cpp are optional. Articlaw must install, sta
 
 **Sensitivity classes.** PUBLIC (synthetic or approved for public use); INTERNAL (non-client operational information); CLIENT_CONFIDENTIAL (client files and data by default).
 
-**Routing.** Local processing is the default. Policy is enforced before any provider call. For CLIENT_CONFIDENTIAL jobs cloud use is denied by default. If permitted for a job, the system first produces a redacted preview, shows the exact content and destination, obtains explicit approval, and records approval and transfer in the audit log. A free tier is never assumed suitable for client data. **Data never moves silently from a local provider to a cloud provider**: no automatic fallback crosses the local/cloud boundary (§6.4).
+**Routing.** Local processing is the default. Policy is enforced before any provider call. For CLIENT_CONFIDENTIAL jobs cloud use is denied by default. If permitted for a job, the system first produces a redacted preview, shows the exact content and destination, obtains explicit approval (short-lived and single-use, D-035), and records approval and transfer in the audit log. The preview warns that automated redaction is imperfect and that names are found only if the firm has listed them (D-037). A free tier is never assumed suitable for client data. **Data never moves silently from a local provider to a cloud provider**: no automatic fallback crosses the local/cloud boundary (§6.4).
 
 **Mandatory safeguards.**
 - Never put client content in logs, coding-agent prompts, GitHub issues, pull requests, CI artifacts or public fixtures.
@@ -185,7 +185,7 @@ Each provider reports `ProviderCapabilities`: native JSON-schema output (yes/no)
 ### 6.4 Routing and policy
 
 1. Per-workflow defaults live in configuration; a per-job override is allowed but passes the same policy check.
-2. Policy runs before any call. CLIENT_CONFIDENTIAL + REMOTE provider = `PolicyDenied` unless a valid approval exists. An approval binds to (job, provider, SHA-256 of the exact redacted payload); if the payload changes, the approval is void.
+2. Policy runs before any call. CLIENT_CONFIDENTIAL + REMOTE provider = `PolicyDenied` unless a valid approval exists. INTERNAL + REMOTE is treated the same way (D-033). An approval binds to (job, provider, SHA-256 of the exact redacted payload and of the preview shown, content and destination); if the payload changes, the approval is void. Approvals expire (default 15 minutes, maximum 24 hours) and are single-use (D-035).
 3. A provider is LOCAL only if its endpoint resolves to loopback or it is a local process. A provider labelled LOCAL whose `base_url` host is not loopback is refused at registration.
 4. Fallback chains may go LOCAL → LOCAL only. A failure with no permitted fallback returns a typed error and the workflow either continues on its deterministic path or fails clearly. It never escalates to cloud on its own.
 

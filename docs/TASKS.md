@@ -11,8 +11,8 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - T-001 `MERGED` (PR #2); CI green on `main`.
 - T-002 `MERGED` (PR #4); hardening merged in PRs #5 and #6 (exact negation, order-independent exact `total()`, canonical zeros). It is R3 and has **not** been independently reviewed; the owner is arranging a ChatGPT review. Do not record T-002 as independently approved until the review is in the repo.
 - T-003 `MERGED` (PR #7); CI green on `main`. Its table and retry policy are proposals pending the owner's decision (proposed D-028, D-029).
-- T-004 `MERGED` (PR #10), started on the owner's instruction of 13 Dec 2026. R3: the independent review returned REJECT (append did not verify the whole chain); remediation is in PR #13 (`task/T-004-full-chain-verify`), awaiting re-review. Not independently approved.
-- T-005 `MERGED` (PR #11) at commit 14bb995, which lacks approval expiry (PR #12 is stacked on PR #13, one PR per task). The owner decided on 13 Dec 2026 that approvals must expire; that landed too late for PR #11 and is in the follow-up PR from `task/T-005-approval-expiry` (still IN_REVIEW until merged). R3: the independent review returned REJECT (provider registration bypass, audit gate bypass, payload binding, approval reuse); the remediation is in PR #12 and is awaiting re-review. Do not record T-005 as independently approved.
+- T-004 `MERGED` (PR #10), started on the owner's instruction of 13 Dec 2026. R3: the independent review returned REJECT (append did not verify the whole chain); remediation was merged to `main` in PR #13 (d8dbb85) and awaits independent re-review; the owner accepted the audit-failure approach as D-038. Not independently approved.
+- T-005 `MERGED` (PR #11) at commit 14bb995, which lacks the review remediation and approval expiry. PR #12 was merged into the T-004 branch rather than `main`, so the remediation reaches `main` through the new branch `task/T-005-policy-gate-v2` (based on `main`). R3: the independent review returned REJECT; the remediation awaits re-review. On 14 Dec 2026 the owner accepted D-033, D-035 (expiry and single use), D-037 and D-038. Do not record T-005 as independently approved.
 
 **Risk tiers:** R1 docs/tooling; R2 normal; R3 money, audit, policy, export gate, LLM gateway, Telegram auth, secrets (needs a second-AI diff review). **Optional** tasks never block other tasks.
 
@@ -22,8 +22,8 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-001 | Project skeleton, quality tooling and CI | MERGED | TESTED | R2 | T-000 | Claude / task/T-001-skeleton |
 | T-002 | Decimal money module | MERGED | TESTED (independent R3 review pending) | R3 | T-001 | Claude / task/T-002-decimal-money (PR #4); hardening PRs #5, #6 |
 | T-003 | Job state machine | MERGED | TESTED | R2 | T-001 | Claude / task/T-003-job-state-machine (PR #7) |
-| T-004 | Audit log with hash chain | IN_REVIEW | TESTED (review REJECTED merged code; remediation re-review pending) | R3 | T-001 | Claude / task/T-004-full-chain-verify |
-| T-005 | Sensitivity classes and policy gate | IN_REVIEW | TESTED (expiry follow-up pending merge; independent R3 review pending) | R3 | T-004 | Claude / task/T-005-approval-expiry |
+| T-004 | Audit log with hash chain | IN_REVIEW | TESTED (remediation merged in PR #13; independent re-review pending) | R3 | T-001 | Claude / task/T-004-full-chain-verify |
+| T-005 | Sensitivity classes and policy gate | IN_REVIEW | TESTED (remediation in the new PR; independent R3 re-review pending) | R3 | T-004 | Claude / task/T-005-policy-gate-v2 |
 | T-006 | SQLite job store, migrations and dummy job | BACKLOG | PLANNED | R2 | T-003, T-004, T-005 | — |
 | T-007 | Synthetic bank statement fixture generator | BACKLOG | PLANNED | R2 | T-002 | — |
 | T-008 | Document ingestion and workspace safety | BACKLOG | PLANNED | R3 | T-004, T-006 | — |
@@ -81,7 +81,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - No content in events
 
 **T-005 Sensitivity classes and policy gate** (Spec: MS §5, §6.4)
-- Approvals expire (owner decision, 13 Dec 2026)
+- Approvals expire and are single-use (D-035, owner-accepted 14 Dec 2026); INTERNAL remote needs approval (D-033)
 - Cloud denied for CLIENT_CONFIDENTIAL by default
 - Approval bound to payload hash
 - LOCAL label must be loopback

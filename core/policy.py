@@ -56,9 +56,12 @@ An approval is valid only if it binds exactly to this job, this provider and the
 exact redacted payload being sent. Change any of the three and it is void. Approvals also EXPIRE:
 each carries ``expires_at`` (at most ``MAX_APPROVAL_LIFETIME`` after it was granted; the default
 from ``Approval.grant`` is ``DEFAULT_APPROVAL_LIFETIME``). At or after ``expires_at``, or before
-``approved_at`` (clock skew), the approval is void. Approvals are NOT single-use: within their
-lifetime the same approval covers repeats of the identical payload to the same provider. That
-reuse is a known risk; single use is an open owner decision (proposed D-035).
+``approved_at`` (clock skew), the approval is void. Approvals are SINGLE-USE (D-035): the
+first authorisation that relies on an approval consumes it, even if the audit write or the send
+then fails, and any later request with the same approval is denied (``deny_approval_used``). A
+retry or a second provider call needs a fresh preview and a fresh approval. Consumption is
+tracked by the gate in memory, so a restart forgets it; approvals are short-lived (expiry) and
+are not persisted, so an approval cannot outlive its gate.
 
 Providers: ``register_provider`` refuses a LOCAL label on a non-loopback endpoint (D-013). It
 never resolves DNS: only the literal host ``localhost`` and loopback IP literals count as
@@ -177,6 +180,7 @@ class Reason(Enum):
     DENY_PAYLOAD_NOT_REDACTED = "deny_payload_not_redacted"
     DENY_APPROVAL_PREVIEW = "deny_approval_preview"
     DENY_APPROVAL_NOT_RECORDED = "deny_approval_not_recorded"
+    DENY_APPROVAL_USED = "deny_approval_used"
     DENY_FALLBACK_BOUNDARY = "deny_fallback_boundary"
 
 
@@ -632,6 +636,7 @@ class PolicyGate:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._issued: dict[str, Authorisation] = {}
         self._recorded_approvals: set[str] = set()
+        self._used_approvals: set[str] = set()
         self._open_transfers: set[str] = set()
         self._lock = threading.Lock()
 
@@ -743,7 +748,12 @@ class PolicyGate:
             elif approval.fingerprint() not in self._recorded_approvals:
                 deny = Reason.DENY_APPROVAL_NOT_RECORDED
             else:
-                return decision, registration
+                with self._lock:  # check and consume atomically: single use (D-035)
+                    fingerprint = approval.fingerprint()
+                    if fingerprint not in self._used_approvals:
+                        self._used_approvals.add(fingerprint)
+                        return decision, registration
+                deny = Reason.DENY_APPROVAL_USED
             return (
                 replace(decision, verdict=Verdict.DENY, reason=deny, approval_fingerprint=None),
                 registration,

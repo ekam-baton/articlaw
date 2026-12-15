@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -673,15 +674,72 @@ def test_an_authorisation_expires_with_its_approval_at_transfer_time(env: Env) -
         env.gate.check_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
 
 
-def test_known_limitation_an_approval_is_reusable_until_it_expires(env: Env) -> None:
-    """Characterisation test, not an endorsement: single use is an open owner decision (D-035)."""
+def test_an_approval_is_single_use_and_the_second_use_is_denied_and_audited(env: Env) -> None:
+    """D-035: the first authorisation consumes the approval; a repeat needs a new approval."""
     result = env.result()
     approval = env.approval(result)
     args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
-    first = env.gate.require(CC, approval=approval, **args)
-    second = env.gate.require(CC, approval=approval, **args)
-    assert first.nonce != second.nonce  # each use is audited separately
-    assert len([r for r in env.events(routes_only=True) if r["outcome"] == "ok"]) == 2
+    env.gate.require(CC, approval=approval, **args)
+    again = env.gate.authorise(CC, approval=approval, **args)
+    assert not again.allowed and again.authorisation is None
+    assert again.reason is Reason.DENY_APPROVAL_USED
+    with pytest.raises(PolicyDenied):
+        env.gate.require(CC, approval=approval, **args)
+    assert [r["action"] for r in env.events(routes_only=True)] == [
+        "policy.route.allow_approved_remote",
+        "policy.route.deny_approval_used",
+        "policy.route.deny_approval_used",
+    ]
+    fresh = env.approval(result, now=NOW - timedelta(seconds=1))  # a new, separate grant
+    assert env.gate.authorise(CC, approval=fresh, **args).allowed
+
+
+def test_a_denied_request_does_not_consume_the_approval(env: Env) -> None:
+    result = env.result()
+    approval = env.approval(result)
+    wrong = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": "job-other"}
+    assert env.gate.authorise(CC, approval=approval, payload=result, **wrong).reason is (
+        Reason.DENY_APPROVAL_JOB
+    )
+    good = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    assert env.gate.authorise(CC, approval=approval, **good).allowed
+
+
+def test_internal_remote_approvals_are_also_single_use(env: Env) -> None:
+    result = env.result()
+    approval = env.approval(result)
+    args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    assert env.gate.authorise(Sensitivity.INTERNAL, approval=approval, **args).allowed
+    second = env.gate.authorise(Sensitivity.INTERNAL, approval=approval, **args)
+    assert second.reason is Reason.DENY_APPROVAL_USED
+
+
+def test_the_approval_stays_consumed_if_the_audit_write_fails(env: Env) -> None:
+    result = env.result()
+    approval = env.approval(result)
+    args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    original = env.gate._audit.append
+
+    def broken(event: dict[str, object]) -> object:
+        raise OSError("disk full")
+
+    env.gate._audit.append = broken  # type: ignore[method-assign]
+    with pytest.raises(PolicyAuditError):
+        env.gate.authorise(CC, approval=approval, **args)
+    env.gate._audit.append = original  # type: ignore[method-assign]
+    assert env.gate.authorise(CC, approval=approval, **args).reason is Reason.DENY_APPROVAL_USED
+
+
+def test_concurrent_uses_of_one_approval_yield_exactly_one_authorisation(env: Env) -> None:
+    result = env.result()
+    approval = env.approval(result)
+    args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        decisions = list(
+            pool.map(lambda _: env.gate.authorise(CC, approval=approval, **args), range(8))
+        )
+    assert sum(d.allowed for d in decisions) == 1
+    assert {d.reason for d in decisions if not d.allowed} == {Reason.DENY_APPROVAL_USED}
 
 
 def test_default_gate_clock_is_real_utc_time(tmp_path: Path) -> None:
