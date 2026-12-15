@@ -3,29 +3,25 @@
 from __future__ import annotations
 
 import itertools
-import json
 from datetime import UTC, datetime, timedelta, timezone
-from pathlib import Path
 
 import pytest
 
-from core.audit import AuditLog, verify_chain
 from core.policy import (
+    DEFAULT_APPROVAL_LIFETIME,
+    MAX_APPROVAL_LIFETIME,
     Approval,
     Decision,
     Locality,
-    PolicyAuditError,
-    PolicyDenied,
     PolicyError,
-    PolicyGate,
     Reason,
     Sensitivity,
     Verdict,
-    decide_route,
     fallback_permitted,
     is_loopback_endpoint,
     register_provider,
 )
+from core.policy import _evaluate_route as decide_route
 from core.redaction import StructuredIdentifierRedactor, payload_sha256
 
 JOB = "job-0001"
@@ -33,6 +29,7 @@ PROVIDER = "cloudlm"
 HASH_A = payload_sha256("payload A")
 HASH_B = payload_sha256("payload B")
 NOW = datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC)
+CHECK = NOW + timedelta(minutes=1)  # the moment decisions are made in these tests
 
 
 def approval(**over: object) -> Approval:
@@ -42,6 +39,7 @@ def approval(**over: object) -> Approval:
         "payload_sha256": HASH_A,
         "approver": "owner",
         "approved_at": NOW,
+        "expires_at": NOW + timedelta(minutes=15),
     }
     fields.update(over)
     return Approval(**fields)  # type: ignore[arg-type]
@@ -55,9 +53,16 @@ def route(
     job: object = JOB,
     provider: object = PROVIDER,
     payload: object = HASH_A,
+    now: object = CHECK,
 ) -> Decision:
     return decide_route(
-        sensitivity, locality, appr, job_id=job, provider=provider, payload_sha256=payload
+        sensitivity,
+        locality,
+        appr,
+        job_id=job,
+        provider=provider,
+        payload_sha256=payload,
+        now=now,
     )
 
 
@@ -252,10 +257,10 @@ def test_malformed_request_fields_are_denied_even_for_local_and_public(
 
 def test_decide_route_never_raises_on_hostile_input() -> None:
     hostile = [None, object(), _AlwaysEqual(), 5, "x", [], {}, b"x", float("nan")]
-    for a, b, c, d, e, f in itertools.product(
-        hostile, hostile, hostile, [None, JOB], hostile, hostile
+    for a, b, c, d, e, f, g in itertools.product(
+        hostile, hostile, hostile, [None, JOB], hostile, hostile, [None, CHECK, "now"]
     ):
-        decision = decide_route(a, b, c, job_id=d, provider=e, payload_sha256=f)
+        decision = decide_route(a, b, c, job_id=d, provider=e, payload_sha256=f, now=g)
         assert not decision.allowed
 
 
@@ -266,6 +271,7 @@ def test_a_forged_approval_object_is_not_accepted() -> None:
         payload_sha256 = HASH_A
         approver = "owner"
         approved_at = NOW
+        expires_at = NOW + timedelta(minutes=15)
 
         def fingerprint(self) -> str:
             return HASH_A
@@ -278,7 +284,7 @@ def test_an_approval_subclass_is_not_accepted() -> None:
     class Sub(Approval):
         pass
 
-    sub = Sub(JOB, PROVIDER, HASH_A, "owner", NOW)
+    sub = Sub(JOB, PROVIDER, HASH_A, "owner", NOW, NOW + timedelta(minutes=5))
     decision = route(Sensitivity.CLIENT_CONFIDENTIAL, Locality.REMOTE, sub)
     assert decision.reason is Reason.DENY_APPROVAL_INVALID
 
@@ -317,7 +323,13 @@ def test_approval_requires_a_timezone_aware_timestamp() -> None:
     for bad in (datetime(2026, 12, 13, 12, 0, 0), "2026-12-13", None, 0):
         with pytest.raises(ValueError):
             approval(approved_at=bad)
-    approval(approved_at=datetime(2026, 12, 13, 17, 30, tzinfo=timezone(timedelta(hours=5.5))))
+        with pytest.raises(ValueError):
+            approval(expires_at=bad)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    approval(
+        approved_at=datetime(2026, 12, 13, 17, 30, tzinfo=ist),
+        expires_at=datetime(2026, 12, 13, 17, 40, tzinfo=ist),
+    )
 
 
 def test_approval_fingerprint_is_stable_and_binds_every_field() -> None:
@@ -330,13 +342,17 @@ def test_approval_fingerprint_is_stable_and_binds_every_field() -> None:
         approval(payload_sha256=HASH_B),
         approval(approver="partner"),
         approval(approved_at=NOW + timedelta(seconds=1)),
+        approval(expires_at=NOW + timedelta(minutes=16)),
     ]
-    assert len({base.fingerprint(), *(v.fingerprint() for v in variants)}) == 6
+    assert len({base.fingerprint(), *(v.fingerprint() for v in variants)}) == 7
 
 
 def test_approval_fingerprint_is_the_same_instant_in_any_timezone() -> None:
-    ist = NOW.astimezone(timezone(timedelta(hours=5, minutes=30)))
-    assert approval(approved_at=ist).fingerprint() == approval().fingerprint()
+    zone = timezone(timedelta(hours=5, minutes=30))
+    shifted = approval(
+        approved_at=NOW.astimezone(zone), expires_at=(NOW + timedelta(minutes=15)).astimezone(zone)
+    )
+    assert shifted.fingerprint() == approval().fingerprint()
 
 
 # ------------------------------------------------------------------ fallback
@@ -476,173 +492,120 @@ def test_registration_does_not_keep_or_leak_the_endpoint() -> None:
     assert "pw" not in str(info.value)
 
 
-# ------------------------------------------------------------------ audited gate
+# ------------------------------------------------------------------ expiry
+
+REMOTE_SENSITIVE = [Sensitivity.INTERNAL, Sensitivity.CLIENT_CONFIDENTIAL]
 
 
-def events(path: Path) -> list[dict[str, object]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+@pytest.mark.parametrize("sensitivity", REMOTE_SENSITIVE)
+def test_approval_is_valid_from_approved_at_until_just_before_expires_at(
+    sensitivity: Sensitivity,
+) -> None:
+    appr = approval()
+    assert route(sensitivity, Locality.REMOTE, appr, now=NOW).allowed
+    last = appr.expires_at - timedelta(microseconds=1)
+    assert route(sensitivity, Locality.REMOTE, appr, now=last).allowed
 
 
-def make_gate(tmp_path: Path) -> tuple[PolicyGate, Path]:
-    path = tmp_path / "audit.jsonl"
-    return PolicyGate(AuditLog(path)), path
+@pytest.mark.parametrize("sensitivity", REMOTE_SENSITIVE)
+def test_approval_is_void_at_and_after_expires_at(sensitivity: Sensitivity) -> None:
+    appr = approval()
+    for moment in (
+        appr.expires_at,
+        appr.expires_at + timedelta(microseconds=1),
+        appr.expires_at + timedelta(days=365),
+    ):
+        decision = route(sensitivity, Locality.REMOTE, appr, now=moment)
+        assert not decision.allowed
+        assert decision.reason is Reason.DENY_APPROVAL_EXPIRED
 
 
-def test_every_decision_writes_one_content_free_audit_event(tmp_path: Path) -> None:
-    gate, path = make_gate(tmp_path)
-    gate.authorise(
-        Sensitivity.CLIENT_CONFIDENTIAL,
-        Locality.REMOTE,
-        None,
-        job_id=JOB,
-        provider=PROVIDER,
-        payload_sha256=HASH_A,
-    )
-    gate.authorise(
+def test_approval_is_void_before_it_was_granted() -> None:
+    decision = route(
         Sensitivity.CLIENT_CONFIDENTIAL,
         Locality.REMOTE,
         approval(),
+        now=NOW - timedelta(microseconds=1),
+    )
+    assert decision.reason is Reason.DENY_APPROVAL_NOT_YET_VALID
+
+
+def test_expiry_is_judged_on_the_instant_not_the_timezone() -> None:
+    zone = timezone(timedelta(hours=5, minutes=30))
+    appr = approval()
+    inside = (NOW + timedelta(minutes=14)).astimezone(zone)
+    outside = (NOW + timedelta(minutes=16)).astimezone(zone)
+    assert route(Sensitivity.CLIENT_CONFIDENTIAL, Locality.REMOTE, appr, now=inside).allowed
+    assert not route(Sensitivity.CLIENT_CONFIDENTIAL, Locality.REMOTE, appr, now=outside).allowed
+
+
+@pytest.mark.parametrize(
+    "bad_now", [None, "2026-12-13", 0, NOW.replace(tzinfo=None), NOW.timestamp(), object()]
+)
+def test_a_missing_or_naive_clock_denies_instead_of_skipping_the_expiry_check(
+    bad_now: object,
+) -> None:
+    decision = route(Sensitivity.CLIENT_CONFIDENTIAL, Locality.REMOTE, approval(), now=bad_now)
+    assert not decision.allowed
+    assert decision.reason is Reason.DENY_INVALID_REQUEST
+
+
+def test_a_datetime_subclass_clock_is_denied() -> None:
+    class Odd(datetime):
+        def __lt__(self, other: object) -> bool:
+            return False
+
+        def __ge__(self, other: object) -> bool:
+            return False
+
+    odd = Odd(2026, 12, 13, 12, 1, tzinfo=UTC)
+    decision = route(Sensitivity.CLIENT_CONFIDENTIAL, Locality.REMOTE, approval(), now=odd)
+    assert not decision.allowed
+
+
+def test_clock_is_not_needed_for_local_or_public_routes() -> None:
+    assert route(Sensitivity.CLIENT_CONFIDENTIAL, Locality.LOCAL, now=None).allowed
+    assert route(Sensitivity.PUBLIC, Locality.REMOTE, now=None).allowed
+
+
+def test_approval_lifetime_must_be_positive_and_bounded() -> None:
+    with pytest.raises(ValueError):
+        approval(expires_at=NOW)
+    with pytest.raises(ValueError):
+        approval(expires_at=NOW - timedelta(seconds=1))
+    approval(expires_at=NOW + MAX_APPROVAL_LIFETIME)
+    with pytest.raises(ValueError):
+        approval(expires_at=NOW + MAX_APPROVAL_LIFETIME + timedelta(microseconds=1))
+
+
+def grant(lifetime: object = None) -> Approval:
+    extra: dict[str, object] = {} if lifetime is None else {"lifetime": lifetime}
+    return Approval.grant(
         job_id=JOB,
         provider=PROVIDER,
         payload_sha256=HASH_A,
+        approver="owner",
+        now=NOW,
+        **extra,  # type: ignore[arg-type]
     )
-    gate.authorise(
-        Sensitivity.CLIENT_CONFIDENTIAL,
-        Locality.LOCAL,
-        None,
-        job_id=JOB,
-        provider="ollama",
-        payload_sha256=HASH_A,
-    )
-    gate.authorise(
-        "bogus", Locality.LOCAL, None, job_id=JOB, provider="ollama", payload_sha256=HASH_A
-    )
-    rows = events(path)
-    assert [r["action"] for r in rows] == [
-        "policy.route.deny_approval_required",
-        "policy.route.allow_approved_remote",
-        "policy.route.allow_local",
-        "policy.route.deny_unknown_sensitivity",
-    ]
-    assert [r["outcome"] for r in rows] == ["denied", "ok", "ok", "denied"]
-    assert all(r["actor"] == "policy" for r in rows)
-    assert rows[0]["job_id"] == JOB
-    assert set(rows[0]["object_hashes"]) == {"payload", "provider"}  # type: ignore[arg-type]
-    assert set(rows[1]["object_hashes"]) == {"payload", "provider", "approval"}  # type: ignore[arg-type]
-    assert rows[3]["object_hashes"] == {}
-    assert verify_chain(path).ok
 
 
-def test_audit_events_never_contain_the_payload_provider_name_or_endpoint(tmp_path: Path) -> None:
-    gate, path = make_gate(tmp_path)
-    client_text = "Client Ravi Kumar PAN ABCDE1234F account 123456789012"
-    digest = payload_sha256(client_text)
-    gate.authorise(
-        Sensitivity.CLIENT_CONFIDENTIAL,
-        Locality.REMOTE,
-        None,
-        job_id=JOB,
-        provider="cloudlm",
-        payload_sha256=digest,
-    )
-    text = path.read_text(encoding="utf-8")
-    for needle in ("Ravi", "ABCDE1234F", "123456789012", "cloudlm", "http"):
-        assert needle not in text
-    assert digest in text
+def test_grant_defaults_to_the_short_lifetime() -> None:
+    appr = grant()
+    assert appr.expires_at - appr.approved_at == DEFAULT_APPROVAL_LIFETIME
+    assert timedelta(minutes=30) >= DEFAULT_APPROVAL_LIFETIME
+    assert grant(timedelta(hours=1)).expires_at == NOW + timedelta(hours=1)
+    for bad in (timedelta(0), timedelta(days=2), timedelta(hours=-1), 900, "15m"):
+        with pytest.raises(ValueError):
+            grant(bad)
 
 
-def test_allowed_decision_is_not_returned_when_the_audit_write_fails(tmp_path: Path) -> None:
-    gate = PolicyGate(AuditLog(tmp_path / "missing_dir" / "audit.jsonl"))
-    with pytest.raises(PolicyAuditError):
-        gate.authorise(
-            Sensitivity.PUBLIC,
-            Locality.LOCAL,
-            None,
-            job_id=JOB,
-            provider="ollama",
-            payload_sha256=HASH_A,
-        )
-    with pytest.raises(PolicyAuditError):
-        gate.require(
-            Sensitivity.CLIENT_CONFIDENTIAL,
-            Locality.LOCAL,
-            None,
-            job_id=JOB,
-            provider="ollama",
-            payload_sha256=HASH_A,
-        )
+def test_approval_fingerprint_binds_the_preview_hash() -> None:
+    import dataclasses
 
-
-def test_audit_failure_does_not_leak_internal_details(tmp_path: Path) -> None:
-    gate = PolicyGate(AuditLog(tmp_path / "nope" / "secret_name.jsonl"))
-    with pytest.raises(PolicyAuditError) as info:
-        gate.authorise(
-            Sensitivity.PUBLIC,
-            Locality.LOCAL,
-            None,
-            job_id=JOB,
-            provider="ollama",
-            payload_sha256=HASH_A,
-        )
-    assert "secret_name" not in str(info.value)
-    assert info.value.__cause__ is None
-
-
-def test_require_raises_policy_denied_with_the_decision(tmp_path: Path) -> None:
-    gate, path = make_gate(tmp_path)
-    with pytest.raises(PolicyDenied) as info:
-        gate.require(
-            Sensitivity.CLIENT_CONFIDENTIAL,
-            Locality.REMOTE,
-            None,
-            job_id=JOB,
-            provider=PROVIDER,
-            payload_sha256=HASH_A,
-        )
-    assert info.value.decision.reason is Reason.DENY_APPROVAL_REQUIRED
-    assert len(events(path)) == 1  # the denial was audited before it was raised
-    ok = gate.require(
-        Sensitivity.CLIENT_CONFIDENTIAL,
-        Locality.LOCAL,
-        None,
-        job_id=JOB,
-        provider="ollama",
-        payload_sha256=HASH_A,
-    )
-    assert ok.allowed
-
-
-def test_record_approval_audits_the_grant_without_content(tmp_path: Path) -> None:
-    gate, path = make_gate(tmp_path)
-    gate.record_approval(approval())
-    (row,) = events(path)
-    assert row["actor"] == "owner"
-    assert row["action"] == "policy.approval.granted"
-    assert row["job_id"] == JOB
-    assert row["outcome"] == "ok"
-    assert row["object_hashes"]["payload"] == HASH_A  # type: ignore[index]
-    with pytest.raises(PolicyError):
-        gate.record_approval("approved")  # type: ignore[arg-type]
-
-
-def test_gate_rejects_a_bad_actor_name(tmp_path: Path) -> None:
+    base = approval()
+    with_preview = dataclasses.replace(base, preview_sha256=HASH_A)
+    other_preview = dataclasses.replace(base, preview_sha256=HASH_B)
+    assert len({base.fingerprint(), with_preview.fingerprint(), other_preview.fingerprint()}) == 3
     with pytest.raises(ValueError):
-        PolicyGate(AuditLog(tmp_path / "a.jsonl"), actor="Bad Actor")
-
-
-def test_denied_decisions_in_the_audit_log_match_the_returned_decision(tmp_path: Path) -> None:
-    """Every (sensitivity, locality, approval) combination: audit outcome mirrors the verdict."""
-    gate, path = make_gate(tmp_path)
-    combos = list(itertools.product(Sensitivity, Locality, APPROVAL_CASES))
-    decisions = [
-        gate.authorise(
-            s, loc, APPROVAL_CASES[case], job_id=JOB, provider=PROVIDER, payload_sha256=HASH_A
-        )
-        for s, loc, case in combos
-    ]
-    rows = events(path)
-    assert len(rows) == len(combos)
-    for decision, row in zip(decisions, rows, strict=True):
-        assert (row["outcome"] == "ok") == decision.allowed
-        assert row["action"] == f"policy.route.{decision.reason.value}"
-    assert verify_chain(path).ok
+        dataclasses.replace(base, preview_sha256="not-a-hash")

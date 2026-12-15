@@ -175,7 +175,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 - Editing, deleting a middle entry, or reordering entries is detected by `verify_chain()`.
 - Truncation of final entries is detected when compared with an externally stored head hash (documented limitation otherwise).
 - Events reject fields outside the allowlist and field names such as password or token.
-- The result of each verification is itself audited.
+- The result of each verification is itself audited when the stored chain is intact. A chain that fails verification is never appended to; the failure is returned to the caller to surface (D-038).
 
 **Tests.**
 - Tamper tests (edit, delete, reorder, truncate); canonicalisation stability test with fixed vectors; allowlist rejection test.
@@ -191,14 +191,15 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 
 **Scope.**
 - `core/policy.py`: PUBLIC, INTERNAL, CLIENT_CONFIDENTIAL; `decide_route(sensitivity, provider_locality, approval)` returning an auditable decision. Unknown values fail closed.
-- Approval object bound to (job, provider, SHA-256 of the exact redacted payload), with approver and timestamp; void if the payload hash changes.
+- Approval object bound to (job, provider, SHA-256 of the exact redacted payload and of the preview shown), with approver and timestamp; void if the payload hash changes. Approvals expire (default 15 minutes, maximum 24 hours) and are single-use (D-035). INTERNAL data to a REMOTE provider needs the same approval (D-033).
 - Loopback resolution helper so a provider labelled LOCAL whose endpoint is not loopback is refused (D-013).
-- Redaction interface plus detectors for structured identifiers (PAN, Aadhaar, GSTIN, IFSC, email, phone). Names and free text are NOT detected and the preview must say so.
+- Redaction interface plus detectors for structured identifiers (PAN, Aadhaar, GSTIN, IFSC, email, phone). Names are detected only if the firm lists them (opt-in listed terms, D-037); unlisted names and free text are NOT detected and the preview must say so.
 - Every decision writes an audit event (T-004).
 
 **Acceptance criteria.**
 - Unauthorised cloud routing of CLIENT_CONFIDENTIAL data is denied by default and under every tested combination.
 - Approval for payload A cannot authorise payload B.
+- An expired approval, or one already used, is denied (D-035).
 - LOCAL label with a non-loopback host is refused at registration.
 - Decisions are audited without content.
 
