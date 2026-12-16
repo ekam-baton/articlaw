@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -251,7 +252,7 @@ def test_registration_fingerprint_changes_with_name_locality_or_endpoint() -> No
     base = registry.register("cloudlm", Locality.REMOTE, CLOUD_URL).fingerprint()
     variants = {
         registry.register("cloudlm", Locality.REMOTE, CLOUD_URL + "/x").fingerprint(),
-        registry.register("cloudlm", Locality.REMOTE, "http://localhost:5").fingerprint(),
+        registry.register("cloudlm", Locality.REMOTE, "https://localhost:5").fingerprint(),
         registry.register("cloudlm2", Locality.REMOTE, CLOUD_URL).fingerprint(),
     }
     assert base not in variants and len(variants) == 3
@@ -1022,3 +1023,251 @@ def test_a_fallback_denial_is_audited_and_a_fresh_request_is_still_possible(env:
     assert env.events()[-1]["action"] == "policy.route.deny_fallback_boundary"
     assert env.events()[-1]["outcome"] == "denied"
     assert env.gate.authorise(CC, approval=approval, **cloud).allowed  # a deliberate request
+
+
+# ===================================== hardening: authorisations are single-use, remote is https
+# Independent review of PRs #13 and #14 (15 Dec 2026), finding 1 (CRITICAL) and finding 2 (HIGH).
+
+
+def _local_auth(env: Env) -> Authorisation:
+    return env.gate.require(CC, provider="ollama", base_url=LOCAL_URL, job_id=JOB)
+
+
+def _cloud_auth(env: Env, result: RedactionResult) -> Authorisation:
+    return env.gate.require(
+        CC,
+        provider="cloudlm",
+        base_url=CLOUD_URL,
+        approval=env.approval(result),
+        job_id=JOB,
+        payload=result,
+    )
+
+
+def _begin_events(env: Env) -> list[dict[str, object]]:
+    return [r for r in env.events() if r["action"] == "policy.transfer.begin"]
+
+
+def test_an_authorisation_cannot_start_a_second_transfer_after_a_completed_one(env: Env) -> None:
+    result = env.result()
+    auth = _cloud_auth(env, result)
+    env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    env.gate.end_transfer(auth, outcome="ok")
+    with pytest.raises(PolicyTransferError, match="already been used"):
+        env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    with pytest.raises(PolicyTransferError, match="already been used"):
+        env.gate.check_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    assert len(_begin_events(env)) == 1  # the refused attempt wrote no begin event
+
+
+def test_an_authorisation_cannot_be_reused_after_a_failed_transfer(env: Env) -> None:
+    result = env.result()
+    auth = _cloud_auth(env, result)
+    env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    env.gate.end_transfer(auth, outcome="failed")
+    with pytest.raises(PolicyTransferError, match="already been used"):
+        env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    assert len(_begin_events(env)) == 1
+
+
+def test_a_second_begin_without_an_end_is_refused(env: Env) -> None:
+    result = env.result()
+    auth = _cloud_auth(env, result)
+    env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    with pytest.raises(PolicyTransferError, match="already been used"):
+        env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    env.gate.end_transfer(auth, outcome="ok")  # the first transfer can still be closed
+    with pytest.raises(PolicyTransferError):
+        env.gate.end_transfer(auth, outcome="ok")  # but only once
+
+
+@pytest.mark.parametrize("kind", ["local", "cloud"])
+def test_concurrent_begin_transfer_calls_let_exactly_one_through(env: Env, kind: str) -> None:
+    result = env.result()
+    local = kind == "local"
+    auth = _local_auth(env) if local else _cloud_auth(env, result)
+    url = LOCAL_URL if local else CLOUD_URL
+    workers = 16
+    barrier = threading.Barrier(workers)
+    original = env.registry.resolve
+
+    def resolve_after_all_have_passed_the_used_check(*args: object, **kwargs: object) -> object:
+        # check_transfer resolves the registration after its "already used" check and before the
+        # claim, so this holds every thread in that window: all of them have seen "unused".
+        barrier.wait(timeout=10)
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    env.registry.resolve = resolve_after_all_have_passed_the_used_check  # type: ignore[method-assign]
+
+    def attempt(_: int) -> bool:
+        try:
+            env.gate.begin_transfer(auth, base_url=url, payload_text=result.text)
+        except PolicyTransferError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        outcomes = list(pool.map(attempt, range(workers)))
+    env.registry.resolve = original  # type: ignore[method-assign]
+    assert outcomes.count(True) == 1
+    assert len(_begin_events(env)) == 1
+    assert verify_chain(env.path).ok
+
+
+def test_local_and_public_authorisations_are_single_use_too(env: Env) -> None:
+    auth = _local_auth(env)
+    env.gate.begin_transfer(auth, base_url=LOCAL_URL, payload_text=None)
+    env.gate.end_transfer(auth, outcome="ok")
+    with pytest.raises(PolicyTransferError, match="already been used"):
+        env.gate.begin_transfer(auth, base_url=LOCAL_URL, payload_text=None)
+    fresh = _local_auth(env)  # a new, audited authorisation is simply required
+    env.gate.begin_transfer(fresh, base_url=LOCAL_URL, payload_text=None)
+
+
+def test_checking_a_transfer_does_not_consume_the_authorisation(env: Env) -> None:
+    result = env.result()
+    auth = _cloud_auth(env, result)
+    for _ in range(3):
+        env.gate.check_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+
+
+def test_a_refused_begin_does_not_consume_the_authorisation(env: Env) -> None:
+    result = env.result()
+    auth = _cloud_auth(env, result)
+    with pytest.raises(PolicyTransferError, match="payload differs"):
+        env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text="something else")
+    with pytest.raises(PolicyTransferError, match="registration or endpoint changed"):
+        env.gate.begin_transfer(
+            auth, base_url="https://api.other.test/v1", payload_text=result.text
+        )
+    env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+
+
+def test_the_authorisation_stays_used_if_the_begin_audit_write_fails(env: Env) -> None:
+    result = env.result()
+    auth = _cloud_auth(env, result)
+    original = env.gate._audit.append
+
+    def broken(event: dict[str, object]) -> object:
+        raise OSError("disk full")
+
+    env.gate._audit.append = broken  # type: ignore[method-assign]
+    with pytest.raises(PolicyAuditError):
+        env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    env.gate._audit.append = original  # type: ignore[method-assign]
+    with pytest.raises(PolicyTransferError, match="already been used"):
+        env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    assert _begin_events(env) == []
+
+
+def test_a_new_authorisation_for_a_repeat_send_needs_a_new_approval(env: Env) -> None:
+    result = env.result()
+    approval = env.approval(result)
+    args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    auth = env.gate.require(CC, approval=approval, **args)
+    env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    env.gate.end_transfer(auth, outcome="ok")
+    again = env.gate.authorise(CC, approval=approval, **args)
+    assert again.reason is Reason.DENY_APPROVAL_USED
+
+
+def test_the_restart_limitation_is_real_and_documented(env: Env, tmp_path: Path) -> None:
+    """Characterisation, not an endorsement: use is tracked in one gate's memory (D-035). A new
+    gate on the same log forgets it; re-recording an unexpired approval makes it usable again.
+    Durable tracking is future work for the SQLite job store (see the T-005 handoff)."""
+    result = env.result()
+    approval = env.approval(result)
+    args = {"provider": "cloudlm", "base_url": CLOUD_URL, "job_id": JOB, "payload": result}
+    env.gate.require(CC, approval=approval, **args)
+    registry = ProviderRegistry()
+    registry.register("cloudlm", Locality.REMOTE, CLOUD_URL)
+    restarted = PolicyGate(env.log, registry, clock=env.clock)
+    assert restarted.authorise(CC, approval=approval, **args).reason is (
+        Reason.DENY_APPROVAL_NOT_RECORDED
+    )
+    restarted.record_approval(approval)
+    assert restarted.authorise(CC, approval=approval, **args).allowed  # the known gap
+    assert "KNOWN LIMITATION (restart and multiple gates)" in (policy.__doc__ or "")
+
+
+# ---- finding 2: remote endpoints must be https
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://api.cloud.test/v1",
+        "http://api.cloud.test",
+        "http://localhost:8080",
+        "http://127.0.0.1:9",
+        "HTTP://api.cloud.test/v1",
+        "ftp://api.cloud.test",
+        "ws://api.cloud.test",
+        "//api.cloud.test/v1",
+        "api.cloud.test",
+        "https://",
+        "https:///path",
+    ],
+)
+def test_a_remote_provider_cannot_be_registered_over_plain_http_or_a_bad_url(url: str) -> None:
+    registry = ProviderRegistry()
+    with pytest.raises(PolicyError, match="https"):
+        registry.register("cloudlm", Locality.REMOTE, url)
+    assert registry.locality_of("cloudlm") is None  # nothing was registered
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://api.cloud.test", "https://api.cloud.test/v1", "https://api.cloud.test:8443/v1/"],
+)
+def test_a_remote_provider_can_be_registered_over_https(url: str) -> None:
+    registry = ProviderRegistry()
+    assert registry.register("cloudlm", Locality.REMOTE, url).locality is Locality.REMOTE
+
+
+def test_loopback_local_providers_keep_working_over_http(env: Env) -> None:
+    assert env.registry.locality_of("ollama") is Locality.LOCAL
+    assert _local_auth(env).locality is Locality.LOCAL
+    registry = ProviderRegistry()
+    for url in ("http://127.0.0.1:11434", "http://localhost:8080", "http://[::1]:9/"):
+        assert registry.register("ollama", Locality.LOCAL, url).locality is Locality.LOCAL
+
+
+def test_re_registering_a_remote_provider_over_http_leaves_the_https_entry_intact(
+    env: Env,
+) -> None:
+    with pytest.raises(PolicyError):
+        env.registry.register("cloudlm", Locality.REMOTE, "http://api.cloud.test/v1")
+    result = env.result()
+    assert _cloud_auth(env, result).provider == "cloudlm"
+
+
+def test_a_remote_request_using_an_http_address_is_denied_and_audited(env: Env) -> None:
+    result = env.result()
+    decision = env.gate.authorise(
+        CC,
+        provider="cloudlm",
+        base_url="http://api.cloud.test/v1",
+        job_id=JOB,
+        payload=result,
+        approval=env.approval(result),
+    )
+    assert decision.reason is Reason.DENY_PROVIDER_CHANGED and decision.authorisation is None
+    assert env.events(routes_only=True)[-1]["action"] == "policy.route.deny_provider_changed"
+
+
+def test_the_preview_cannot_be_built_for_an_http_destination(env: Env) -> None:
+    result = env.result()
+    for url in ("http://api.cloud.test/v1", "ftp://api.cloud.test", "https://"):
+        with pytest.raises(ValueError, match="invalid provider or destination"):
+            build_transfer_preview(result, provider="cloudlm", base_url=url)
+
+
+def test_the_approval_preview_names_the_exact_https_destination(env: Env) -> None:
+    result = env.result("Client PAN ABCDE1234F statement")
+    preview = env.preview(result)
+    assert f"Destination address: {CLOUD_URL}\n" in preview.text
+    assert "Destination address: https://" in preview.text and "http://" not in preview.text
+    other = env.preview(result, "https://api.cloud.test/v2")
+    assert other.sha256 != preview.sha256  # a different destination is a different preview

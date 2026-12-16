@@ -462,15 +462,18 @@ def test_a_local_label_on_loopback_or_no_endpoint_is_accepted() -> None:
     assert register_provider("bitnet", Locality.LOCAL).locality is Locality.LOCAL
 
 
-def test_remote_registration_needs_an_endpoint_but_may_be_loopback() -> None:
+def test_remote_registration_needs_an_https_endpoint() -> None:
     with pytest.raises(PolicyError):
         register_provider("cloudlm", Locality.REMOTE)
     assert register_provider("cloudlm", Locality.REMOTE, "https://api.cloud.test").locality is (
         Locality.REMOTE
     )
-    assert register_provider("proxy", Locality.REMOTE, "http://localhost:9").locality is (
+    # a REMOTE label on a loopback address is still allowed, but only over https
+    assert register_provider("proxy", Locality.REMOTE, "https://localhost:9").locality is (
         Locality.REMOTE
     )
+    with pytest.raises(PolicyError):
+        register_provider("proxy", Locality.REMOTE, "http://localhost:9")
 
 
 def test_registration_rejects_bad_names_and_unknown_localities() -> None:
