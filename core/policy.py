@@ -59,9 +59,15 @@ from ``Approval.grant`` is ``DEFAULT_APPROVAL_LIFETIME``). At or after ``expires
 ``approved_at`` (clock skew), the approval is void. Approvals are SINGLE-USE (D-035): the
 first authorisation that relies on an approval consumes it, even if the audit write or the send
 then fails, and any later request with the same approval is denied (``deny_approval_used``). A
-retry or a second provider call needs a fresh preview and a fresh approval. Consumption is
-tracked by the gate in memory, so a restart forgets it; approvals are short-lived (expiry) and
-are not persisted, so an approval cannot outlive its gate.
+retry or a second provider call needs a fresh preview and a fresh approval. An ``Authorisation``
+is also SINGLE-USE: the first ``begin_transfer`` consumes it (see there).
+
+KNOWN LIMITATION (restart and multiple gates): approval and authorisation use is tracked in the
+memory of ONE ``PolicyGate`` only. A new gate (a restart, a second process, a second gate object
+on the same log) starts with empty state, so re-recording a still-unexpired approval with a new
+gate makes it usable once more there. Durable, shared tracking is future work for the SQLite
+job store (see docs/agent_handoff/T-005.md); until then the gateway must use ONE gate per
+process, must not re-record an approval after a restart, and must not persist approvals.
 
 Providers: ``register_provider`` refuses a LOCAL label on a non-loopback endpoint (D-013). It
 never resolves DNS: only the literal host ``localhost`` and loopback IP literals count as
@@ -307,7 +313,7 @@ def build_transfer_preview(
     """Build the preview for sending ``result`` to ``provider`` at ``base_url``."""
     if not is_issued_result(result):
         raise ValueError("a preview is built from a genuine redaction result")
-    if not _is_name(provider) or not _valid_endpoint_text(base_url):
+    if not _is_name(provider) or not _valid_remote_endpoint(base_url):
         raise ValueError("invalid provider or destination")
     text = (
         "TRANSFER PREVIEW: this content would LEAVE this computer\n"
@@ -518,7 +524,9 @@ def _provider_hash(name: str) -> str:
     return hashlib.sha256(_PROVIDER_DOMAIN + name.encode("ascii")).hexdigest()
 
 
-def _valid_endpoint_text(base_url: object) -> TypeGuard[str]:
+def _valid_remote_endpoint(base_url: object) -> TypeGuard[str]:
+    """A REMOTE endpoint must be a well-formed HTTPS URL. Plain HTTP is never accepted for a
+    remote provider, whatever the host (loopback LOCAL providers are validated separately)."""
     if type(base_url) is not str or not base_url or len(base_url) > 2048:
         return False
     if any(ch.isspace() or ord(ch) < 0x20 or ch == "\\" for ch in base_url):
@@ -528,7 +536,7 @@ def _valid_endpoint_text(base_url: object) -> TypeGuard[str]:
         _ = parts.port
     except ValueError:
         return False
-    return parts.scheme in ("http", "https") and parts.hostname is not None
+    return parts.scheme == "https" and parts.hostname is not None
 
 
 def register_provider(
@@ -537,8 +545,8 @@ def register_provider(
     """Validate a provider label at registration. Raises ``PolicyError`` if it is not credible.
 
     - LOCAL needs either no endpoint (a controlled local process) or a loopback endpoint.
-    - REMOTE needs a well-formed http(s) endpoint. A REMOTE label on a loopback endpoint is
-      allowed (stricter).
+    - REMOTE needs a well-formed https endpoint. Plain http is refused for REMOTE, including a
+      REMOTE label on a loopback address (LOCAL providers keep their loopback http endpoints).
 
     The result only proves the combination was checked. ``PolicyGate`` trusts nothing but the
     entries of its own ``ProviderRegistry``.
@@ -552,8 +560,8 @@ def register_provider(
             raise PolicyError("provider labelled LOCAL has a non-loopback endpoint")
     elif base_url is None:
         raise PolicyError("a REMOTE provider needs an endpoint")
-    elif not _valid_endpoint_text(base_url):
-        raise PolicyError("a REMOTE provider needs a well-formed http(s) endpoint")
+    elif not _valid_remote_endpoint(base_url):
+        raise PolicyError("a REMOTE provider needs a well-formed https endpoint")
     endpoint = base_url if isinstance(base_url, str) else None
     return ProviderRegistration(
         name=name, locality=declared_locality, endpoint_fingerprint=_endpoint_fingerprint(endpoint)
@@ -638,6 +646,7 @@ class PolicyGate:
         self._recorded_approvals: set[str] = set()
         self._used_approvals: set[str] = set()
         self._open_transfers: set[str] = set()
+        self._used_authorisations: set[str] = set()
         self._lock = threading.Lock()
 
     def record_approval(self, approval: Approval) -> AuditEntry:
@@ -736,7 +745,7 @@ class PolicyGate:
         if decision.reason is Reason.ALLOW_APPROVED_REMOTE and type(approval) is Approval:
             # The approval must be for the exact content AND destination a person was shown, and
             # must have been recorded in the audit log before it is used.
-            if not isinstance(payload, RedactionResult) or not _valid_endpoint_text(base_url):
+            if not isinstance(payload, RedactionResult) or not _valid_remote_endpoint(base_url):
                 return replace(
                     decision, verdict=Verdict.DENY, reason=Reason.DENY_APPROVAL_PREVIEW
                 ), registration
@@ -870,8 +879,11 @@ class PolicyGate:
             raise PolicyTransferError("not an authorisation issued by the policy gate")
         with self._lock:
             known = self._issued.get(authorisation.nonce)
+            used = authorisation.nonce in self._used_authorisations
         if known is not authorisation:
             raise PolicyTransferError("authorisation was not issued by this policy gate")
+        if used:
+            raise PolicyTransferError("authorisation has already been used")
         registration, _ = self._registry.resolve(authorisation.provider, base_url)
         if registration is None or registration.fingerprint() != authorisation.registration:
             raise PolicyTransferError(
@@ -920,13 +932,22 @@ class PolicyGate:
         Call this immediately before sending and send only if it returns. If the audit write
         fails it raises ``PolicyAuditError`` and the caller must not send. Pair every call with
         ``end_transfer``.
+
+        An ``Authorisation`` is SINGLE-USE: the first successful claim here consumes it (before
+        the audit write, so a failed write also consumes it), and every later ``begin_transfer`` or
+        ``check_transfer`` with it is refused, after success, after failure, or concurrently. A
+        retry needs a new ``require`` (and, for approval-requiring routes, a new approval).
         """
         self.check_transfer(authorisation, base_url=base_url, payload_text=payload_text)
         if type(authorisation) is not Authorisation:  # check_transfer already refused this
             raise PolicyTransferError("not an authorisation issued by the policy gate")
+        with self._lock:  # claim the authorisation atomically: it is single-use
+            if authorisation.nonce in self._used_authorisations:
+                raise PolicyTransferError("authorisation has already been used")
+            self._used_authorisations.add(authorisation.nonce)
         try:
             self._audit.append(self._transfer_event("policy.transfer.begin", authorisation, "ok"))
-        except Exception:  # noqa: BLE001  (fail closed)
+        except Exception:  # noqa: BLE001  (fail closed; the authorisation stays used)
             raise PolicyAuditError("transfer could not be recorded; do not send") from None
         with self._lock:
             self._open_transfers.add(authorisation.nonce)
