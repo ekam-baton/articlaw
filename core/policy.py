@@ -88,7 +88,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Final, TypeGuard
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from core.audit import AuditEntry, AuditLog
 from core.redaction import RedactionResult, is_issued_result
@@ -130,6 +130,25 @@ _PROVIDER_DOMAIN: Final = b"articlaw-provider-v1\n"
 _ENDPOINT_DOMAIN: Final = b"articlaw-endpoint-v1\n"
 _REGISTRATION_DOMAIN: Final = b"articlaw-registration-v1\n"
 _MINT: Final = object()  # seal for objects only this module should create
+# Query-parameter names that suggest a credential. Matched after lower-casing and removing
+# separators, as substrings, so "api_key", "X-Auth-Token" and "accessToken" are all caught. This is
+# deliberately broad (fail closed): a false positive only means choosing another endpoint.
+_CREDENTIAL_QUERY_HINTS: Final = (
+    "key",
+    "token",
+    "secret",
+    "pass",
+    "pwd",
+    "auth",
+    "cred",
+    "sig",
+    "session",
+    "bearer",
+    "jwt",
+    "cookie",
+    "login",
+    "user",
+)
 _NO_PAYLOAD: Final = _sha256_text("")  # placeholder hash when a route carries no payload binding
 
 
@@ -524,9 +543,27 @@ def _provider_hash(name: str) -> str:
     return hashlib.sha256(_PROVIDER_DOMAIN + name.encode("ascii")).hexdigest()
 
 
+def _query_carries_credentials(query: str) -> bool:
+    """True if a query name looks like a credential, or a parameter is bare or nameless."""
+    for pair in re.split(r"[&;]", query):
+        if not pair:
+            continue
+        name, equals, _value = pair.partition("=")
+        compact = re.sub(r"[^a-z0-9]", "", unquote_plus(name).lower())
+        if not equals or not compact or any(h in compact for h in _CREDENTIAL_QUERY_HINTS):
+            return True  # a bare value (no "name=") could be a token, so it is refused too
+    return False
+
+
 def _valid_remote_endpoint(base_url: object) -> TypeGuard[str]:
     """A REMOTE endpoint must be a well-formed HTTPS URL. Plain HTTP is never accepted for a
-    remote provider, whatever the host (loopback LOCAL providers are validated separately)."""
+    remote provider, whatever the host (loopback LOCAL providers are validated separately).
+
+    It must also carry no credentials and no fragment: no user name or password (any ``@`` in the
+    authority, even an empty one), no ``#`` fragment, and no query parameter whose name looks like
+    a credential. Such a URL would put a secret into the approval preview and the endpoint
+    fingerprint's input. Credentials hidden in the path cannot be recognised and are not checked.
+    """
     if type(base_url) is not str or not base_url or len(base_url) > 2048:
         return False
     if any(ch.isspace() or ord(ch) < 0x20 or ch == "\\" for ch in base_url):
@@ -536,7 +573,11 @@ def _valid_remote_endpoint(base_url: object) -> TypeGuard[str]:
         _ = parts.port
     except ValueError:
         return False
-    return parts.scheme == "https" and parts.hostname is not None
+    if parts.scheme != "https" or parts.hostname is None:
+        return False
+    if "@" in parts.netloc or "#" in base_url:
+        return False
+    return not _query_carries_credentials(parts.query)
 
 
 def register_provider(
@@ -561,7 +602,9 @@ def register_provider(
     elif base_url is None:
         raise PolicyError("a REMOTE provider needs an endpoint")
     elif not _valid_remote_endpoint(base_url):
-        raise PolicyError("a REMOTE provider needs a well-formed https endpoint")
+        raise PolicyError(
+            "a REMOTE provider needs a well-formed https endpoint without credentials or fragment"
+        )
     endpoint = base_url if isinstance(base_url, str) else None
     return ProviderRegistration(
         name=name, locality=declared_locality, endpoint_fingerprint=_endpoint_fingerprint(endpoint)

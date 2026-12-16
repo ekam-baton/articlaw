@@ -1271,3 +1271,190 @@ def test_the_approval_preview_names_the_exact_https_destination(env: Env) -> Non
     assert "Destination address: https://" in preview.text and "http://" not in preview.text
     other = env.preview(result, "https://api.cloud.test/v2")
     assert other.sha256 != preview.sha256  # a different destination is a different preview
+
+
+# ================================== follow-up: credentials in remote URLs, deterministic race test
+
+CANARY = "zq7canaryzq7"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://alice@api.cloud.test/v1",  # username only
+        f"https://:{CANARY}@api.cloud.test/v1",  # password only
+        f"https://alice:{CANARY}@api.cloud.test/v1",  # both
+        "https://@api.cloud.test/v1",  # empty userinfo
+        "https://api.cloud.test/v1#frag",
+        "https://api.cloud.test/v1#",
+        "https://api.cloud.test/v1?x=1#frag",
+        f"https://api.cloud.test/v1?api_key={CANARY}",
+        f"https://api.cloud.test/v1?apiKey={CANARY}",
+        f"https://api.cloud.test/v1?API-KEY={CANARY}",
+        f"https://api.cloud.test/v1?access_token={CANARY}",
+        f"https://api.cloud.test/v1?password={CANARY}",
+        f"https://api.cloud.test/v1?x=1&secret={CANARY}",
+        f"https://api.cloud.test/v1?x=1;token={CANARY}",
+        f"https://api.cloud.test/v1?%61pi%5Fkey={CANARY}",
+        f"https://api.cloud.test/v1?%74oken={CANARY}",  # needs percent-decoding to be seen
+        f"https://api.cloud.test/v1?auth={CANARY}",
+        f"https://api.cloud.test/v1?signature={CANARY}",
+        f"https://api.cloud.test/v1?{CANARY}",  # nameless parameter
+        f"https://api.cloud.test/v1?={CANARY}",
+        f"https://api.cloud.test/v1?user={CANARY}",
+    ],
+)
+def test_a_remote_url_with_credentials_or_a_fragment_is_refused_without_leaking_it(
+    url: str,
+) -> None:
+    registry = ProviderRegistry()
+    with pytest.raises(PolicyError) as info:
+        registry.register("cloudlm", Locality.REMOTE, url)
+    for leaked in (CANARY, "alice", "api.cloud.test", url):
+        assert leaked not in str(info.value) and leaked not in repr(info.value)
+    assert registry.locality_of("cloudlm") is None
+    with pytest.raises(ValueError, match="invalid provider or destination") as preview_error:
+        build_transfer_preview(R.redact("x"), provider="cloudlm", base_url=url)
+    assert CANARY not in str(preview_error.value) and "alice" not in str(preview_error.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.cloud.test",
+        "https://api.cloud.test/v1",
+        "https://api.cloud.test:8443/v1/",
+        "https://api.cloud.test/v1?api-version=2024-02-01",
+        "https://api.cloud.test/v1?region=in&model=small",
+        "https://api.cloud.test/v1/users/models",  # path words are not query names
+        "https://[2001:db8::1]:8443/v1",
+    ],
+)
+def test_ordinary_https_endpoints_are_still_accepted(url: str) -> None:
+    assert ProviderRegistry().register("cloudlm", Locality.REMOTE, url).locality is Locality.REMOTE
+
+
+def test_a_credential_url_cannot_reach_a_decision_an_audit_record_or_a_preview(env: Env) -> None:
+    result = env.result()
+    bad = f"https://alice:{CANARY}@api.cloud.test/v1?api_key={CANARY}#f"
+    decision = env.gate.authorise(
+        CC,
+        provider="cloudlm",
+        base_url=bad,
+        job_id=JOB,
+        payload=result,
+        approval=env.approval(result),
+    )
+    assert decision.authorisation is None and not decision.allowed
+    assert decision.reason is Reason.DENY_PROVIDER_CHANGED
+    blob = env.path.read_text(encoding="utf-8") + repr(decision)
+    for leaked in (CANARY, "alice", "api.cloud.test", "api_key"):
+        assert leaked not in blob
+    with pytest.raises(PolicyDenied) as info:
+        env.gate.require(CC, provider="cloudlm", base_url=bad, job_id=JOB, payload=result)
+    assert CANARY not in str(info.value) and "alice" not in str(info.value)
+
+
+def test_re_registering_over_a_credential_url_keeps_the_clean_entry(env: Env) -> None:
+    with pytest.raises(PolicyError):
+        env.registry.register("cloudlm", Locality.REMOTE, f"https://a:{CANARY}@x.test/v1")
+    assert _cloud_auth(env, env.result()).provider == "cloudlm"
+
+
+def test_http_remote_registration_is_still_refused_and_loopback_local_http_still_works() -> None:
+    registry = ProviderRegistry()
+    for url in ("http://api.cloud.test/v1", "http://localhost:8080", "http://127.0.0.1:9"):
+        with pytest.raises(PolicyError):
+            registry.register("cloudlm", Locality.REMOTE, url)
+    for url in ("http://127.0.0.1:11434", "http://localhost:8080", "http://[::1]:9/"):
+        assert registry.register("ollama", Locality.LOCAL, url).locality is Locality.LOCAL
+
+
+class _RendezvousSet(set[str]):
+    """A set whose SECOND membership test per thread (begin_transfer's claim; the first is
+    check_transfer's read) tries to meet the other thread at a barrier. Without a lock around
+    claim, both threads meet there having both seen "unused", and both claim: the race is forced,
+    not hoped for. With the lock only one thread can be inside, so the barrier times out (once;
+    afterwards it is broken and passes straight through) and the outcome is unchanged."""
+
+    def __init__(self, barrier: threading.Barrier) -> None:
+        super().__init__()
+        self.barrier = barrier
+        self.calls = threading.local()
+        self.met = threading.Event()  # set only if two threads were inside the claim together
+
+    def __contains__(self, item: object) -> bool:
+        seen = item in set(self)  # the real answer, computed BEFORE any pause
+        count = getattr(self.calls, "n", 0) + 1
+        self.calls.n = count
+        if count == 2:
+            try:
+                self.barrier.wait()
+                self.met.set()
+            except threading.BrokenBarrierError:
+                pass
+        return seen
+
+
+def test_two_threads_cannot_both_claim_one_authorisation_even_when_forced_to_meet(
+    env: Env,
+) -> None:
+    result = env.result()
+    auth = _cloud_auth(env, result)
+    barrier = threading.Barrier(2, timeout=0.5)
+    claimed = _RendezvousSet(barrier)
+    env.gate._used_authorisations = claimed  # type: ignore[assignment]
+    start = threading.Barrier(2)
+    outcomes: list[str] = []
+    outcome_lock = threading.Lock()
+
+    def attempt() -> None:
+        start.wait()
+        try:
+            env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+            outcome = "claimed"
+        except PolicyTransferError as error:
+            outcome = f"refused: {error}"
+        with outcome_lock:
+            outcomes.append(outcome)
+
+    threads = [threading.Thread(target=attempt) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(thread.is_alive() for thread in threads)
+
+    assert sorted(outcomes) == ["claimed", "refused: authorisation has already been used"]
+    assert not claimed.met.is_set()  # the lock kept them apart; they never met inside the claim
+    assert len(_begin_events(env)) == 1  # exactly one audited begin
+    assert env.gate._open_transfers == {auth.nonce}
+    assert set(claimed) == {auth.nonce}
+    assert verify_chain(env.path).ok
+    env.gate.end_transfer(auth, outcome="ok")  # the one claimed transfer can be closed once
+    assert env.gate._open_transfers == set()
+    with pytest.raises(PolicyTransferError, match="already been used"):
+        env.gate.begin_transfer(auth, base_url=CLOUD_URL, payload_text=result.text)
+    assert len(_begin_events(env)) == 1
+
+
+def test_the_rendezvous_set_really_forces_the_race_when_nothing_protects_the_claim() -> None:
+    """Self-test of the test device: two threads that each do the claim's check-then-add with
+    no lock DO meet and both see 'unused'. If this ever stops holding, the test above proves
+    nothing."""
+    barrier = threading.Barrier(2, timeout=5)
+    used = _RendezvousSet(barrier)
+    wins: list[int] = []
+
+    def unprotected_claim(n: int) -> None:
+        _ = "x" in used  # first membership test (the check_transfer read)
+        if "x" not in used:  # second membership test (the claim); the barrier is here
+            used.add("x")
+            wins.append(n)
+
+    threads = [threading.Thread(target=unprotected_claim, args=(n,)) for n in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert used.met.is_set() and len(wins) == 2

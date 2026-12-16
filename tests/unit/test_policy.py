@@ -486,9 +486,12 @@ def test_registration_rejects_bad_names_and_unknown_localities() -> None:
 
 
 def test_registration_does_not_keep_or_leak_the_endpoint() -> None:
-    reg = register_provider("cloudlm", Locality.REMOTE, "https://user:pw@api.cloud.test/v1?k=zz")
+    reg = register_provider("cloudlm", Locality.REMOTE, "https://api.cloud.test/v1?v=zz")
     assert "api.cloud.test" not in repr(reg)
-    assert "pw" not in repr(reg)
+    assert "zz" not in repr(reg)
+    with pytest.raises(PolicyError) as refused:  # credentials in a REMOTE URL are refused
+        register_provider("cloudlm", Locality.REMOTE, "https://user:pw@api.cloud.test/v1?k=zz")
+    assert "api.cloud.test" not in str(refused.value) and "pw" not in str(refused.value)
     with pytest.raises(PolicyError) as info:
         register_provider("sneaky", Locality.LOCAL, "https://user:pw@api.cloud.test/v1")
     assert "api.cloud.test" not in str(info.value)
