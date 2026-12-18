@@ -9,7 +9,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 **Status notes (verified against GitHub, 13 Dec 2026; T-004 and T-005 re-verified 16 Dec 2026; ledger reconciled 18 Dec 2026 against `main` at 7098dac with no open PRs).**
 - 18 Dec 2026 reconciliation: T-004 and T-005 moved from `IN_REVIEW` to `MERGED` because every PR for them is merged. Maturity labels are unchanged. The owner should confirm that the owner-reported reviews are accepted as closing both tasks.
 - T-006 stays `BACKLOG`. A proposed design is in docs/design/T-006-job-store-design.md; the task is not `READY` until the owner decides O-13 and O-15.
-- T-032 to T-037 are proposed (D-039 to D-041) and `BACKLOG`. They are a parallel external-agent track and are not dependencies of any W1 task.
+- T-032 (durable policy persistence) is proposed and `BACKLOG`; it follows T-006 and does not block W1. T-033 to T-037 are the proposed external-agent track (D-039 to D-041), `BACKLOG`, and are not dependencies of any W1 task. T-032 is not part of that track.
 - T-000 stays `READY`: the documentation PR (#1) and `.gitignore` hardening are merged, but D-017 (licence decision) and the repository-settings record (O-10: no branch protection or ruleset on `main` yet) are still owner actions. T-001 was started on the strength of the merged docs; T-000 is not fully closed.
 - T-001 `MERGED` (PR #2); CI green on `main`.
 - T-002 `MERGED` (PR #4); hardening merged in PRs #5 and #6 (exact negation, order-independent exact `total()`, canonical zeros). It is R3. ChatGPT's source review found no blocking defect (owner-reported 16 Dec 2026; the review text is not in the repository; no independent test execution is claimed). Maturity stays TESTED.
@@ -224,10 +224,12 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - Performance and security tests
 - Pilot checklist
 
-### External agent access (proposed parallel track)
+### Durable policy persistence (proposed follow-up)
 
 **T-032 Durable policy persistence** (Spec: MS §4.1, §5)
 - Approvals and decisions survive restart; fail closed on missing state
+
+### External agent access (proposed parallel track, T-033 to T-037)
 
 **T-033 Stable external tool contract** (Spec: MS §20)
 - Versioned operations and schemas; O-14 decided; no approval operation exposed
@@ -243,5 +245,5 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - T-016 and T-017 touch disjoint files and may run in parallel only with two recorded claims and owner approval.
 - T-020 needs the Windows laptop. T-021 onward waits for W1 to pass shadow mode.
 - T-027 (amount formatter) depends only on T-002 and may be pulled earlier if useful.
-- T-032 to T-037 (external agent access, MS §20, guide section 13A) are a parallel track. They must not delay or block T-007 to T-020. T-032 and T-033 follow T-006; T-034 follows T-033 and T-014; T-035 to T-037 follow T-034; T-037 is optional.
+- T-033 to T-037 (external agent access, MS §20, guide section 13B) are a parallel track. They must not delay or block T-007 to T-020. T-032 (durable policy persistence, guide section 13A) is separate and follows T-006, as does T-033; T-034 follows T-033 and T-014; T-035 to T-037 follow T-034; T-037 is optional.
 - T-020 also carries job-store backup and restore (design record section 11).

@@ -1,6 +1,6 @@
 # Architectural decisions
 
-Status values: **ACCEPTED** (confirmed by the owner), **PROPOSED** (introduced in the 12 Dec 2026 documentation revision; becomes ACCEPTED when the owner merges that PR or marks it), **OPEN** (needs an owner decision), **SUPERSEDED**. Add decisions at the end; never rewrite history, supersede instead. Specification references are "MS §n".
+Status values: **ACCEPTED** (confirmed by the owner), **PROPOSED** (recommended but not yet confirmed by the owner; a decision becomes ACCEPTED only when the owner explicitly marks it ACCEPTED, in a commit or recorded instruction; merging a pull request that adds or lists a proposed decision never accepts it), **OPEN** (needs an owner decision), **SUPERSEDED**. Add decisions at the end; never rewrite history, supersede instead. Specification references are "MS §n".
 
 | ID | Status | Decision | Reason |
 |---|---|---|---|
@@ -36,7 +36,7 @@ Status values: **ACCEPTED** (confirmed by the owner), **PROPOSED** (introduced i
 | D-042 | PROPOSED | T-006 persistence protocol: each state change is audit-first and crash-consistent across the SQLite database and the separate audit file through a two-phase writer, reconciliation that marks an event aborted only on positive evidence that it never committed (otherwise fail closed with `DatabaseBehindAudit`), hashed idempotency keys, an allowlist of reason codes, a stage-based store API with no production approval path, and fail-closed start-up checks. Full design: docs/design/T-006-job-store-design.md. | The audit log and database cannot share a transaction (D-018); the rule must not relabel legitimately committed events as aborted after a restore. |
 | D-043 | OPEN | T-006 single-worker exclusion mechanism (O-13): keep the reviewed lease, fencing, heartbeat and bounded-cleanup design, or use a simpler exclusive OS file lock held for the worker's lifetime. The design record describes both and the effect on the rest of the protocol. The owner decides before T-006 is marked READY. | The lease design carries substantial complexity (heartbeat, bounded cleanup, many race tests); the guide requires a demonstrated requirement for that complexity. |
 
-**Note (18 Dec 2026).** D-039 to D-043 are PROPOSED or OPEN. Merging the pull request that records them does not accept them: the owner marks each ACCEPTED, edits it or rejects it explicitly. This applies to every decision added on or after this date.
+**Note (18 Dec 2026).** D-039 to D-043 are PROPOSED or OPEN. Merging the pull request that records them does not accept them: the owner marks each ACCEPTED, edits it or rejects it explicitly. This is the same rule as the status definition above and applies to every decision. (Earlier wording treated merging the 12 Dec 2026 revision as acceptance of the decisions it introduced; that wording is removed, and the owner is asked to confirm any D-001 to D-022 row still marked PROPOSED rather than have it inferred from the merge.)
 
 ## Open questions
 

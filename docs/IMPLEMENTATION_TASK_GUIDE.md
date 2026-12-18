@@ -2,7 +2,7 @@
 
 **Version 2.1 (draft) | 18 December 2026 | Smartphone-first | Free tools | Synthetic data only**
 
-*v2.1 additions (T-006 reconciliation, T-020 amendment, T-032 to T-037) are proposals until the owner merges the proposing PR and accepts D-039 to D-043. Task IDs T-000 to T-031 are unchanged.*
+*v2.1 additions (T-006 reconciliation, T-020 amendment, T-032 durable policy persistence, T-033 to T-037 external agent access) are proposals until the owner merges the proposing PR and accepts D-039 to D-043. Task IDs T-000 to T-031 are unchanged.*
 
 This guide turns Master Specification v3.2 draft (docs/MASTER_SPECIFICATION.md, cited as "MS §n") into small, sequential tasks. It replaces Task Guide v1.0. Task status lives in docs/TASKS.md; this guide holds the full scope, acceptance criteria, tests and security requirements.
 
@@ -12,7 +12,7 @@ This guide turns Master Specification v3.2 draft (docs/MASTER_SPECIFICATION.md, 
 - Use synthetic data only. Never paste client documents, client details, secrets, bot tokens, API keys or local configuration into GitHub or any AI chat.
 - Work in order. A task starts only when its dependencies are MERGED. Do not skip acceptance criteria.
 - One agent implements one task on one branch (`task/T-0xx-short-name`). The owner merges. The roles, risk tiers, review protocol and token-saving rules are in MS §15 and AGENTS.md; they are not repeated here.
-- **External agent access (MCP and platform consumers) is a separate, parallel track** (section 13A, T-032 to T-037). It is proposed, not implemented, and no task in it is a dependency of any W1 task (T-007 to T-020).
+- **External agent access (MCP and platform consumers) is a separate, parallel track** (section 13B, T-033 to T-037). It is proposed, not implemented, and no task in it is a dependency of any W1 task (T-007 to T-020).
 - **OCRia (T-011) and BitNet.cpp (T-018) are optional.** Skipping either must not block any other task, and the base application, its tests and digital-PDF processing must work without them.
 
 ## 2. Standard task template
@@ -243,7 +243,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 - A waiter wake-up is only a hint. After any wake-up the main thread takes the mutex and reads the cell. If the cell is COMPLETED or FAILED it uses the result. If it is still PENDING it compares the injected monotonic clock with the deadline: before the deadline it waits again for the remaining time; only at or after the deadline may it transition PENDING to ABANDONED. An early or spurious wake-up never abandons.
 - After recording COMPLETED or FAILED the helper never touches its guarded resource again. After ABANDONED the main thread owns the resource and the helper must not use it; an abandoned step is never retried in-process.
 - Test barriers and hooks sit before mutex acquisition, never inside the critical section, and carry their own timeouts so a test cannot deadlock.
-- The production helper registry holds only live helpers: a helper removes its own entry as its last action; the registry is capped (`MAX_HELPERS`, 8). Completed handles are not retained. Diagnostics live in a bounded ring buffer (16 entries of step, final state, deadline, exception type name; no content) and a leak flag records helpers still alive at teardown.
+- Production helper registry: a helper never removes its own entry. Entries are removed only by a reap that confirms the thread has terminated, so teardown can never miss a helper that has recorded its outcome but is still unwinding. Completed handles are reaped at the next `run_bounded` call, after a terminal state is observed, and at teardown, so they do not accumulate; the cap (`MAX_HELPERS`, 8) is checked after a reap. Diagnostics live in a bounded ring buffer (16 entries of step, final state, deadline, exception type name; no content) and a leak flag records helpers still alive at teardown.
 - Bounded teardown: closing connections and releasing resources follows the ownership rules in the design record and is time-bounded; on overrun the process exits with the bounded exit rather than hanging.
 
 **Acceptance criteria.**
@@ -253,7 +253,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 - The audit chain verifies after the run.
 - Idempotent replays of the same request produce no duplicate transition or audit event.
 - Two workers cannot run the same job at once (by lease or OS lock, per O-13).
-- `run_bounded`: a spurious wake-up with an unexpired deadline does not abandon; only an expired deadline abandons; the first transition wins; no helper access after a terminal state is recorded; a hung step is abandoned and never retried; teardown completes within its bound or exits with the bounded exit; the registry does not grow across many runs; diagnostics and the leak flag are populated.
+- `run_bounded`: a spurious wake-up with an unexpired deadline does not abandon; only an expired deadline abandons; the first transition wins; no helper access after a terminal state is recorded; a hung step is abandoned and never retried; teardown completes within its bound or exits with the bounded exit; completed helper handles are reaped and the registry does not grow across many runs; teardown still finds a helper that recorded a terminal state but has not yet terminated; diagnostics and the leak flag are populated.
 
 **Tests.**
 - Integration tests on a temporary database; kill/resume test; migration test; crash-point tests for the two-phase writer.
@@ -803,11 +803,9 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 **Security requirements.**
 - Review repository history and visibility before any pilot.
 
-## 13A. External agent access (parallel track, proposed)
+## 13A. Durable policy persistence (follow-up to T-005 and T-006, proposed)
 
-**Status.** Proposed in v2.1 (D-039 to D-041, MS §20). Nothing here is implemented. None of T-032 to T-037 is a dependency of any W1 task and none may delay T-007 to T-020. Task IDs are reserved by the proposing PR; the owner confirms them by merging.
-
-**Common security requirements (T-033 to T-037).** Strict input schemas for every tool; no arbitrary shell, unrestricted filesystem or direct database access; the policy gate (T-005) runs on every operation and fails closed; no cloud transfer without policy permission and explicit approval; no document or client content in logs; professional outputs stay DRAFT and need human review before export; external callers cannot approve or export-approve in the first contract; tests prove each bypass attempt fails; Articlaw job records are the source of truth.
+T-032 is not part of the external agent track (section 13B). It does not block W1.
 
 ### T-032 — Durable policy persistence
 **Risk tier:** R3 | **Depends on:** T-005, T-006 | **Spec:** MS §4.1, §5
@@ -816,6 +814,12 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 **Acceptance criteria.** Approvals and decisions survive restart; replay is idempotent; audit chain verifies; expired approvals are refused.
 **Tests.** Temporary-database integration tests; tamper and expiry tests.
 **Security requirements.** No content in rows; fail closed on missing or unreadable state.
+
+## 13B. External agent access (parallel track, proposed)
+
+**Status.** Proposed in v2.1 (D-039 to D-041, MS §20). Nothing here is implemented. None of T-033 to T-037 is a dependency of any W1 task and none may delay T-007 to T-020. Task IDs T-033 to T-037 are reserved for this track by the proposing PR; the owner confirms them by merging.
+
+**Common security requirements (T-033 to T-037).** Strict input schemas for every tool; no arbitrary shell, unrestricted filesystem or direct database access; the policy gate (T-005) runs on every operation and fails closed; no cloud transfer without policy permission and explicit approval; no document or client content in logs; professional outputs stay DRAFT and need human review before export; external callers cannot approve or export-approve in the first contract; tests prove each bypass attempt fails; Articlaw job records are the source of truth.
 
 ### T-033 — Stable external tool contract (design)
 **Risk tier:** R3 | **Depends on:** T-005, T-006 | **Spec:** MS §20

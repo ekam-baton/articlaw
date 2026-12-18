@@ -20,7 +20,7 @@ Everything else described in this repository (all seven workflows, the job store
 
 ## Product direction (proposed in the v3.2 draft; owner review pending)
 
-Articlaw is, and stays, an independent standalone CA automation harness: its own dashboard, job management, workflows, provider integrations and Python core. Additionally, its CA capabilities are planned to be reachable by external agent platforms (Google ADK, Microsoft Agent Framework, Claude and other compatible agents) through one shared core, with MCP as the preferred interface and native adapters only where genuinely justified. External agents must not bypass validation, privacy, policy, audit, approval or export controls, and Articlaw remains the source of truth for job state, evidence and results. None of this is implemented. See MS §20, D-039 to D-041 and the separate task track T-032 to T-037, which does not block the first workflow.
+Articlaw is, and stays, an independent standalone CA automation harness: its own dashboard, job management, workflows, provider integrations and Python core. Additionally, its CA capabilities are planned to be reachable by external agent platforms (Google ADK, Microsoft Agent Framework, Claude and other compatible agents) through one shared core, with MCP as the preferred interface and native adapters only where genuinely justified. External agents must not bypass validation, privacy, policy, audit, approval or export controls, and Articlaw remains the source of truth for job state, evidence and results. None of this is implemented. See MS §20, D-039 to D-041 and the separate task track T-033 to T-037, which does not block the first workflow.
 
 ## Data policy
 
