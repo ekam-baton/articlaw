@@ -1,6 +1,6 @@
 # ARTICLAW — Master Specification
 
-**Version 3.1 | 12 December 2026 | Status: planning baseline; documentation revision pending owner merge**
+**Version 3.2 (draft) | 18 December 2026 | Status: planning baseline; v3.2 additions are proposals until the owner merges and accepts them (see §20 and docs/DECISIONS.md D-039 to D-043)**
 
 *AI interprets. Python calculates. Deterministic rules verify. Source documents provide evidence. Humans review every item and authorise professional outputs.*
 
@@ -9,6 +9,8 @@
 **Purpose.** This is the working source of truth for Articlaw's architecture, scope, security rules and roadmap. It is not evidence that any feature has been built or tested. Section numbers are stable identifiers: other documents refer to them as "MS §n". Do not renumber; append instead.
 
 **What changed from v3.0.** v3.0 (12 Dec 2026) is consolidated here and extended with: (a) optional OCRia-nano-1.5 via LiteParse (§8); (b) optional Microsoft BitNet.cpp provider (§9); (c) a detailed provider-independent LLM gateway (§6) and OCR/ingestion pipeline (§7); (d) the multi-AI coding workflow and persistent project context (§15, §16); (e) a status register (§18) and open questions (§19). Appendix D lists v3.0 contradictions resolved.
+
+**What changed from v3.1 (18 Dec 2026, draft).** (a) §20 adds external agent access (Google ADK, Microsoft Agent Framework, Claude and other compatible agents) through one shared core with MCP as the preferred interface, as a proposal; (b) §2 and §4.1 are clarified so that external agent platforms are consumers, not dependencies of the core; (c) §4.4 points to the T-006 design record; (d) §17 to §19 are reconciled with the repository (new tasks T-032 to T-037, status register, open questions O-13 to O-15, risks R-05 and R-06). No v3.1 decision is changed. Nothing in v3.2 claims that any new capability is implemented.
 
 **Repository baseline observed on 12 Dec 2026** (public view of github.com/ekam-baton/articlaw): one commit on `main`; files `.gitignore` (the generic GitHub Python template), `LICENSE` (The Unlicense), `README.md` (one-line stub). No AGENTS.md, no docs, no code, no CI were visible. Repository settings (branch protection, secret scanning) cannot be seen from outside and are unverified.
 
@@ -49,7 +51,7 @@ A feature is never described as IMPLEMENTED merely because it is documented.
 
 **Goals.** Reduce repetitive document handling in the CA office. Make outputs traceable to source documents and reproducible from recorded versions and configuration. Use deterministic Python for arithmetic, reconciliation, formatting and validation. Use AI only for bounded interpretation (layout identification, mapping suggestions, drafting from approved inputs). Require human review of every item and human approval of professional outputs. Support a small local Windows deployment first, with a migration path rather than premature SaaS complexity.
 
-**Non-goals for v1.** No multi-tenant SaaS, billing, public registration or role management. No automatic signing, UDIN generation or certificate issuance. No unreviewed or unattended final export. No Tally export in the first workflow. No unrestricted cloud upload of client documents. No assumption that a model's confidence score proves correctness. No GPU server, microservices, Kubernetes or agent-orchestration frameworks unless measured need justifies them.
+**Non-goals for v1.** No multi-tenant SaaS, billing, public registration or role management. No automatic signing, UDIN generation or certificate issuance. No unreviewed or unattended final export. No Tally export in the first workflow. No unrestricted cloud upload of client documents. No assumption that a model's confidence score proves correctness. No GPU server, microservices, Kubernetes or agent-orchestration frameworks unless measured need justifies them. (This limits Articlaw's own internals. External agent platforms that call Articlaw through the interface proposed in §20 are consumers, not dependencies of the core.)
 
 ## 3. Scope: seven workflows and three utilities
 
@@ -75,7 +77,7 @@ Layered modular monolith. **AI interprets; Python calculates; deterministic rule
 
 | Layer | Responsibility |
 |---|---|
-| L0 Interfaces | Local Streamlit dashboard; optional Telegram bot. No accounting rules in UI code. |
+| L0 Interfaces | Local Streamlit dashboard; optional Telegram bot; planned thin MCP interface for external agents (§20). No accounting rules in UI, bot or adapter code. |
 | L1 Orchestration | Job manager, explicit state machine, worker process, checkpoints, bounded retries, cancellation, idempotency. |
 | L2 Policy and privacy | Sensitivity classes, local/cloud routing rules, redaction, per-job cloud approval, retention and upload controls. |
 | L3 Engines | Document ingestion, native PDF extraction, OCR adapters (§7, §8), provider-independent LLM gateway and providers (§6, §9), deterministic parsers, versioned Indian rule packs. |
@@ -124,7 +126,7 @@ articlaw/
 
 ### 4.4 Job management and state machine
 
-States: `CREATED → INGESTED → EXTRACTED → VERIFIED → NEEDS_REVIEW → APPROVED → EXPORTED`, plus `FAILED`, `CANCELLED`, `SUPERSEDED`. Illegal transitions are rejected and tested. Long jobs run in a separate worker process, not inside a Streamlit interaction. Use bounded retries, timeouts, checkpoints, idempotency keys and explicit failure reasons. Interrupted jobs resume safely or fail clearly. Never produce silent partial output.
+States: `CREATED → INGESTED → EXTRACTED → VERIFIED → NEEDS_REVIEW → APPROVED → EXPORTED`, plus `FAILED`, `CANCELLED`, `SUPERSEDED`. Illegal transitions are rejected and tested. Long jobs run in a separate worker process, not inside a Streamlit interaction. Use bounded retries, timeouts, checkpoints, idempotency keys and explicit failure reasons. Interrupted jobs resume safely or fail clearly. Never produce silent partial output. The proposed T-006 design (persistence protocol, single-worker exclusion, cancellation, checkpoints, maintenance mode) is recorded in docs/design/T-006-job-store-design.md; it is a proposal, not implemented, and keeps to the minimum the guide asks for in the T-006 entry.
 
 ### 4.5 Audit logging
 
@@ -405,6 +407,8 @@ Licence and product-readiness checks are mandatory before adopting any dependenc
 
 ### 15.1 Roles
 
+*Current assignment (draft supplement, owner review pending): Claude is the designated implementation agent with GitHub write access; Gemini provides independent review only; ChatGPT provides architecture, code and security review. The table below keeps the original roles.*
+
 | Actor | Role |
 |---|---|
 | ChatGPT | Senior architect, technical lead and code reviewer. Writes task specifications and reviews architecture, security and correctness. |
@@ -475,7 +479,7 @@ Synthetic data only. No secrets, `.env`, databases, workspace files or private e
 | Phase | Work | Tasks | Exit criteria |
 |---|---|---|---|
 | 0 Safe start | Audit existing repo, land docs, harden .gitignore, licence decision, skeleton, CI, secret scanning | T-000, T-001 | Clean repo; CI green; no secrets or client data; main protected as far as free features allow. |
-| 1 Foundation | Money, state machine, audit, policy, job store, dummy job | T-002 to T-006 | A dummy job completes legal transitions; illegal ones fail; audit chain verifies; policy tests pass. |
+| 1 Foundation | Money, state machine, audit, policy, job store, dummy job; follow-up: durable approval tracking | T-002 to T-006; T-032 | A dummy job completes legal transitions; illegal ones fail; audit chain verifies; policy tests pass. T-032 follows T-006 and does not block W1. |
 | 2 W1 | Synthetic fixtures, ingestion, native extraction, OCR abstraction, optional OCRia, parser, verifier, review/export, golden tests, Telegram | T-007 to T-016 | §10 acceptance gate (minus shadow mode). |
 | 3 Models (optional) | LLM gateway, optional BitNet, model-assisted structure | T-017 to T-019 | Contract suite passes; optional components proven optional. |
 | 2/3 close | Windows validation, backup/restore, shadow mode | T-020 | Two-week shadow mode passes; restore test passes. |
@@ -484,17 +488,22 @@ Synthetic data only. No secrets, `.env`, databases, workspace files or private e
 | 6 W7 and utilities | Trademark, utilities, calendar | T-026 to T-030 | Sources, timestamps, disclaimers; deterministic tests. |
 | 7 Hardening | Windows install, backup/restore, licence audit, SOPs, runbook, performance, security tests | T-031 | Pilot checklist signed off. |
 | 8 Product assessment | Only after reliable internal use | — | Separate go/no-go; internal readiness is not product readiness. |
+| Parallel track: external agent access | Stable tool contract, MCP server, Google ADK and Microsoft Agent Framework consumer validation, other clients only on a concrete requirement | T-033 to T-037 | Each task passes its own security acceptance requirements (§20). None is a prerequisite for W1 or any other phase. |
 
 The laptop is required for meaningful integration tests, Windows behaviour, local-model performance and realistic trials. Until then CI is an early filter, not proof of readiness.
 
-## 18. Implementation status register (12 Dec 2026)
+## 18. Implementation status register (reconciled 18 Dec 2026)
+
+PROJECT_STATUS.md is the authority on what exists and its evidence; this register only mirrors it at a coarse level.
 
 | Component | Status |
 |---|---|
 | Repository baseline (LICENSE, .gitignore, README stub) | Present on `main` (not a feature) |
-| This documentation set | Proposed in a PR; not merged until owner approval |
-| CI, skeleton, tooling | PLANNED |
-| Money module, state machine, audit, policy, job store | PLANNED |
+| Documentation set v3.1 / v2.0 | Merged. The v3.2 / v2.1 additions in this revision are proposals until the owner accepts them |
+| CI, skeleton, tooling (T-001) | TESTED |
+| Money module (T-002), job state machine (T-003), audit log (T-004), policy gate and redaction (T-005) | TESTED (T-004 and T-005 with documented limitations; nothing PRODUCTION-VALIDATED or WINDOWS-VALIDATED) |
+| SQLite job store and dummy job (T-006) | PLANNED (design record proposed; not READY) |
+| External agent access: tool contract, MCP server, ADK and Agent Framework consumer validation (T-033 to T-037); durable approval tracking (T-032) | PLANNED |
 | Ingestion, native extraction, OCR abstraction | PLANNED |
 | OCRia/LiteParse adapter (optional) | PLANNED |
 | W1 parser, verifier, review/export, golden tests | PLANNED |
@@ -519,10 +528,58 @@ The laptop is required for meaningful integration tests, Windows behaviour, loca
 | O-10 | Whether branch protection, secret scanning and push protection are enabled on the repository. | Check in repository settings (T-000). |
 | O-11 | Retention period, backup destination and approval semantics for later workflows (carried from v3.0). | Decide when the relevant phase begins. |
 | O-12 | Does LiteParse or the model pull contact the network at parse time? | Test with network blocked (T-011). |
+| O-13 | T-006 single-worker exclusion: keep the reviewed lease, heartbeat and bounded-cleanup design, or use a simpler exclusive OS file lock (D-043). | Owner decides before T-006 is marked READY; see docs/design/T-006-job-store-design.md sections 2 and 14. |
+| O-14 | External agent access: MCP transport (local stdio, loopback HTTP, hosted), authentication, and whether tool results containing client data may ever be returned to an agent whose model may be hosted (D-040). | Decide in T-033 (contract) before any server is built. Default until decided: local transport only; status, hashes and summaries only; no client content returned. |
+| O-15 | Whether T-006 is implemented as one PR or two (store first, then worker). | Owner decision; the design record lists the split. |
 | R-01 | Public repository exposure. | Synthetic only; scanning; private before any pilot; copies cannot be recalled. |
 | R-02 | 8 GB RAM performance. | Optional local model; deterministic first; benchmark. |
 | R-03 | Smartphone-first coding. | Small PRs; no Windows claims until laptop tests. |
 | R-04 | Multi-user and centralised workspace. | Deferred; add authentication, roles, maker-checker first. |
+| R-05 | Complexity of the T-006 persistence and worker design for a phone-reviewed project. | Design record states the requirement behind each mechanism; owner can split or simplify (O-13, O-15). |
+| R-06 | External agent platforms and hosted models as data-flow boundaries; tool-call prompt injection. | D-040; every call validated and policy-checked; negative security tests in T-034 to T-036. |
+
+## 20. External agent access (proposed in v3.2; PLANNED)
+
+**Status: proposal.** Nothing in this section is implemented, and it is not owner-approved until the owner accepts D-039 to D-041. It does not change any v3.1 decision.
+
+### 20.1 Product direction
+Articlaw remains an independent, standalone CA automation harness: its own dashboard, job lifecycle, workflows, provider integrations, policy controls, audit trail and verified outputs. It is not being replaced by an MCP server. Additionally, its CA capabilities are to be exposed to external agent platforms, initially Google ADK, Microsoft Agent Framework, and Claude or other compatible agents, from **one shared core with several access paths**:
+
+```
+Standalone Articlaw UI / workflows        External agents
+              \                               /
+               \                             /
+                    MCP / thin adapters
+                            |
+                      Articlaw core
+                            |
+                 deterministic CA tools
+                            |
+              validation, policy and audit
+                            |
+                review and verified output
+```
+
+MCP is the preferred common interface. A native platform adapter is added only where a concrete requirement cannot be met cleanly through MCP. CA tools, deterministic calculations, validation, evidence, policy and job state stay in the core; adapters hold no business logic. Articlaw is the source of truth for job state, evidence, audit events, approvals and results; an external agent's conversation history is not authoritative job state.
+
+### 20.2 Tool contract (candidate operations, not a declaration that a server exists)
+1. Discover available tools and their schemas.
+2. Submit a job for a named workflow with validated inputs.
+3. Check job status.
+4. Retrieve a completed result through an authorised, bounded result reference.
+5. Retrieve validation, review and evidence summaries permitted by the caller's authorisation.
+Exact names, schemas, authentication and transport are decided in the contract task (T-033) and security-reviewed. The first contract exposes no approval or export-approval operation: approval stays with a human in the dashboard (§4.6, §12).
+
+All agent-supplied arguments are untrusted. Validate schema, size, type, workflow, file references, sensitivity and authorisation on every call; fail closed. Never expose an arbitrary shell, unrestricted filesystem access, direct database access or unrestricted file paths. External calls pass through the same policy, audit, approval and export gates as the dashboard. Professional outputs stay DRAFT until a human approves.
+
+### 20.3 Privacy and data flow
+Every access path keeps the §5 rules: no confidential client data to a cloud model, OCR service or hosted agent endpoint without policy permission and the required explicit approval; no silent local-to-cloud fallback; local-only operation remains possible. Treat the external agent host, the MCP transport or server, the model provider, the OCR provider, storage and destination as separate data-flow boundaries. **A local transport does not make data local if the agent forwards tool results to a hosted model, and a hosted endpoint does not make local data safe to send:** returning client content to an agent is itself a transfer that the policy gate (§5, §6.4) must decide. The default is to return status, hashes and summaries only until O-14 is decided. Do not log client contents or secrets in tool-invocation logs; record caller identity, platform where known, tool, job reference, time, policy decision and outcome.
+
+### 20.4 Scope retained
+The seven workflows (W1 to W7), the utilities (U1 to U3), the compliance calendar, the provider-independent gateway (§6), the Streamlit dashboard, optional Telegram intake, and the optional OCRia-nano-1.5/LiteParse and BitNet.cpp components all remain. Neither optional component may be a prerequisite for the base application, the job store or W1.
+
+### 20.5 Sequencing
+W1 (bank statement to clean Excel with row-by-row balance verification) stays first and independently progressable. The integration work is a parallel track of separate small tasks, none of which is a prerequisite of W1: T-033 (stable external tool contract), T-034 (MCP server), T-035 (Google ADK consumer validation), T-036 (Microsoft Agent Framework consumer validation), T-037 (other compatible clients, only when a concrete client or requirement exists). Each needs a stable contract and the relevant core interfaces first (docs/TASKS.md, task guide section 13A). Task IDs T-032 to T-037 are reserved by the proposing documentation PR; the owner confirms them by merging.
 
 ## Appendix A. Where the coding rules live
 
