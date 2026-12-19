@@ -103,7 +103,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 **T-006A Job store, audit-first writer and synchronous dummy pipeline** (Spec: MS §4.4, §11)
 - Dummy job completes CREATED to EXPORTED through legal transitions; illegal attempts fail
 - Re-run of an interrupted pipeline resumes or fails clearly; no stage repeated after its transition committed
-- Migrations apply from empty and are idempotent; audit verifies afterwards
+- Migrations apply from empty and are idempotent; registry versions unique, ordered and immutable (no version is pre-assigned to a task; design section 3.3); audit verifies afterwards
 - Idempotent replay creates no duplicate transition or audit event
 - Crash-point, reconciliation, restore-simulation, cancellation and checkpoint tests pass
 - No raw keys, free text or document content stored; no worker, lock or thread code in this PR
@@ -112,7 +112,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - Lock acquired before processing; a second worker fails safely with a clear diagnostic; released on normal shutdown; a killed worker leaves no held lock (Linux tested; Windows not claimed until T-020)
 - Established cross-platform locking library (`filelock` is a candidate only): version and licence in docs/MODELS.md, a genuine OS-level lock verified per supported platform, process-termination release tested, Windows validated under T-020; no custom OS primitives; SQLite keeps transaction integrity; single machine only
 - Fixed start-up order, strict head check, `launch_check`, start and stop anchors; failures fail closed
-- Maintenance mode; bounded shutdown with exit 75 on an abandoned or refused step
+- Maintenance mode (its migration takes the next free registry version when prepared, so T-006B and T-032 can merge in either order); bounded shutdown with exit 75 on an abandoned or refused step
 - `run_bounded`: spurious wake-up never abandons, only an expired deadline does; first transition wins; no helper access after a terminal state; Case B abandonment keeps the resource with the helper; Case A refusal leaves it with the main thread; registry reaped, closed atomically at teardown
 - No lease, heartbeat or fencing code
 

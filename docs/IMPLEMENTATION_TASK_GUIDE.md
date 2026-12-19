@@ -238,7 +238,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 **Objective.** The durable job store and a dummy pipeline run synchronously in one process, with every state change audit-first and crash-consistent. No worker process, no file lock, no threads.
 
 **Scope.**
-- Versioned SQL migrations (migration 1: jobs, job_transitions, checkpoints, pending_ops), idempotent from an empty database.
+- Versioned SQL migrations (the initial job-store migration: jobs, job_transitions, checkpoints, pending_ops), idempotent from an empty database. The migration runner enforces unique, strictly increasing, immutable versions (duplicates and non-increasing versions rejected at load; applied versions recorded with a hash of their SQL; mismatch or missing version fails closed) as in design section 3.3.
 - SQLite job store using T-003 for every transition, transition history, hashed idempotency keys, the reason-code allowlist, the actor labels.
 - Audit-first two-phase writer with `pending_ops`, positive-evidence reconciliation, commit confirmation and anchor append and validation (design sections 5 and 6); a read-only `iter_entries()` in `core/audit.py`.
 - Cancellation (cooperative, T-003 legality) and checkpoints keyed by transition pair.
@@ -248,7 +248,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 **Acceptance criteria.**
 - A dummy job passes CREATED to EXPORTED through legal transitions; illegal attempts fail.
 - Re-running an interrupted dummy pipeline resumes from the persisted state or fails with a clear reason; no stage is repeated after its transition committed.
-- Migrations apply from an empty database and are idempotent.
+- Migrations apply from an empty database and are idempotent; a test asserts registry uniqueness and ordering, and the runner refuses a changed or missing applied migration.
 - The audit chain verifies after the run; every committed transition has its audit event and confirmation.
 - Idempotent replays of the same request produce no duplicate transition or audit event; a conflicting request with the same key is refused.
 - Crash-point tests for the two-phase writer (after the audit append, before commit) reconcile with positive evidence only; ambiguous cases fail closed with `DatabaseBehindAudit`; the restore simulation and the pinned residual pass.
@@ -268,7 +268,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 **Scope.**
 - Worker process (`core/worker.py`) running the T-006A dummy pipeline with the fixed start-up order: file lock, maintenance check, strict head comparison, `launch_check()` in a short transaction, reconciliation, start anchor, polling (design section 9.3), and the head-export rules (9.4).
 - Single-worker exclusion (`core/worker_lock.py`) with an established cross-platform Python file-locking library (no custom OS primitives): acquired before processing; non-blocking; a second worker fails with `WORKER_ALREADY_RUNNING` and a clear diagnostic; released on normal shutdown; released by the operating system when the process terminates; local filesystem only; one machine; SQLite keeps responsibility for transactions and integrity (design section 9.2). `filelock` is a **candidate only**; nothing is adopted until the library adoption gate in design section 9.2 is met (version and licence recorded in docs/MODELS.md; the selected backend verified to use a genuine OS-level lock on each supported platform; process-termination release tested; Windows validated under T-020).
-- Maintenance mode (migration 2, the check at writer step 2, `enter_maintenance`, `exit_maintenance`, `status`), where entry needs the worker lock (design section 11).
+- Maintenance mode (a maintenance-table migration whose version is allocated against the actual registry when T-006B is prepared, never fixed in advance; design section 3.3; the check at writer step 2, `enter_maintenance`, `exit_maintenance`, `status`), where entry needs the worker lock (design section 11).
 - Bounded cleanup and shutdown (`core/bounded.py`, `run_bounded`) with the ordered shutdown steps and exit code 75 on an abandoned or refused step (design section 10).
 - Worker lifecycle and crash-recovery tests.
 - Documentation of Windows and Linux lock behaviour and the validation each needs.
@@ -841,7 +841,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 
 ## 13A. Durable policy persistence (follow-up to T-005 and T-006, proposed)
 
-T-032 is not part of the external agent track (section 13B). It does not block W1. Its dependency is T-006A only: it needs the migration runner, the job store and the audit-first writer, not a worker process. Migration numbers are assigned in merge order: if T-032 merges before T-006B, T-006B's maintenance migration takes the next free number, and T-032's writes go through the same writer so the maintenance check applies to them automatically.
+T-032 is not part of the external agent track (section 13B). It does not block W1. Its dependency is T-006A only: it needs the migration runner, the job store and the audit-first writer, not a worker process. Migration versions are never pre-assigned (design section 3.3): each is allocated against the actual migration registry on `main` when the PR is prepared, must be unique and immutable, and the PR merging second takes the next free version. T-032 and T-006B may merge in either order without a collision, because neither refers to a literal version number; T-032's writes go through the same writer, so the maintenance check applies to them once T-006B has landed.
 
 ### T-032 — Durable policy persistence
 **Risk tier:** R3 | **Depends on:** T-005, T-006A | **Spec:** MS §4.1, §5
