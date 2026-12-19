@@ -6,7 +6,7 @@ AI-assisted automation harness for Chartered Accountant (CA) firms in India. Loc
 
 ## Status
 
-**Early foundation (18 Dec 2026). No workflow is implemented yet.** Nothing in this repository is professionally validated, and outputs are never professionally approved automatically. Maturity labels: PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED. PROJECT_STATUS.md is the authority on what exists; nothing is claimed as implemented until it says so.
+**Early foundation (19 Dec 2026). No workflow is implemented yet.** Nothing in this repository is professionally validated, and outputs are never professionally approved automatically. Maturity labels: PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED. PROJECT_STATUS.md is the authority on what exists; nothing is claimed as implemented until it says so.
 
 | Implemented and tested | Notes |
 |---|---|
@@ -18,9 +18,9 @@ AI-assisted automation harness for Chartered Accountant (CA) firms in India. Loc
 
 Everything else described in this repository (all seven workflows, the job store, the OCR and LLM layers, review UI, Telegram intake, utilities, external agent access) is **PLANNED**: specified in the documents below, with no code yet.
 
-## Product direction (proposed in the v3.2 draft; owner review pending)
+## Product direction (broader direction proposed; initial MCP restrictions owner-approved)
 
-Articlaw is, and stays, an independent standalone CA automation harness: its own dashboard, job management, workflows, provider integrations and Python core. Additionally, its CA capabilities are planned to be reachable by external agent platforms (Google ADK, Microsoft Agent Framework, Claude and other compatible agents) through one shared core, with MCP as the preferred interface and native adapters only where genuinely justified. External agents must not bypass validation, privacy, policy, audit, approval or export controls, and Articlaw remains the source of truth for job state, evidence and results. None of this is implemented. The owner approved a conservative first design on 19 Dec 2026: local transport only, no publicly exposed server, job status and approved summaries only, no client data returned, no approval or export-approval operations (D-044). The job store is planned as two sequential tasks, T-006A (store) and T-006B (worker with a single-worker file lock); neither has started. See MS §20, D-039 to D-041 and the separate task track T-033 to T-037, which does not block the first workflow.
+Articlaw is, and stays, an independent standalone CA automation harness: its own dashboard, job management, workflows, provider integrations and Python core. Additionally, its CA capabilities are planned to be reachable by external agent platforms (Google ADK, Microsoft Agent Framework, Claude and other compatible agents) through one shared core, with MCP as the preferred interface and native adapters only where genuinely justified. External agents must not bypass validation, privacy, policy, audit, approval or export controls, and Articlaw remains the source of truth for job state, evidence and results. None of this is implemented. **The broader external-agent direction (D-039 to D-041) remains PROPOSED and is not accepted.** What the owner did approve on 19 Dec 2026 is only the conservative restrictions for the initial MCP design (D-044): local transport only, no publicly exposed server, job status and approved summaries only, no client data returned, no approval or export-approval operations (D-044). The job store is planned as two sequential tasks, T-006A (store) and T-006B (worker with a single-worker file lock); neither has started. See MS §20, D-044 (approved restrictions), D-039 to D-041 (proposed direction) and the separate task track T-033 to T-037, which does not block the first workflow.
 
 ## Data policy
 
