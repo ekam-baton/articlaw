@@ -154,7 +154,7 @@ def test_restore_of_an_older_database_is_database_behind_audit(tmp_path: Path) -
     older.rename(tmp_path / "jobs.db")  # "restore"
 
     assert launch_check(audit).ok  # the real launch check passes: the audit chain itself is fine
-    restored = JobStore(tmp_path / "jobs.db", audit)
+    restored = JobStore(tmp_path / "jobs.db", audit, workspace=tmp_path)
     before = actions(audit)
     with pytest.raises(DatabaseBehindAudit):
         restored.reconcile()
@@ -176,7 +176,7 @@ def test_anchor_must_reference_a_committed_head(tmp_path: Path) -> None:
         (tmp_path / f"jobs.db{suffix}").unlink(missing_ok=True)
     older.rename(tmp_path / "jobs.db")
     with pytest.raises(DatabaseBehindAudit):
-        JobStore(tmp_path / "jobs.db", audit).reconcile()
+        JobStore(tmp_path / "jobs.db", audit, workspace=tmp_path).reconcile()
 
 
 def test_invalid_anchor_kind_and_duplicate_confirmation(tmp_path: Path) -> None:
@@ -220,7 +220,7 @@ def test_pinned_residual_backup_mid_operation_then_loss_marks_a_commit_aborted(
     for suffix in ("", "-wal", "-shm"):
         (tmp_path / f"jobs.db{suffix}").unlink(missing_ok=True)  # the original is lost
     mid.rename(tmp_path / "jobs.db")
-    restored = JobStore(tmp_path / "jobs.db", audit)
+    restored = JobStore(tmp_path / "jobs.db", audit, workspace=tmp_path)
     assert restored.reconcile().aborted == 1  # the residual: wrong, but pinned and documented
 
 

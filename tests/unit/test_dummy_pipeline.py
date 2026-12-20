@@ -7,7 +7,7 @@ import pytest
 from core.audit import AuditLog
 from core.dummy_pipeline import StageFailure, run_pipeline
 from core.job_store import JobStore, Stage
-from core.state_machine import JobState
+from core.state_machine import MAX_RETRIES, JobState, RetryLimitExceeded
 from tests.support.job_fixtures import SimulatedCrash, crash_at, make_store
 from tests.support.simulated_human import approve
 
@@ -69,17 +69,30 @@ def test_stage_failure_fails_the_job_then_rerun_retries(tmp_path: Path) -> None:
 
 
 def test_retry_limit_ends_in_a_clear_failure(tmp_path: Path) -> None:
-    store, _ = make_store(tmp_path)
+    """The initial attempt plus MAX_RETRIES retries all fail; the next run refuses, clearly."""
+    store, audit = make_store(tmp_path)
     job = store.create_job(key="k1", actor="owner")
+    attempts = {"n": 0}
 
-    def always(stage: Stage) -> None:
-        raise RuntimeError("x")
+    def always_fail(stage: Stage) -> None:
+        attempts["n"] += 1
+        raise RuntimeError("never succeeds")
 
-    with pytest.raises(Exception) as first:
-        for _ in range(10):
-            run_pipeline(store, job.job_id, before_stage=always)
-    assert first.value is not None
-    assert store.get_job(job.job_id).state is S.FAILED
+    for expected_retries in range(MAX_RETRIES + 1):
+        with pytest.raises(StageFailure):
+            run_pipeline(store, job.job_id, before_stage=always_fail)
+        view = store.get_job(job.job_id)
+        assert view.state is S.FAILED
+        assert view.retries == expected_retries
+    assert attempts["n"] == MAX_RETRIES + 1
+
+    with pytest.raises(RetryLimitExceeded):  # the budget is exhausted: no further attempt runs
+        run_pipeline(store, job.job_id, before_stage=always_fail)
+    assert attempts["n"] == MAX_RETRIES + 1
+    view = store.get_job(job.job_id)
+    assert (view.state, view.retries) == (S.FAILED, MAX_RETRIES)
+    assert store.reconcile().aborted == 0
+    assert audit.iter_entries().entries
 
 
 def test_cancelled_job_is_not_advanced(tmp_path: Path) -> None:

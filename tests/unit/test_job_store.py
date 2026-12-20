@@ -106,8 +106,12 @@ def test_raw_keys_and_reasons_never_reach_storage(tmp_path: Path) -> None:
     ]
     for blob in blobs:
         assert RAW_KEY.encode() not in blob
-        assert b"stage_error" not in blob.replace(b"'stage_error'", b"") or True
     assert b"stage_error" not in audit.path.read_bytes()  # the audit carries only a hash
+    with sqlite3.connect(
+        tmp_path / "jobs.db"
+    ) as conn:  # the database holds only allowlisted values
+        stored = {r[0] for r in conn.execute("SELECT reason FROM job_transitions") if r[0]}
+    assert stored <= {r.value for r in JobReason}
 
 
 def test_hash_vectors_are_domain_separated() -> None:
@@ -263,7 +267,7 @@ def test_concurrent_writers_never_fork_the_chain(tmp_path: Path) -> None:
 
     def work(job_id: str, n: int) -> None:
         try:
-            with JobStore(tmp_path / "jobs.db", audit) as store:
+            with JobStore(tmp_path / "jobs.db", audit, workspace=tmp_path) as store:
                 for stage in (Stage.INGEST, Stage.EXTRACT, Stage.VERIFY, Stage.REVIEW_READY):
                     store.advance_stage(job_id, stage, key=f"t{n}-{stage.value}", actor="worker")
         except BaseException as exc:  # noqa: BLE001  (collected and asserted below)

@@ -42,7 +42,9 @@ def make_store(
     clock: Callable[[], datetime] | None = None,
 ) -> tuple[JobStore, AuditLog]:
     audit = AuditLog(directory / "audit.log", clock=clock)
-    store = JobStore(directory / "jobs.db", audit, clock=clock, fault_hook=fault_hook)
+    store = JobStore(
+        directory / "jobs.db", audit, workspace=directory, clock=clock, fault_hook=fault_hook
+    )
     return store, audit
 
 

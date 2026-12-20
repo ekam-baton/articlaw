@@ -42,7 +42,7 @@ import secrets
 import sqlite3
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -76,6 +76,7 @@ __all__ = [
     "Stage",
     "StaleBase",
     "TransitionView",
+    "guard_db_path",
 ]
 
 ACTORS: Final = frozenset({"worker", "owner", "system"})
@@ -224,6 +225,27 @@ def _check_job_id(job_id: object) -> str:
     return job_id
 
 
+_EVENT_KEYS_WITH_REASON: Final = {"idem", "request", "lastc", "intent", "rsn"}
+
+
+def _is_job_event(entry: AuditEntry) -> bool:
+    """A transition event (not a marker): ``job.created`` or ``job.transition.<state>``."""
+    return entry.action == "job.created" or (
+        entry.action.startswith("job.transition.") and entry.action != "job.transition.aborted"
+    )
+
+
+def _check_marker(entry: AuditEntry, key: str, outcome: str) -> None:
+    """Shape of ``job.store.committed`` / ``job.transition.aborted``: system actor, exact hashes."""
+    if (
+        set(entry.object_hashes) != {key}
+        or entry.actor != "system"
+        or entry.outcome != outcome
+        or entry.job_id is None
+    ):
+        raise JobStoreCorruptError("a marker event is malformed")
+
+
 def _action_for(n: int, to_state: JobState) -> str:
     return "job.created" if n == 1 else "job.transition." + to_state.value.lower()
 
@@ -257,6 +279,62 @@ _ROW_COLUMNS: Final = (
 )
 
 
+class _DeadConnection:
+    """Stands in for a discarded connection: every use fails with a clear error."""
+
+    in_transaction = False
+
+    def execute(self, *args: object, **kwargs: object) -> sqlite3.Cursor:
+        raise JobStoreError("this store was closed after a failed commit: reopen and reconcile")
+
+    def close(self) -> None:
+        return None
+
+
+def guard_db_path(workspace: Path | str, db_path: Path | str) -> Path:
+    """Return a database path proven to lie inside ``workspace`` (never created or followed).
+
+    Rejects a workspace that is missing or a symbolic link, ``..`` components, a path outside the
+    workspace, a symbolic link at any component (including the database file and its WAL/SHM
+    sidecars), a non-regular or hard-linked existing file, and a missing parent directory.
+    """
+    ws = Path(workspace)
+    if ws.is_symlink() or not ws.is_dir():
+        raise JobStoreError("workspace must be an existing directory and not a symbolic link")
+    root = ws.resolve(strict=True)
+    candidate = Path(db_path)
+    if ".." in candidate.parts:
+        raise JobStoreError("database path must not contain '..'")
+    joined = candidate if candidate.is_absolute() else Path(os.path.abspath(ws)) / candidate
+    relative: Path | None = None
+    for base in (Path(os.path.abspath(ws)), root):
+        try:
+            relative = joined.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if relative is None or not relative.parts:
+        raise JobStoreError("database path must be inside the workspace")
+    current = root
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise JobStoreError("database path must not pass through a symbolic link")
+        if not current.is_dir():
+            raise JobStoreError("database directory does not exist")
+    final = current / relative.parts[-1]
+    for path in (final, final.with_name(final.name + "-wal"), final.with_name(final.name + "-shm")):
+        if path.is_symlink():
+            raise JobStoreError("database path must not be a symbolic link")
+    if final.exists():
+        info = final.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise JobStoreError("database path is not a regular file")
+        if info.st_nlink > 1:
+            raise JobStoreError("database path must not be a hard link")
+    return final
+
+
 class JobStore:
     """One handle on the job database plus its audit log. Not thread-safe."""
 
@@ -265,11 +343,12 @@ class JobStore:
         db_path: Path | str,
         audit: AuditLog,
         *,
+        workspace: Path | str,
         clock: Callable[[], datetime] | None = None,
         fault_hook: Callable[[str], None] | None = None,
         migrations: tuple[Migration, ...] = MIGRATIONS,
     ) -> None:
-        self._path = Path(db_path)
+        self._path = guard_db_path(workspace, db_path)
         self._audit = audit
         self._clock = clock or (lambda: datetime.now(UTC))
         self._fault_hook = fault_hook
@@ -280,13 +359,9 @@ class JobStore:
 
     @staticmethod
     def _open(path: Path) -> sqlite3.Connection:
-        if not path.parent.is_dir():
-            raise JobStoreError("database directory does not exist")
-        if path.is_symlink():
-            raise JobStoreError("database path must not be a symbolic link")
-        if path.exists() and not path.is_file():
-            raise JobStoreError("database path is not a regular file")
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)  # created private (0600) where honoured
+        # `path` was validated by guard_db_path; O_NOFOLLOW closes the check-then-open window.
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)  # created private (0600) where honoured
         try:
             if os.name != "nt" and stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
                 os.fchmod(fd, 0o600)
@@ -314,10 +389,31 @@ class JobStore:
         try:
             yield
         except BaseException:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
+            try:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                self._discard_connection()
             raise
-        self._conn.execute("COMMIT")
+        try:
+            self._conn.execute("COMMIT")
+        except sqlite3.Error as exc:
+            # The outcome of a failed COMMIT is uncertain, so this handle is never reused. A new
+            # JobStore on the same files decides what happened by reconciling against the audit log.
+            self._discard_connection()
+            raise JobStoreError(
+                "commit failed; this store is closed: reopen and reconcile"
+            ) from exc
+
+    def _discard_connection(self) -> None:
+        """Roll back if possible, close, and make every later use of this handle fail."""
+        conn = self._conn
+        self._conn = _DeadConnection()  # type: ignore[assignment]
+        with suppress(sqlite3.Error):
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        with suppress(sqlite3.Error):
+            conn.close()
 
     def _fault(self, point: str) -> None:
         if self._fault_hook is not None:
@@ -554,6 +650,7 @@ class JobStore:
             n = 1
         else:
             before, count = self._load(job_id)
+            self._validate_job(job_id)  # never build on a history that does not hold together
             record = transition(before, target, None if reason is None else reason.value, idem)
             self._check_reason_shape(before.state, target, reason)
             from_state = before.state.value
@@ -770,7 +867,94 @@ class JobStore:
                 ).rowcount
         return ReconcileResult(aborted=aborted, confirmed=confirmed, pending_removed=removed)
 
+    # ------------------------------------------------------------------ history validation
+
+    def _validate_all_jobs(self, rows: list[_Row]) -> None:
+        """Every job's persisted state must equal the replay of its committed transitions."""
+        by_job: dict[str, list[_Row]] = {}
+        for r in rows:
+            by_job.setdefault(r.job_id, []).append(r)
+        job_ids = {str(r[0]) for r in self._conn.execute("SELECT job_id FROM jobs").fetchall()}
+        checkpoint_jobs = {
+            str(r[0]) for r in self._conn.execute("SELECT job_id FROM checkpoints").fetchall()
+        }
+        if set(by_job) != job_ids or not checkpoint_jobs <= job_ids:
+            raise JobStoreCorruptError("jobs, transitions or checkpoints do not match")
+        for job_id, job_rows in by_job.items():
+            self._validate_rows(job_id, job_rows)
+
+    def _validate_job(self, job_id: str) -> None:
+        found = self._conn.execute(
+            f"SELECT {_ROW_COLUMNS} FROM job_transitions WHERE job_id = ?",  # noqa: S608
+            (job_id,),
+        ).fetchall()
+        self._validate_rows(job_id, [_Row(*r) for r in found])
+
+    def _validate_rows(self, job_id: str, rows: list[_Row]) -> None:
+        """Replay ``rows`` through the T-003 state machine and compare with the jobs table."""
+        if not rows:
+            raise JobStoreCorruptError("a job has no transition history")
+        rows = sorted(rows, key=lambda r: r.n)
+        record: JobRecord | None = None
+        expected_checkpoints: list[tuple[int, str]] = []
+        try:
+            for index, r in enumerate(rows):
+                to = JobState(r.to_state)
+                reason = None if r.reason is None else JobReason(r.reason)
+                if r.n != index + 1:
+                    raise JobStoreCorruptError("transition numbers are not continuous")
+                if record is None:
+                    if r.from_state is not None or to is not S.CREATED or reason is not None:
+                        raise JobStoreCorruptError("a job does not start with its creation")
+                    record = JobRecord(state=S.CREATED, last_key=r.idem)
+                else:
+                    if r.from_state != record.state.value:
+                        raise JobStoreCorruptError("a transition does not follow the previous one")
+                    before = record
+                    record = transition(
+                        before, to, None if reason is None else reason.value, r.idem
+                    )
+                    if record.last_key != r.idem:  # a replay can never be a distinct history row
+                        raise JobStoreCorruptError("a transition repeats the previous request")
+                    self._check_reason_shape(before.state, to, reason)
+                    stage = _CHECKPOINT_BY_PAIR.get((before.state, to))
+                    if stage is not None:
+                        expected_checkpoints.append((r.n, stage))
+                if r.request != _request(job_id, to, reason, r.actor):
+                    raise JobStoreCorruptError("a transition's request hash does not match")
+        except (ValueError, StateMachineError, JobStoreError) as exc:
+            if isinstance(exc, JobStoreCorruptError):
+                raise
+            raise JobStoreCorruptError("a job's transition history is invalid") from exc
+        assert record is not None  # noqa: S101 - rows is non-empty
+        job = self._conn.execute(
+            "SELECT state, retries, failed_from, last_reason, last_idem, n FROM jobs"
+            " WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        expected = (
+            record.state.value,
+            record.retries,
+            None if record.failed_from is None else record.failed_from.value,
+            record.reason,
+            record.last_key,
+            len(rows),
+        )
+        if job is None or tuple(job) != expected:
+            raise JobStoreCorruptError("a job row does not match its transition history")
+        stored = [
+            (int(c[0]), str(c[1]))
+            for c in self._conn.execute(
+                "SELECT transition_n, stage FROM checkpoints WHERE job_id = ?"
+                " ORDER BY transition_n",
+                (job_id,),
+            ).fetchall()
+        ]
+        if stored != expected_checkpoints:
+            raise JobStoreCorruptError("checkpoints do not match the transition history")
+
     def _reconcile_plan(self, snapshot: AuditSnapshot, rows: list[_Row]) -> _Plan:
+        self._validate_all_jobs(rows)
         by_seq = {e.seq: e for e in snapshot.entries}
         by_hash = {e.entry_hash: e for e in snapshot.entries}
         row_hashes = {r.audit_entry_hash for r in rows}
@@ -797,49 +981,68 @@ class JobStore:
 
         events: list[AuditEntry] = []
         confirmations: dict[str, AuditEntry] = {}
-        aborted: set[str] = set()
+        aborted: dict[str, AuditEntry] = {}
         referenced: set[str] = set()  # hashes named as `lastc` by any job-store event
         for e in snapshot.entries:
             if not e.action.startswith("job."):
                 continue
             hashes = e.object_hashes
             if e.action == "job.store.committed":
-                target = hashes.get("committed_entry")
-                if target is None or target in confirmations:
+                _check_marker(e, "committed_entry", "ok")
+                target = hashes["committed_entry"]
+                if target in confirmations:
                     raise JobStoreCorruptError("invalid or duplicate commit confirmation")
                 confirmations[target] = e
             elif e.action == "job.transition.aborted":
-                target = hashes.get("aborted_entry")
-                if target is None or target in aborted:
+                _check_marker(e, "aborted_entry", "failed")
+                target = hashes["aborted_entry"]
+                if target in aborted:
                     raise JobStoreCorruptError("invalid or duplicate aborted marker")
-                aborted.add(target)
+                aborted[target] = e
             elif e.action == "job.store.anchor":
                 lastc = hashes.get("lastc")
                 headchk = hashes.get("headchk")
+                preceding = GENESIS_HASH if e.seq == 0 else by_seq[e.seq - 1].entry_hash
                 if (
-                    lastc is None
-                    or headchk is None
+                    set(hashes) != {"lastc", "headchk", "akind"}
+                    or lastc is None
+                    or e.actor != "system"
+                    or e.outcome != "ok"
+                    or e.job_id is not None
                     or hashes.get("akind") not in (_kind_hash("start"), _kind_hash("stop"))
-                    or (headchk != GENESIS_HASH and headchk not in by_hash)
+                    or headchk != preceding
                 ):
                     raise JobStoreCorruptError("invalid anchor")
                 if lastc != GENESIS_HASH and lastc not in row_hashes:
                     raise DatabaseBehindAudit("an anchor references a commit this database lacks")
                 referenced.add(lastc)
-            elif e.action == "job.created" or e.action.startswith("job.transition."):
-                if not {"idem", "request", "lastc", "intent"} <= set(hashes):
+            elif _is_job_event(e):
+                keys = set(hashes)
+                if (
+                    keys not in ({"idem", "request", "lastc", "intent"}, _EVENT_KEYS_WITH_REASON)
+                    or e.actor not in ACTORS
+                    or e.outcome != "ok"
+                    or e.job_id is None
+                ):
                     raise JobStoreCorruptError("invalid job event")
                 events.append(e)
                 referenced.add(hashes["lastc"])
             else:
                 raise JobStoreCorruptError("unknown job event")
 
+        # A confirmation or aborted marker must name a real transition event of the same job.
+        for markers in (confirmations, aborted):
+            for target, marker in markers.items():
+                named = by_hash.get(target)
+                if named is None or not _is_job_event(named) or named.job_id != marker.job_id:
+                    raise JobStoreCorruptError("a marker references the wrong event")
+
         # Step 2: nothing the audit log proves may be missing from the database.
         for target in confirmations:
             if target not in row_hashes:
                 raise DatabaseBehindAudit("a confirmed commit is missing from the database")
         for target in aborted:
-            if target in row_hashes or target not in by_hash:
+            if target in row_hashes or target in confirmations or target not in by_hash:
                 raise JobStoreCorruptError(
                     "an aborted marker references a committed or unknown event"
                 )
