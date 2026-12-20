@@ -246,6 +246,32 @@ def _check_marker(entry: AuditEntry, key: str, outcome: str) -> None:
         raise JobStoreCorruptError("a marker event is malformed")
 
 
+def _check_row_against_audit(r: _Row, by_seq: dict[int, AuditEntry]) -> None:
+    """A committed row is trusted only if the audit log holds the exact event that authorised it.
+
+    The audit chain is the trust anchor: the event must exist at ``audit_seq`` with the row's hash,
+    action, actor, job, outcome and the row's idempotency, request, base and intent hashes.
+    """
+    event = by_seq.get(r.audit_seq)
+    if event is None or event.entry_hash != r.audit_entry_hash:
+        raise JobStoreCorruptError("a committed row has no matching audit event")
+    try:
+        action = _action_for(r.n, JobState(r.to_state))
+        expected = {"idem": r.idem, "request": r.request, "lastc": r.base, "intent": r.intent}
+        if r.reason is not None:
+            expected["rsn"] = _reason_hash(JobReason(r.reason))
+    except ValueError as exc:
+        raise JobStoreCorruptError("a committed row is invalid") from exc
+    if (
+        event.action != action
+        or event.actor != r.actor
+        or event.job_id != r.job_id
+        or event.outcome != "ok"
+        or dict(event.object_hashes) != expected
+    ):
+        raise JobStoreCorruptError("a committed row does not match its audit event")
+
+
 def _action_for(n: int, to_state: JobState) -> str:
     return "job.created" if n == 1 else "job.transition." + to_state.value.lower()
 
@@ -353,17 +379,35 @@ class JobStore:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._fault_hook = fault_hook
         self._conn = self._open(self._path)
+        self._verify_opened(workspace, db_path)
         apply_migrations(self._conn, migrations, now=_timestamp(self._clock()))
 
     # ------------------------------------------------------------------ connection
 
-    @staticmethod
-    def _open(path: Path) -> sqlite3.Connection:
-        # `path` was validated by guard_db_path; O_NOFOLLOW closes the check-then-open window.
+    def _verify_opened(self, workspace: Path | str, db_path: Path | str) -> None:
+        """Re-check the path after SQLite opened it by name (narrows the check-then-open race).
+
+        The file SQLite holds must be the file the guard approved, and the guard must still pass.
+        """
+        try:
+            current = guard_db_path(workspace, db_path)
+            approved = self._identity
+            now = os.stat(current)
+            if current != self._path or (now.st_dev, now.st_ino) != approved:
+                raise JobStoreError("database path changed while it was being opened")
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _open(self, path: Path) -> sqlite3.Connection:
+        # `path` was validated by guard_db_path. O_NOFOLLOW protects the final component only;
+        # parent components are re-verified after the connection opens (see _verify_opened).
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, flags, 0o600)  # created private (0600) where honoured
         try:
-            if os.name != "nt" and stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+            info = os.fstat(fd)
+            self._identity = (info.st_dev, info.st_ino)
+            if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
                 os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
@@ -888,7 +932,13 @@ class JobStore:
             f"SELECT {_ROW_COLUMNS} FROM job_transitions WHERE job_id = ?",  # noqa: S608
             (job_id,),
         ).fetchall()
-        self._validate_rows(job_id, [_Row(*r) for r in found])
+        job_rows = [_Row(*r) for r in found]
+        self._validate_rows(job_id, job_rows)
+        # Self-consistency is not enough: every row must be backed by its genuine audit event
+        # before the state is trusted (lock order: SQLite write lock held, then audit read lock).
+        by_seq = {e.seq: e for e in self._audit.iter_entries().entries}
+        for r in job_rows:
+            _check_row_against_audit(r, by_seq)
 
     def _validate_rows(self, job_id: str, rows: list[_Row]) -> None:
         """Replay ``rows`` through the T-003 state machine and compare with the jobs table."""
@@ -962,20 +1012,8 @@ class JobStore:
         # Step 1: every committed row matches its audit event exactly, and bases chain.
         previous = GENESIS_HASH
         for r in rows:
-            event = by_seq.get(r.audit_seq)
-            if event is None or event.entry_hash != r.audit_entry_hash:
-                raise JobStoreCorruptError("a committed row has no matching audit event")
-            expected = {"idem": r.idem, "request": r.request, "lastc": r.base, "intent": r.intent}
-            if r.reason is not None:
-                expected["rsn"] = _reason_hash(JobReason(r.reason))
-            if (
-                event.action != _action_for(r.n, JobState(r.to_state))
-                or event.actor != r.actor
-                or event.job_id != r.job_id
-                or event.outcome != "ok"
-                or dict(event.object_hashes) != expected
-                or r.base != previous
-            ):
+            _check_row_against_audit(r, by_seq)
+            if r.base != previous:
                 raise JobStoreCorruptError("a committed row does not match its audit event")
             previous = r.audit_entry_hash
 

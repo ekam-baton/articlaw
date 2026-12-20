@@ -204,3 +204,25 @@ def test_failed_body_rolls_back_and_the_store_stays_usable(tmp_path: Path) -> No
         store.append_anchor("middle")  # raised inside a transaction-free check
     assert store.create_job(key="k2", actor="owner").transitions == 1
     assert not store._conn.in_transaction
+
+
+@posix_only
+def test_path_swapped_while_opening_is_detected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parent-directory check-then-open race: if the file SQLite opens is not the one the
+    guard approved, the store refuses and closes the connection."""
+    ws = new_workspace(tmp_path)
+    (ws / "data").mkdir()
+    real_connect = sqlite3.connect
+
+    def swapping_connect(path: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        target = Path(str(path))
+        replacement = target.with_name("replacement.db")
+        replacement.write_bytes(b"")
+        os.replace(replacement, target)  # a different inode now sits at the approved path
+        return real_connect(path, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr("core.job_store.sqlite3.connect", swapping_connect)
+    with pytest.raises(JobStoreError, match="changed while"):
+        open_store(ws, ws / "data" / "jobs.db")

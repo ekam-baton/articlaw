@@ -371,3 +371,101 @@ def test_malformed_transition_event_is_refused(tmp_path: Path) -> None:
     hashes = {"idem": H, "request": H, "lastc": store.head(), "intent": H}
     raw_event(audit, "job.transition.ingested", hashes, actor="stranger", job_id=a)
     check_fails_closed(store, audit)
+
+
+# ------------------------------------------- correctly hashed forgery (second R3 review)
+
+
+def forge_approval(
+    tmp_path: Path, job_id: str, store: JobStore, audit: AuditLog, variant: str
+) -> None:
+    """Insert a state-machine-valid APPROVED row with the REAL request hash and make the jobs
+    row agree with it. No approval audit event is appended."""
+    from core.job_store import _idem, _request
+
+    idem = _idem(job_id, "forged-approval")
+    request = _request(job_id, S.APPROVED, None, "system")  # the actual project hashing function
+    entries = audit.iter_entries().entries
+    if variant == "beyond-the-log":
+        seq, entry_hash = entries[-1].seq + 1000, secrets.token_hex(32)
+    else:  # point at a genuine but unrelated event (the last commit confirmation)
+        seq, entry_hash = entries[-1].seq, entries[-1].entry_hash
+    tamper(
+        tmp_path,
+        "INSERT INTO job_transitions (job_id, n, from_state, to_state, reason, actor, idem,"
+        " request, base, intent, audit_seq, audit_entry_hash, conf_state, committed_at)"
+        f" VALUES ('{job_id}', 6, 'NEEDS_REVIEW', 'APPROVED', NULL, 'system', '{idem}',"
+        f" '{request}', '{store.head()}', '{secrets.token_hex(32)}', {seq}, '{entry_hash}', 1,"
+        " '2026-01-01T00:00:00Z')",
+        f"UPDATE jobs SET state = 'APPROVED', n = 6, last_idem = '{idem}', failed_from = NULL,"
+        f" last_reason = NULL WHERE job_id = '{job_id}'",
+    )
+
+
+def table_snapshot(tmp_path: Path) -> list[tuple[object, ...]]:
+    with sqlite3.connect(tmp_path / "jobs.db") as conn:
+        rows: list[tuple[object, ...]] = []
+        for table in ("jobs", "job_transitions", "checkpoints", "pending_ops"):
+            rows += [(table, *r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2")]
+        return rows
+
+
+@pytest.mark.parametrize("variant", ["beyond-the-log", "unrelated-genuine-event"])
+def test_correctly_hashed_forged_approval_is_rejected(tmp_path: Path, variant: str) -> None:
+    store, audit, job_id = build(tmp_path)
+    forge_approval(tmp_path, job_id, store, audit, variant)
+    # The forgery is internally perfect: the T-003 replay and the jobs row both accept it.
+    store._validate_rows(
+        job_id,
+        [r for r in store._all_rows() if r.job_id == job_id],
+    )
+    assert store.get_job(job_id).state is S.APPROVED
+    audit_before, db_before = count(audit), table_snapshot(tmp_path)
+
+    with pytest.raises(JobStoreCorruptError):
+        store.reconcile()
+    with pytest.raises(JobStoreCorruptError):
+        run_pipeline(store, job_id)  # would otherwise export
+    with pytest.raises(JobStoreCorruptError):
+        store.cancel_job(job_id, key="c1", reason=JobReason.CANCELLED_BY_OWNER, actor="owner")
+
+    assert count(audit) == audit_before  # no audit event from any rejected operation
+    assert table_snapshot(tmp_path) == db_before  # no export transition, nothing else changed
+    assert all(t.to_state is not S.EXPORTED for t in store.transitions(job_id))
+
+
+def test_forged_approval_is_rejected_after_reopening(tmp_path: Path) -> None:
+    store, audit, job_id = build(tmp_path)
+    forge_approval(tmp_path, job_id, store, audit, "beyond-the-log")
+    store.close()
+    reopened, audit = make_store(tmp_path)
+    with pytest.raises(JobStoreCorruptError):
+        run_pipeline(reopened, job_id)
+
+
+def test_legitimate_writers_retries_and_simulated_approval_still_work(tmp_path: Path) -> None:
+    store, audit = make_store(tmp_path)
+    job = store.create_job(key="k1", actor="owner")
+    store.fail_job(job.job_id, JobReason.STAGE_ERROR, key="f1", actor="worker")
+    store.retry_job(job.job_id, key="r1", actor="worker")
+    assert run_pipeline(store, job.job_id).state is S.NEEDS_REVIEW
+    approve(tmp_path / "jobs.db", audit, job.job_id)  # test-only, independent hashing
+    assert run_pipeline(store, job.job_id).state is S.EXPORTED
+    assert store.reconcile().aborted == 0
+    store.close()
+    reopened, _ = make_store(tmp_path)  # reopening and reconciling after the fact
+    assert reopened.get_job(job.job_id).state is S.EXPORTED
+    assert reopened.reconcile().aborted == 0
+
+
+def test_writer_after_crash_and_reconcile_still_validates(tmp_path: Path) -> None:
+    store, _ = make_store(tmp_path, fault_hook=crash_at("after_commit"))
+    job_id = None
+    with pytest.raises(SimulatedCrash):
+        store.create_job(key="k1", actor="owner")
+    store.close()
+    reopened, audit = make_store(tmp_path)
+    reopened.reconcile()
+    job_id = audit.iter_entries().entries[0].job_id
+    assert job_id is not None
+    assert run_pipeline(reopened, job_id).state is S.NEEDS_REVIEW
