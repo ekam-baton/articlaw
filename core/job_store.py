@@ -1,0 +1,872 @@
+"""SQLite job store with an audit-first, crash-consistent writer (T-006A). R3 tier.
+
+Design record: docs/design/T-006-job-store-design.md (sections 4 to 8). This module has no worker,
+no lock, no thread and no clock of its own: the clock and fault hooks are injected, and worker
+exclusion (T-006B) is outside the database.
+
+The problem it solves
+---------------------
+The job database and the audit log (core/audit.py) are two files with no shared transaction
+(D-018). Every state change is therefore written audit-first in three phases:
+
+1. ``BEGIN IMMEDIATE``: insert a ``pending_ops`` row (random ``intent``, current head as ``base``).
+2. ``BEGIN IMMEDIATE``: re-read the head (if it moved, delete the pending row and retry), look up
+   the idempotency key, run the T-003 state machine, append the audit event, write the rows,
+   delete the pending row, ``COMMIT``.
+3. ``BEGIN IMMEDIATE``: append ``job.store.committed`` (once) and set ``conf_state = 1``.
+
+A crash between the audit append and the commit leaves an ``ok`` audit event with no row.
+``reconcile`` marks such an event aborted ONLY with positive evidence that it never committed,
+and otherwise fails closed with ``DatabaseBehindAudit`` (for example after a restore of an older
+database). Lock order everywhere: the SQLite write lock first, the audit lock second.
+
+Privacy: raw idempotency keys are never stored, audited or logged (only domain-separated SHA-256
+values); reasons are a closed enumeration (the audit carries only a hash of the code); there is no
+free text. Error messages never echo keys, reasons or content.
+
+Approval: there is NO production path to APPROVED. ``advance_stage`` takes a worker stage, and the
+stage table has no entry for APPROVED. Real authenticated approval belongs to the review
+interface task (T-014); tests approve through ``tests/support/simulated_human.py``.
+
+Known limitations: actors are unauthenticated labels; one ``JobStore`` instance is not
+thread-safe (use one per thread or process); every audit append verifies the whole chain (O(size),
+by design of core/audit.py).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import secrets
+import sqlite3
+import stat
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import Enum
+from pathlib import Path
+from typing import Final
+
+from core.audit import GENESIS_HASH, AuditEntry, AuditLog, AuditSnapshot
+from core.migrations import MIGRATIONS, Migration, apply_migrations
+from core.state_machine import (
+    IdempotencyConflict,
+    IllegalTransition,
+    JobRecord,
+    JobState,
+    StateMachineError,
+    retry_target,
+    transition,
+)
+
+__all__ = [
+    "ACTORS",
+    "DatabaseBehindAudit",
+    "IdempotencyConflict",
+    "InvalidJobRequest",
+    "JobNotFound",
+    "JobReason",
+    "JobStore",
+    "JobStoreCorruptError",
+    "JobStoreError",
+    "JobView",
+    "ReconcileResult",
+    "Stage",
+    "StaleBase",
+    "TransitionView",
+]
+
+ACTORS: Final = frozenset({"worker", "owner", "system"})
+MAX_ATTEMPTS: Final = 8
+_KEY_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}", re.ASCII)
+_JOB_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,63}", re.ASCII)
+_HASH_RE: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_HOOK_POINTS: Final = frozenset(
+    {
+        "after_phase1",
+        "after_audit_append",
+        "before_commit",
+        "after_commit",
+        "after_confirm_append",
+    }
+)
+
+
+class JobStoreError(Exception):
+    """Base class for job store errors. Messages never echo keys, reasons or content."""
+
+
+class InvalidJobRequest(JobStoreError, ValueError):
+    """Malformed job id, key, actor, reason or stage."""
+
+
+class JobNotFound(JobStoreError):
+    """No such job."""
+
+
+class StaleBase(JobStoreError):
+    """Another writer committed between phase 1 and phase 2. Retryable."""
+
+
+class JobStoreCorruptError(JobStoreError):
+    """A row, an audit event or their relationship is invalid. Fatal; nothing is repaired."""
+
+
+class DatabaseBehindAudit(JobStoreCorruptError):
+    """The audit log proves commits that this database does not hold (for example a restore of an
+    older database). Fatal: the operator runbook in the design record applies."""
+
+
+class Stage(Enum):
+    INGEST = "ingest"
+    EXTRACT = "extract"
+    VERIFY = "verify"
+    REVIEW_READY = "review_ready"
+    EXPORT = "export"
+
+
+S = JobState
+# A worker stage is a transition pair. There is deliberately no stage that produces APPROVED.
+_STAGE_PAIRS: Final = {
+    Stage.INGEST: (S.CREATED, S.INGESTED),
+    Stage.EXTRACT: (S.INGESTED, S.EXTRACTED),
+    Stage.VERIFY: (S.EXTRACTED, S.VERIFIED),
+    Stage.REVIEW_READY: (S.VERIFIED, S.NEEDS_REVIEW),
+    Stage.EXPORT: (S.APPROVED, S.EXPORTED),
+}
+_CHECKPOINT_BY_PAIR: Final = {pair: stage.value for stage, pair in _STAGE_PAIRS.items()}
+
+
+class JobReason(Enum):
+    STAGE_ERROR = "stage_error"
+    WORKER_INTERRUPTED = "worker_interrupted"
+    RETRY_REQUESTED = "retry_requested"
+    CANCELLED_BY_OWNER = "cancelled_by_owner"
+    CANCELLED_BY_SYSTEM = "cancelled_by_system"
+
+
+@dataclass(frozen=True, slots=True)
+class JobView:
+    job_id: str
+    state: JobState
+    retries: int
+    transitions: int  # number of committed transitions (the next one is transitions + 1)
+
+
+@dataclass(frozen=True, slots=True)
+class TransitionView:
+    n: int
+    from_state: JobState | None
+    to_state: JobState
+    reason: JobReason | None
+    actor: str
+    confirmed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcileResult:
+    aborted: int  # unmatched events marked aborted (with positive evidence)
+    confirmed: int  # rows whose commit confirmation was completed
+    pending_removed: int
+
+
+# ------------------------------------------------------------------ hashing (domain separated)
+
+
+def _digest(domain: str, *parts: str) -> str:
+    data = ("articlaw-" + domain + "-v1\n" + "\n".join(parts)).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _idem(job_id: str, raw_key: str) -> str:
+    return _digest("idem", job_id, raw_key)
+
+
+def _request(job_id: str, target: JobState, reason: JobReason | None, actor: str) -> str:
+    return _digest("req", job_id, target.value, reason.value if reason else "", actor)
+
+
+def _reason_hash(reason: JobReason) -> str:
+    return _digest("rsn", reason.value)
+
+
+def _job_id_for_create(raw_key: str) -> str:
+    return "j" + _digest("jobid", raw_key)[:31]
+
+
+def _kind_hash(kind: str) -> str:
+    return _digest("akind", kind)
+
+
+def _timestamp(moment: datetime) -> str:
+    if moment.tzinfo is None:
+        raise InvalidJobRequest("clock must return an aware datetime")
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _check_key(raw_key: object) -> str:
+    if not isinstance(raw_key, str) or _KEY_RE.fullmatch(raw_key) is None:
+        raise InvalidJobRequest("idempotency key must be 1 to 128 characters of [A-Za-z0-9._:-]")
+    return raw_key
+
+
+def _check_actor(actor: object) -> str:
+    if not isinstance(actor, str) or actor not in ACTORS:
+        raise InvalidJobRequest("actor must be worker, owner or system")
+    return actor
+
+
+def _check_job_id(job_id: object) -> str:
+    if not isinstance(job_id, str) or _JOB_ID_RE.fullmatch(job_id) is None:
+        raise InvalidJobRequest("invalid job id")
+    return job_id
+
+
+def _action_for(n: int, to_state: JobState) -> str:
+    return "job.created" if n == 1 else "job.transition." + to_state.value.lower()
+
+
+@dataclass(frozen=True, slots=True)
+class _Row:
+    job_id: str
+    n: int
+    from_state: str | None
+    to_state: str
+    reason: str | None
+    actor: str
+    idem: str
+    request: str
+    base: str
+    intent: str
+    audit_seq: int
+    audit_entry_hash: str
+    conf_state: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Plan:
+    unmatched: tuple[AuditEntry, ...]
+    resolved_intents: tuple[str, ...]
+
+
+_ROW_COLUMNS: Final = (
+    "job_id, n, from_state, to_state, reason, actor, idem, request, base, intent,"
+    " audit_seq, audit_entry_hash, conf_state"
+)
+
+
+class JobStore:
+    """One handle on the job database plus its audit log. Not thread-safe."""
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        audit: AuditLog,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        fault_hook: Callable[[str], None] | None = None,
+        migrations: tuple[Migration, ...] = MIGRATIONS,
+    ) -> None:
+        self._path = Path(db_path)
+        self._audit = audit
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._fault_hook = fault_hook
+        self._conn = self._open(self._path)
+        apply_migrations(self._conn, migrations, now=_timestamp(self._clock()))
+
+    # ------------------------------------------------------------------ connection
+
+    @staticmethod
+    def _open(path: Path) -> sqlite3.Connection:
+        if not path.parent.is_dir():
+            raise JobStoreError("database directory does not exist")
+        if path.is_symlink():
+            raise JobStoreError("database path must not be a symbolic link")
+        if path.exists() and not path.is_file():
+            raise JobStoreError("database path is not a regular file")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)  # created private (0600) where honoured
+        try:
+            if os.name != "nt" and stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> JobStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    @contextmanager
+    def _txn(self) -> Iterator[None]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    def _fault(self, point: str) -> None:
+        if self._fault_hook is not None:
+            if point not in _HOOK_POINTS:
+                raise AssertionError("unknown fault point")  # noqa: S101
+            self._fault_hook(point)
+
+    def _now(self) -> str:
+        return _timestamp(self._clock())
+
+    def _maintenance_check(self) -> None:
+        """Step 2 of the writer order. Empty in T-006A; T-006B fills it (maintenance mode)."""
+
+    # ------------------------------------------------------------------ reads
+
+    def head(self) -> str:
+        row = self._conn.execute(
+            "SELECT audit_entry_hash FROM job_transitions ORDER BY audit_seq DESC LIMIT 1"
+        ).fetchone()
+        return GENESIS_HASH if row is None else str(row[0])
+
+    def get_job(self, job_id: str) -> JobView:
+        _check_job_id(job_id)
+        record, n = self._load(job_id)
+        return JobView(job_id, record.state, record.retries, n)
+
+    def _load(self, job_id: str) -> tuple[JobRecord, int]:
+        row = self._conn.execute(
+            "SELECT state, retries, failed_from, last_reason, last_idem, n FROM jobs"
+            " WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise JobNotFound("no such job")
+        try:
+            record = JobRecord(
+                state=JobState(row[0]),
+                retries=row[1],
+                failed_from=None if row[2] is None else JobState(row[2]),
+                reason=row[3],
+                last_key=row[4],
+            )
+        except (ValueError, StateMachineError) as exc:
+            raise JobStoreCorruptError("a job row is invalid") from exc
+        return record, int(row[5])
+
+    def transitions(self, job_id: str) -> tuple[TransitionView, ...]:
+        _check_job_id(job_id)
+        rows = self._conn.execute(
+            "SELECT n, from_state, to_state, reason, actor, conf_state FROM job_transitions"
+            " WHERE job_id = ? ORDER BY n",
+            (job_id,),
+        ).fetchall()
+        try:
+            return tuple(
+                TransitionView(
+                    n=r[0],
+                    from_state=None if r[1] is None else JobState(r[1]),
+                    to_state=JobState(r[2]),
+                    reason=None if r[3] is None else JobReason(r[3]),
+                    actor=r[4],
+                    confirmed=bool(r[5]),
+                )
+                for r in rows
+            )
+        except ValueError as exc:
+            raise JobStoreCorruptError("a transition row is invalid") from exc
+
+    def checkpoints(self, job_id: str) -> tuple[tuple[int, str], ...]:
+        _check_job_id(job_id)
+        rows = self._conn.execute(
+            "SELECT transition_n, stage FROM checkpoints WHERE job_id = ? ORDER BY transition_n",
+            (job_id,),
+        ).fetchall()
+        return tuple((int(r[0]), str(r[1])) for r in rows)
+
+    def _all_rows(self) -> list[_Row]:
+        rows = self._conn.execute(
+            f"SELECT {_ROW_COLUMNS} FROM job_transitions ORDER BY audit_seq"  # noqa: S608
+        ).fetchall()
+        return [_Row(*r) for r in rows]
+
+    # ------------------------------------------------------------------ public writers
+
+    def create_job(self, *, key: str, actor: str) -> JobView:
+        """Create a job. The job id derives from the key, so replaying the key returns the job."""
+        raw = _check_key(key)
+        return self._write(_job_id_for_create(raw), raw, None, None, _check_actor(actor))
+
+    def advance_stage(self, job_id: str, stage: Stage, *, key: str, actor: str) -> JobView:
+        """Run one worker stage. There is no stage that approves."""
+        if not isinstance(stage, Stage):
+            raise InvalidJobRequest("stage must be a Stage")
+        return self._write(
+            _check_job_id(job_id),
+            _check_key(key),
+            _STAGE_PAIRS[stage][1],
+            None,
+            _check_actor(actor),
+        )
+
+    def fail_job(self, job_id: str, reason: JobReason, *, key: str, actor: str) -> JobView:
+        """Move a job to FAILED with ``stage_error`` or ``worker_interrupted``."""
+        if reason not in (JobReason.STAGE_ERROR, JobReason.WORKER_INTERRUPTED):
+            raise InvalidJobRequest("not a failure reason")
+        return self._write(
+            _check_job_id(job_id), _check_key(key), S.FAILED, reason, _check_actor(actor)
+        )
+
+    def retry_job(self, job_id: str, *, key: str, actor: str) -> JobView:
+        """Leave FAILED for the state that failed (T-003 rules and retry budget apply)."""
+        _check_job_id(job_id)
+        record, _ = self._load(job_id)
+        if record.state is not S.FAILED or record.failed_from is None:
+            raise IllegalTransition("not a legal transition")
+        return self._write(
+            job_id,
+            _check_key(key),
+            retry_target(record.failed_from),
+            JobReason.RETRY_REQUESTED,
+            _check_actor(actor),
+        )
+
+    def cancel_job(self, job_id: str, *, key: str, reason: JobReason, actor: str) -> JobView:
+        """Cancel a job (T-003 legality). Allowed pairs: owner/cancelled_by_owner and
+        system or worker/cancelled_by_system."""
+        _check_actor(actor)
+        if (reason, actor) not in {
+            (JobReason.CANCELLED_BY_OWNER, "owner"),
+            (JobReason.CANCELLED_BY_SYSTEM, "system"),
+            (JobReason.CANCELLED_BY_SYSTEM, "worker"),
+        }:
+            raise InvalidJobRequest("reason and actor do not match a cancellation")
+        return self._write(_check_job_id(job_id), _check_key(key), S.CANCELLED, reason, actor)
+
+    # ------------------------------------------------------------------ the writer
+
+    def _write(
+        self,
+        job_id: str,
+        raw_key: str,
+        target: JobState | None,
+        reason: JobReason | None,
+        actor: str,
+    ) -> JobView:
+        """Two-phase audit-first write. ``target is None`` means job creation."""
+        for _ in range(MAX_ATTEMPTS):
+            intent = secrets.token_hex(32)
+            self._phase1(intent, job_id)
+            self._fault("after_phase1")
+            try:
+                n = self._phase2(intent, job_id, raw_key, target, reason, actor)
+            except StaleBase:
+                continue
+            self._confirm(job_id, n)
+            return self.get_job(job_id)
+        raise StaleBase("the store kept changing; retry")
+
+    def _phase1(self, intent: str, job_id: str) -> None:
+        with self._txn():
+            self._maintenance_check()
+            now = self._now()
+            self._conn.execute(
+                "INSERT INTO pending_ops (intent, base, job_id, created_at) VALUES (?, ?, ?, ?)",
+                (intent, self.head(), job_id, now),
+            )
+
+    def _phase2(
+        self,
+        intent: str,
+        job_id: str,
+        raw_key: str,
+        target: JobState | None,
+        reason: JobReason | None,
+        actor: str,
+    ) -> int:
+        """Return the transition number now committed for this request (new or replayed).
+
+        Errors that must also remove the pending row are raised after that deletion commits.
+        """
+        deferred: Exception | None = None
+        n = 0
+        with self._txn():
+            self._maintenance_check()  # step 2: empty in T-006A
+            now = self._now()  # clock read once, while the write lock is held
+            pending = self._conn.execute(
+                "SELECT base FROM pending_ops WHERE intent = ?", (intent,)
+            ).fetchone()
+            head = self.head()
+            if pending is None or pending[0] != head:
+                self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
+                deferred = StaleBase("another writer committed first")
+            else:
+                try:
+                    n = self._phase2_body(intent, job_id, raw_key, target, reason, actor, head, now)
+                except (JobStoreError, StateMachineError) as exc:
+                    self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
+                    deferred = exc
+        if deferred is not None:
+            raise deferred
+        self._fault("after_commit")
+        return n
+
+    def _phase2_body(
+        self,
+        intent: str,
+        job_id: str,
+        raw_key: str,
+        target: JobState | None,
+        reason: JobReason | None,
+        actor: str,
+        head: str,
+        now: str,
+    ) -> int:
+        effective_target = S.CREATED if target is None else target
+        idem = _idem(job_id, raw_key)
+        request = _request(job_id, effective_target, reason, actor)
+
+        existing = self._conn.execute(
+            "SELECT n, request FROM job_transitions WHERE job_id = ? AND idem = ?",
+            (job_id, idem),
+        ).fetchone()
+        if existing is not None:  # idempotent replay, or a conflicting reuse of the key
+            if existing[1] != request:
+                raise IdempotencyConflict("idempotency key already used for a different request")
+            self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
+            return int(existing[0])
+
+        if target is None:
+            if self._conn.execute("SELECT 1 FROM jobs WHERE job_id = ?", (job_id,)).fetchone():
+                raise IdempotencyConflict("job already exists")
+            record = JobRecord(state=S.CREATED, last_key=idem)
+            from_state: str | None = None
+            n = 1
+        else:
+            before, count = self._load(job_id)
+            record = transition(before, target, None if reason is None else reason.value, idem)
+            self._check_reason_shape(before.state, target, reason)
+            from_state = before.state.value
+            n = count + 1
+
+        hashes = {"idem": idem, "request": request, "lastc": head, "intent": intent}
+        if reason is not None:
+            hashes["rsn"] = _reason_hash(reason)
+        entry = self._audit.append(
+            {
+                "actor": actor,
+                "action": _action_for(n, effective_target),
+                "job_id": job_id,
+                "object_hashes": hashes,
+                "outcome": "ok",
+            }
+        )
+        self._fault("after_audit_append")
+        self._store_job(job_id, record, n)
+        stage = (
+            None
+            if from_state is None
+            else _CHECKPOINT_BY_PAIR.get((JobState(from_state), effective_target))
+        )
+        self._insert_transition(
+            job_id,
+            n,
+            from_state,
+            effective_target,
+            reason,
+            actor,
+            idem,
+            request,
+            head,
+            intent,
+            entry,
+            now,
+            stage,
+        )
+        self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
+        self._fault("before_commit")
+        return n
+
+    @staticmethod
+    def _check_reason_shape(before: JobState, target: JobState, reason: JobReason | None) -> None:
+        """Reasons are a closed set tied to the kind of transition."""
+        if target is S.FAILED:
+            ok = reason in (JobReason.STAGE_ERROR, JobReason.WORKER_INTERRUPTED)
+        elif target is S.CANCELLED:
+            ok = reason in (JobReason.CANCELLED_BY_OWNER, JobReason.CANCELLED_BY_SYSTEM)
+        elif before is S.FAILED:
+            ok = reason is JobReason.RETRY_REQUESTED
+        else:
+            ok = reason is None
+        if not ok:
+            raise InvalidJobRequest("reason does not match the transition")
+
+    def _store_job(self, job_id: str, record: JobRecord, n: int) -> None:
+        self._conn.execute(
+            "INSERT INTO jobs (job_id, state, retries, failed_from, last_reason, last_idem, n)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(job_id) DO UPDATE SET state = excluded.state,"
+            " retries = excluded.retries, failed_from = excluded.failed_from,"
+            " last_reason = excluded.last_reason, last_idem = excluded.last_idem, n = excluded.n",
+            (
+                job_id,
+                record.state.value,
+                record.retries,
+                None if record.failed_from is None else record.failed_from.value,
+                record.reason,
+                record.last_key,
+                n,
+            ),
+        )
+
+    def _insert_transition(
+        self,
+        job_id: str,
+        n: int,
+        from_state: str | None,
+        target: JobState,
+        reason: JobReason | None,
+        actor: str,
+        idem: str,
+        request: str,
+        base: str,
+        intent: str,
+        entry: AuditEntry,
+        now: str,
+        stage: str | None,
+    ) -> None:
+        self._conn.execute(
+            f"INSERT INTO job_transitions ({_ROW_COLUMNS}, committed_at)"  # noqa: S608
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            (
+                job_id,
+                n,
+                from_state,
+                target.value,
+                None if reason is None else reason.value,
+                actor,
+                idem,
+                request,
+                base,
+                intent,
+                entry.seq,
+                entry.entry_hash,
+                now,
+            ),
+        )
+        if stage is not None:
+            self._conn.execute(
+                "INSERT INTO checkpoints (job_id, transition_n, stage, committed_at)"
+                " VALUES (?, ?, ?, ?)",
+                (job_id, n, stage, now),
+            )
+
+    # ------------------------------------------------------------------ phase 3: confirmation
+
+    def _confirm(self, job_id: str, n: int) -> None:
+        with self._txn():
+            self._confirm_in_txn(job_id, n)
+
+    def _confirm_in_txn(self, job_id: str, n: int) -> bool:
+        """Append ``job.store.committed`` once and set ``conf_state = 1``. True if it changed."""
+        row = self._conn.execute(
+            "SELECT conf_state, audit_entry_hash FROM job_transitions WHERE job_id = ? AND n = ?",
+            (job_id, n),
+        ).fetchone()
+        if row is None:
+            raise JobStoreCorruptError("committed transition is missing")
+        if row[0] == 1:
+            return False
+        entry_hash = str(row[1])
+        snapshot = self._audit.iter_entries()
+        if not any(
+            e.action == "job.store.committed"
+            and e.object_hashes.get("committed_entry") == entry_hash
+            for e in snapshot.entries
+        ):
+            self._audit.append(
+                {
+                    "actor": "system",
+                    "action": "job.store.committed",
+                    "job_id": job_id,
+                    "object_hashes": {"committed_entry": entry_hash},
+                    "outcome": "ok",
+                }
+            )
+        self._fault("after_confirm_append")
+        self._conn.execute(
+            "UPDATE job_transitions SET conf_state = 1 WHERE job_id = ? AND n = ?", (job_id, n)
+        )
+        return True
+
+    # ------------------------------------------------------------------ anchors
+
+    def append_anchor(self, kind: str) -> None:
+        """Append ``job.store.anchor`` (evidence only). ``kind`` is ``start`` or ``stop``."""
+        if kind not in ("start", "stop"):
+            raise InvalidJobRequest("anchor kind must be start or stop")
+        with self._txn():
+            self._maintenance_check()
+            snapshot = self._audit.iter_entries()
+            self._audit.append(
+                {
+                    "actor": "system",
+                    "action": "job.store.anchor",
+                    "job_id": None,
+                    "object_hashes": {
+                        "lastc": self.head(),
+                        "headchk": snapshot.head_hash,
+                        "akind": _kind_hash(kind),
+                    },
+                    "outcome": "ok",
+                }
+            )
+
+    # ------------------------------------------------------------------ reconciliation
+
+    def reconcile(self) -> ReconcileResult:
+        """Compare the database with the audit log; fail closed unless evidence is positive.
+
+        Runs in one ``BEGIN IMMEDIATE`` transaction over a verified audit snapshot (taken after
+        the write lock, so no writer can be between its audit append and its commit).
+        """
+        with self._txn():
+            self._maintenance_check()
+            snapshot = self._audit.iter_entries()
+            rows = self._all_rows()
+            plan = self._reconcile_plan(snapshot, rows)
+            aborted = 0
+            for event in plan.unmatched:
+                self._audit.append(
+                    {
+                        "actor": "system",
+                        "action": "job.transition.aborted",
+                        "job_id": event.job_id,
+                        "object_hashes": {"aborted_entry": event.entry_hash},
+                        "outcome": "failed",
+                    }
+                )
+                aborted += 1
+            confirmed = 0
+            for row in rows:
+                if row.conf_state == 0 and self._confirm_in_txn(row.job_id, row.n):
+                    confirmed += 1
+            removed = self._conn.execute(
+                "DELETE FROM pending_ops WHERE base != ?", (self.head(),)
+            ).rowcount
+            for intent in plan.resolved_intents:
+                removed += self._conn.execute(
+                    "DELETE FROM pending_ops WHERE intent = ?", (intent,)
+                ).rowcount
+        return ReconcileResult(aborted=aborted, confirmed=confirmed, pending_removed=removed)
+
+    def _reconcile_plan(self, snapshot: AuditSnapshot, rows: list[_Row]) -> _Plan:
+        by_seq = {e.seq: e for e in snapshot.entries}
+        by_hash = {e.entry_hash: e for e in snapshot.entries}
+        row_hashes = {r.audit_entry_hash for r in rows}
+
+        # Step 1: every committed row matches its audit event exactly, and bases chain.
+        previous = GENESIS_HASH
+        for r in rows:
+            event = by_seq.get(r.audit_seq)
+            if event is None or event.entry_hash != r.audit_entry_hash:
+                raise JobStoreCorruptError("a committed row has no matching audit event")
+            expected = {"idem": r.idem, "request": r.request, "lastc": r.base, "intent": r.intent}
+            if r.reason is not None:
+                expected["rsn"] = _reason_hash(JobReason(r.reason))
+            if (
+                event.action != _action_for(r.n, JobState(r.to_state))
+                or event.actor != r.actor
+                or event.job_id != r.job_id
+                or event.outcome != "ok"
+                or dict(event.object_hashes) != expected
+                or r.base != previous
+            ):
+                raise JobStoreCorruptError("a committed row does not match its audit event")
+            previous = r.audit_entry_hash
+
+        events: list[AuditEntry] = []
+        confirmations: dict[str, AuditEntry] = {}
+        aborted: set[str] = set()
+        referenced: set[str] = set()  # hashes named as `lastc` by any job-store event
+        for e in snapshot.entries:
+            if not e.action.startswith("job."):
+                continue
+            hashes = e.object_hashes
+            if e.action == "job.store.committed":
+                target = hashes.get("committed_entry")
+                if target is None or target in confirmations:
+                    raise JobStoreCorruptError("invalid or duplicate commit confirmation")
+                confirmations[target] = e
+            elif e.action == "job.transition.aborted":
+                target = hashes.get("aborted_entry")
+                if target is None or target in aborted:
+                    raise JobStoreCorruptError("invalid or duplicate aborted marker")
+                aborted.add(target)
+            elif e.action == "job.store.anchor":
+                lastc = hashes.get("lastc")
+                headchk = hashes.get("headchk")
+                if (
+                    lastc is None
+                    or headchk is None
+                    or hashes.get("akind") not in (_kind_hash("start"), _kind_hash("stop"))
+                    or (headchk != GENESIS_HASH and headchk not in by_hash)
+                ):
+                    raise JobStoreCorruptError("invalid anchor")
+                if lastc != GENESIS_HASH and lastc not in row_hashes:
+                    raise DatabaseBehindAudit("an anchor references a commit this database lacks")
+                referenced.add(lastc)
+            elif e.action == "job.created" or e.action.startswith("job.transition."):
+                if not {"idem", "request", "lastc", "intent"} <= set(hashes):
+                    raise JobStoreCorruptError("invalid job event")
+                events.append(e)
+                referenced.add(hashes["lastc"])
+            else:
+                raise JobStoreCorruptError("unknown job event")
+
+        # Step 2: nothing the audit log proves may be missing from the database.
+        for target in confirmations:
+            if target not in row_hashes:
+                raise DatabaseBehindAudit("a confirmed commit is missing from the database")
+        for target in aborted:
+            if target in row_hashes or target not in by_hash:
+                raise JobStoreCorruptError(
+                    "an aborted marker references a committed or unknown event"
+                )
+        for r in rows:
+            if r.conf_state == 1 and r.audit_entry_hash not in confirmations:
+                raise JobStoreCorruptError("a confirmed row has no confirmation event")
+
+        # Step 3: an unmatched `ok` event is aborted only with positive evidence.
+        pending = {
+            str(p[0]): str(p[1])
+            for p in self._conn.execute("SELECT intent, base FROM pending_ops").fetchall()
+        }
+        unmatched: list[AuditEntry] = []
+        resolved: list[str] = [r.intent for r in rows]
+        for e in events:
+            if e.entry_hash in row_hashes or e.entry_hash in aborted:
+                continue
+            lastc = e.object_hashes["lastc"]
+            if lastc != GENESIS_HASH and lastc not in row_hashes:
+                raise DatabaseBehindAudit("an event started from a state this database lacks")
+            if e.entry_hash in confirmations or e.entry_hash in referenced:
+                raise DatabaseBehindAudit("a later event depends on an unmatched event")
+            sibling = any(r.base == lastc and r.audit_seq > e.seq for r in rows)
+            intent = e.object_hashes["intent"]
+            has_pending = pending.get(intent) == lastc
+            if not (sibling or has_pending):
+                raise DatabaseBehindAudit("no positive evidence that the event never committed")
+            unmatched.append(e)
+            resolved.append(intent)
+        return _Plan(tuple(unmatched), tuple(resolved))
