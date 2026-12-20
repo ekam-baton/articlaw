@@ -428,8 +428,8 @@ class JobStore:
         self.close()
 
     @contextmanager
-    def _txn(self) -> Iterator[None]:
-        self._conn.execute("BEGIN IMMEDIATE")
+    def _txn(self, *, write: bool = True) -> Iterator[None]:
+        self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         try:
             yield
         except BaseException:
@@ -448,6 +448,36 @@ class JobStore:
             raise JobStoreError(
                 "commit failed; this store is closed: reopen and reconcile"
             ) from exc
+
+    @contextmanager
+    def _read_txn(self) -> Iterator[None]:
+        """One consistent SQLite snapshot for a read. Joins an open transaction if there is one.
+
+        WAL readers never block writers, so this adds no lock-order edge: the audit read lock is
+        only ever taken while holding either this snapshot or the write lock, never the reverse.
+        """
+        if self._conn.in_transaction:
+            yield
+        else:
+            with self._txn(write=False):
+                yield
+
+    def _trusted_state(self, job_id: str) -> tuple[JobRecord, int]:
+        """The job's state, returned only after its whole history is proven against the audit log.
+
+        The jobs row, the transitions and the audit check all come from one snapshot, so the
+        state a caller acts on is the state that was validated (no gap between check and read).
+        """
+        with self._read_txn():
+            known = self._conn.execute(
+                "SELECT 1 FROM jobs WHERE job_id = ? UNION ALL"
+                " SELECT 1 FROM job_transitions WHERE job_id = ? LIMIT 1",
+                (job_id, job_id),
+            ).fetchone()
+            if known is None:
+                raise JobNotFound("no such job")
+            self._validate_job(job_id)
+            return self._load(job_id)
 
     def _discard_connection(self) -> None:
         """Roll back if possible, close, and make every later use of this handle fail."""
@@ -480,8 +510,9 @@ class JobStore:
         return GENESIS_HASH if row is None else str(row[0])
 
     def get_job(self, job_id: str) -> JobView:
+        """The job's state, validated against the audit log. Corrupt state is never returned."""
         _check_job_id(job_id)
-        record, n = self._load(job_id)
+        record, n = self._trusted_state(job_id)
         return JobView(job_id, record.state, record.retries, n)
 
     def _load(self, job_id: str) -> tuple[JobRecord, int]:
@@ -506,11 +537,13 @@ class JobStore:
 
     def transitions(self, job_id: str) -> tuple[TransitionView, ...]:
         _check_job_id(job_id)
-        rows = self._conn.execute(
-            "SELECT n, from_state, to_state, reason, actor, conf_state FROM job_transitions"
-            " WHERE job_id = ? ORDER BY n",
-            (job_id,),
-        ).fetchall()
+        with self._read_txn():
+            self._trusted_state(job_id)  # validated before any history is returned
+            rows = self._conn.execute(
+                "SELECT n, from_state, to_state, reason, actor, conf_state FROM job_transitions"
+                " WHERE job_id = ? ORDER BY n",
+                (job_id,),
+            ).fetchall()
         try:
             return tuple(
                 TransitionView(
@@ -528,10 +561,13 @@ class JobStore:
 
     def checkpoints(self, job_id: str) -> tuple[tuple[int, str], ...]:
         _check_job_id(job_id)
-        rows = self._conn.execute(
-            "SELECT transition_n, stage FROM checkpoints WHERE job_id = ? ORDER BY transition_n",
-            (job_id,),
-        ).fetchall()
+        with self._read_txn():
+            self._trusted_state(job_id)
+            rows = self._conn.execute(
+                "SELECT transition_n, stage FROM checkpoints WHERE job_id = ?"
+                " ORDER BY transition_n",
+                (job_id,),
+            ).fetchall()
         return tuple((int(r[0]), str(r[1])) for r in rows)
 
     def _all_rows(self) -> list[_Row]:
@@ -570,7 +606,7 @@ class JobStore:
     def retry_job(self, job_id: str, *, key: str, actor: str) -> JobView:
         """Leave FAILED for the state that failed (T-003 rules and retry budget apply)."""
         _check_job_id(job_id)
-        record, _ = self._load(job_id)
+        record, _ = self._trusted_state(job_id)
         if record.state is not S.FAILED or record.failed_from is None:
             raise IllegalTransition("not a legal transition")
         return self._write(

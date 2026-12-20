@@ -38,6 +38,15 @@ def tamper(tmp_path: Path, *statements: str) -> None:
     raw.close()
 
 
+def raw_history(tmp_path: Path, job_id: str) -> list[tuple[int, str]]:
+    """Transitions read straight from SQLite (the public API now refuses corrupt jobs)."""
+    with sqlite3.connect(tmp_path / "jobs.db") as conn:
+        rows = conn.execute(
+            "SELECT n, to_state FROM job_transitions WHERE job_id = ? ORDER BY n", (job_id,)
+        ).fetchall()
+    return [(int(r[0]), str(r[1])) for r in rows]
+
+
 def count(audit: AuditLog) -> int:
     return len(audit.iter_entries().entries)
 
@@ -54,9 +63,11 @@ def test_direct_edit_to_approved_fails_closed_and_cannot_be_exported(tmp_path: P
     with pytest.raises(JobStoreCorruptError):  # the pipeline cannot export it either
         run_pipeline(store, job_id)
     assert count(audit) == before
-    history = store.transitions(job_id)
-    assert history[-1].to_state is S.NEEDS_REVIEW and len(history) == 5
-    assert all(t.to_state is not S.EXPORTED for t in history)
+    with pytest.raises(JobStoreCorruptError):  # reads refuse corrupt state too
+        store.get_job(job_id)
+    history = raw_history(tmp_path, job_id)
+    assert history[-1][1] == "NEEDS_REVIEW" and len(history) == 5
+    assert all(state != "EXPORTED" for _, state in history)
 
 
 def test_forged_approval_row_without_an_audit_event_is_refused(tmp_path: Path) -> None:
@@ -187,7 +198,7 @@ def test_tampered_job_is_refused_by_every_writer_without_audit_events(tmp_path: 
     with pytest.raises(JobStoreCorruptError):
         store.cancel_job(job_id, key="c1", reason=JobReason.CANCELLED_BY_OWNER, actor="owner")
     assert count(audit) == before
-    assert store.get_job(job_id).transitions == 5  # untouched; pending row not left behind
+    assert len(raw_history(tmp_path, job_id)) == 5  # untouched; pending row not left behind
 
 
 def test_valid_history_including_simulated_approval_validates(tmp_path: Path) -> None:
@@ -419,7 +430,6 @@ def test_correctly_hashed_forged_approval_is_rejected(tmp_path: Path, variant: s
         job_id,
         [r for r in store._all_rows() if r.job_id == job_id],
     )
-    assert store.get_job(job_id).state is S.APPROVED
     audit_before, db_before = count(audit), table_snapshot(tmp_path)
 
     with pytest.raises(JobStoreCorruptError):
@@ -431,7 +441,7 @@ def test_correctly_hashed_forged_approval_is_rejected(tmp_path: Path, variant: s
 
     assert count(audit) == audit_before  # no audit event from any rejected operation
     assert table_snapshot(tmp_path) == db_before  # no export transition, nothing else changed
-    assert all(t.to_state is not S.EXPORTED for t in store.transitions(job_id))
+    assert [state for _, state in raw_history(tmp_path, job_id)][-1] == "APPROVED"  # unchanged
 
 
 def test_forged_approval_is_rejected_after_reopening(tmp_path: Path) -> None:
@@ -469,3 +479,99 @@ def test_writer_after_crash_and_reconcile_still_validates(tmp_path: Path) -> Non
     job_id = audit.iter_entries().entries[0].job_id
     assert job_id is not None
     assert run_pipeline(reopened, job_id).state is S.NEEDS_REVIEW
+
+
+# ------------------------------- no stage callback before validation (third R3 review)
+
+
+@pytest.mark.parametrize("variant", ["beyond-the-log", "unrelated-genuine-event"])
+def test_forged_approval_never_reaches_a_stage_callback(tmp_path: Path, variant: str) -> None:
+    from core.job_store import Stage
+
+    store, audit, job_id = build(tmp_path)
+    forge_approval(tmp_path, job_id, store, audit, variant)
+    seen: list[Stage] = []
+    audit_before, db_before = count(audit), table_snapshot(tmp_path)
+
+    with pytest.raises(JobStoreCorruptError):
+        run_pipeline(store, job_id, before_stage=seen.append)
+
+    assert seen == []  # not even a callback for EXPORT: validation precedes every callback
+    assert Stage.EXPORT not in seen
+    assert count(audit) == audit_before  # no new audit event
+    assert table_snapshot(tmp_path) == db_before  # no transition, export or pending row
+
+
+def test_every_public_read_refuses_corrupt_state(tmp_path: Path) -> None:
+    store, audit, job_id = build(tmp_path)
+    forge_approval(tmp_path, job_id, store, audit, "beyond-the-log")
+    before = count(audit)
+    for read in (store.get_job, store.transitions, store.checkpoints):
+        with pytest.raises(JobStoreCorruptError):
+            read(job_id)
+    with pytest.raises(JobStoreCorruptError):
+        store.retry_job(job_id, key="r", actor="worker")
+    assert count(audit) == before
+
+
+def test_reads_of_unknown_jobs_and_healthy_jobs_are_unchanged(tmp_path: Path) -> None:
+    from core.job_store import JobNotFound
+
+    store, audit, job_id = build(tmp_path)
+    with pytest.raises(JobNotFound):
+        store.get_job("j" + "0" * 31)
+    assert store.get_job(job_id).state is S.NEEDS_REVIEW
+    assert [t.n for t in store.transitions(job_id)] == [1, 2, 3, 4, 5]
+    assert [stage for _, stage in store.checkpoints(job_id)] == [
+        "ingest",
+        "extract",
+        "verify",
+        "review_ready",
+    ]
+    assert not store._conn.in_transaction  # a read leaves no transaction open
+
+
+def test_a_tamper_after_the_state_was_read_is_caught_by_the_writer(tmp_path: Path) -> None:
+    """The remaining window (documented): the state is validated, then SQLite is edited while the
+    stage callback runs. That one callback has run, but the writer re-validates under the write
+    lock, so nothing commits and no audit event is written."""
+    from core.job_store import Stage
+
+    store, audit = make_store(tmp_path)
+    job = store.create_job(key="k1", actor="owner")
+    audit_before = count(audit)
+    seen: list[Stage] = []
+
+    def tamper_during_callback(stage: Stage) -> None:
+        seen.append(stage)
+        tamper(tmp_path, "UPDATE jobs SET retries = 2")
+
+    with pytest.raises(JobStoreCorruptError):
+        run_pipeline(store, job.job_id, before_stage=tamper_during_callback)
+    assert seen == [Stage.INGEST]
+    assert count(audit) == audit_before
+    assert len(raw_history(tmp_path, job.job_id)) == 1
+
+
+def test_pipeline_callbacks_see_only_legitimate_stages(tmp_path: Path) -> None:
+    from core.job_store import Stage
+
+    store, audit = make_store(tmp_path)
+    job = store.create_job(key="k1", actor="owner")
+    seen: list[Stage] = []
+    attempts = {"extract": 0}
+
+    def record(stage: Stage) -> None:
+        seen.append(stage)
+        if stage is Stage.EXTRACT and attempts["extract"] == 0:
+            attempts["extract"] += 1
+            raise RuntimeError("transient")
+
+    with pytest.raises(StageFailure):
+        run_pipeline(store, job.job_id, before_stage=record)
+    assert run_pipeline(store, job.job_id, before_stage=record).state is S.NEEDS_REVIEW
+    assert Stage.EXPORT not in seen
+    approve(tmp_path / "jobs.db", audit, job.job_id)  # test-only approval
+    assert run_pipeline(store, job.job_id, before_stage=record).state is S.EXPORTED
+    assert seen[-1] is Stage.EXPORT  # EXPORT is reached only after a genuine approval
+    assert store.reconcile().aborted == 0
