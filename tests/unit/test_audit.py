@@ -1184,3 +1184,24 @@ def test_launch_check_treats_an_unreadable_head_file_as_a_failure_not_as_no_head
     check = audit.launch_check(log, head_file)
     assert not check.ok and not check.head_checked and not check.recorded
     assert log.path.read_bytes() == before
+
+
+def test_iter_entries_empty_intact_and_damaged(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "missing.jsonl", clock=Clock())
+    empty = log.iter_entries()
+    assert empty.entries == () and empty.head_seq == -1
+    assert not (tmp_path / "missing.jsonl").exists()  # read-only: never creates the file
+
+    log = make_log(tmp_path, 3)
+    snap = log.iter_entries()
+    assert [e.seq for e in snap.entries] == [0, 1, 2]
+    assert snap.head_seq == 2 and snap.head_hash == snap.entries[-1].entry_hash
+    before = log.path.read_bytes()
+    log.iter_entries()
+    assert log.path.read_bytes() == before
+
+    data = lines(log)
+    data[1] = data[1].replace(b'"outcome"', b'"outcomX"')
+    write(log, data)
+    with pytest.raises(AuditCorruptError):
+        log.iter_entries()
