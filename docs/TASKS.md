@@ -8,8 +8,8 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 
 **Status notes (verified against GitHub, 13 Dec 2026; T-004 and T-005 re-verified 16 Dec 2026; ledger reconciled 18 Dec 2026 against `main` at 7098dac with no open PRs).**
 - 18 Dec 2026 reconciliation: T-004 and T-005 moved from `IN_REVIEW` to `MERGED` because every PR for them is merged. Maturity labels are unchanged. The owner should confirm that the owner-reported reviews are accepted as closing both tasks.
-- T-006 stays `BACKLOG`. A proposed design is in docs/design/T-006-job-store-design.md; the task is not `READY` until the owner decides O-13 and O-15.
-- T-032 (durable policy persistence) is proposed and `BACKLOG`; it follows T-006 and does not block W1. T-033 to T-037 are the proposed external-agent track (D-039 to D-041), `BACKLOG`, and are not dependencies of any W1 task. T-032 is not part of that track.
+- 19 Dec 2026 owner decisions (D-043, D-044, D-045 ACCEPTED): T-006 is the umbrella ID and is delivered as two sequential sub-tasks, **T-006A** (job store, audit-first writer, reconciliation, cancellation, checkpoints, synchronous dummy pipeline) and **T-006B** (worker, cross-platform single-worker OS file lock, maintenance mode, bounded shutdown). T-006B depends on T-006A being `MERGED` and independently reviewed. Single-worker exclusion is an OS file lock; the lease, heartbeat and fencing design is removed from the initial scope. Both sub-tasks are `BACKLOG` and **not `READY`**: the owner must first review the revised scope and acceptance criteria (guide, design record). A dependency on `T-006` means both sub-tasks `MERGED`. Dependency review of 19 Dec 2026: T-008, T-032 and T-033 depend on T-006A only; T-014 depends on both T-006A and T-006B (reasons in the design record section 3.1 and the guide). Both sub-tasks are R3. The external-agent MCP design is conservative and local-only (D-044).
+- T-032 (durable policy persistence) is proposed and `BACKLOG`; it follows T-006A and does not block W1. T-033 to T-037 are the proposed external-agent track (D-039 to D-041), `BACKLOG`, and are not dependencies of any W1 task. T-032 is not part of that track.
 - T-000 stays `READY`: the documentation PR (#1) and `.gitignore` hardening are merged, but D-017 (licence decision) and the repository-settings record (O-10: no branch protection or ruleset on `main` yet) are still owner actions. T-001 was started on the strength of the merged docs; T-000 is not fully closed.
 - T-001 `MERGED` (PR #2); CI green on `main`.
 - T-002 `MERGED` (PR #4); hardening merged in PRs #5 and #6 (exact negation, order-independent exact `total()`, canonical zeros). It is R3. ChatGPT's source review found no blocking defect (owner-reported 16 Dec 2026; the review text is not in the repository; no independent test execution is claimed). Maturity stays TESTED.
@@ -27,15 +27,17 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-003 | Job state machine | MERGED | TESTED | R2 | T-001 | Claude / task/T-003-job-state-machine (PR #7) |
 | T-004 | Audit log with hash chain | MERGED | TESTED (source review: CONDITIONAL PASS; head export and Windows validation outstanding) | R3 | T-001 | Claude / task/T-004-full-chain-verify (merged, PR #13) |
 | T-005 | Sensitivity classes and policy gate | MERGED | TESTED (source review: PASS with documented limitations) | R3 | T-004 | Claude / PRs #11, #14, #15, #16 (all merged) |
-| T-006 | SQLite job store, migrations and dummy job | BACKLOG | PLANNED | R2 | T-003, T-004, T-005 | — |
+| T-006 | SQLite job store, migrations and dummy job (umbrella for T-006A and T-006B) | BACKLOG | PLANNED | R3 | T-006A, T-006B | — |
+| T-006A | Job store, audit-first writer and synchronous dummy pipeline | BACKLOG | PLANNED | R3 | T-003, T-004, T-005 | — |
+| T-006B | Worker, single-worker file lock, maintenance mode and bounded shutdown | BACKLOG | PLANNED | R3 | T-006A | — |
 | T-007 | Synthetic bank statement fixture generator | BACKLOG | PLANNED | R2 | T-002 | — |
-| T-008 | Document ingestion and workspace safety | BACKLOG | PLANNED | R3 | T-004, T-006 | — |
+| T-008 | Document ingestion and workspace safety | BACKLOG | PLANNED | R3 | T-004, T-006A | — |
 | T-009 | Native PDF text extraction and page routing | BACKLOG | PLANNED | R2 | T-008, T-007 | — |
 | T-010 | OCR abstraction layer | BACKLOG | PLANNED | R2 | T-009 | — |
 | T-011 | OCRia-nano-1.5 / LiteParse adapter (OPTIONAL) | BACKLOG | PLANNED | R2 | T-010 | — |
 | T-012 | Bank statement deterministic parser | BACKLOG | PLANNED | R2 | T-007, T-009, T-010, T-002 | — |
 | T-013 | Bank statement verification | BACKLOG | PLANNED | R3 | T-012 | — |
-| T-014 | Review interface and Excel export | BACKLOG | PLANNED | R3 | T-013, T-006, T-004 | — |
+| T-014 | Review interface and Excel export | BACKLOG | PLANNED | R3 | T-013, T-006A, T-006B, T-004 | — |
 | T-015 | Golden tests and fault injection harness | BACKLOG | PLANNED | R2 | T-014, T-007 | — |
 | T-016 | Telegram intake (optional interface) | BACKLOG | PLANNED | R3 | T-014, T-008 | — |
 | T-017 | Provider-independent LLM gateway | BACKLOG | PLANNED | R3 | T-005, T-004 | — |
@@ -53,8 +55,8 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-029 | PDF compressor (U1) | BACKLOG | PLANNED | R2 | T-001 | — |
 | T-030 | Compliance due-date calendar | BACKLOG | PLANNED | R2 | T-025 | — |
 | T-031 | Operational hardening and licence audit | BACKLOG | PLANNED | R2 | T-020 | — |
-| T-032 | Durable policy persistence (proposed) | BACKLOG | PLANNED | R3 | T-005, T-006 | — |
-| T-033 | Stable external tool contract (proposed) | BACKLOG | PLANNED | R3 | T-005, T-006 | — |
+| T-032 | Durable policy persistence (proposed) | BACKLOG | PLANNED | R3 | T-005, T-006A | — |
+| T-033 | Stable external tool contract (proposed) | BACKLOG | PLANNED | R3 | T-005, T-006A | — |
 | T-034 | MCP server (proposed) | BACKLOG | PLANNED | R3 | T-033, T-014 | — |
 | T-035 | Google ADK consumer validation (proposed) | BACKLOG | PLANNED | R2 | T-034 | — |
 | T-036 | Microsoft Agent Framework consumer validation (proposed) | BACKLOG | PLANNED | R2 | T-034 | — |
@@ -95,12 +97,24 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - Approval bound to payload hash
 - LOCAL label must be loopback
 
-**T-006 SQLite job store, migrations and dummy job** (Spec: MS §4.4, §11)
-- Dummy job completes legal path
-- Interrupted job resumes or fails clearly
-- Audit verifies afterwards
-- Idempotent replay creates no duplicate transition or audit event; one worker per job
-- `run_bounded`: spurious wake-up never abandons, only an expired deadline does; first transition wins; no helper access after a terminal state; no retry after ABANDONED; bounded teardown; registry does not accumulate (design record; O-13, O-15 undecided)
+**T-006 SQLite job store, migrations and dummy job** (umbrella; Spec: MS §4.4, §11)
+- Delivered as T-006A then T-006B; umbrella is complete only when both are merged
+
+**T-006A Job store, audit-first writer and synchronous dummy pipeline** (Spec: MS §4.4, §11)
+- Dummy job completes CREATED to EXPORTED through legal transitions; illegal attempts fail
+- Re-run of an interrupted pipeline resumes or fails clearly; no stage repeated after its transition committed
+- Migrations apply from empty and are idempotent; registry versions unique, ordered and immutable (no version is pre-assigned to a task; design section 3.3); audit verifies afterwards
+- Idempotent replay creates no duplicate transition or audit event
+- Crash-point, reconciliation, restore-simulation, cancellation and checkpoint tests pass
+- No raw keys, free text or document content stored; no worker, lock or thread code in this PR
+
+**T-006B Worker, single-worker file lock, maintenance mode and bounded shutdown** (Spec: MS §4.4, §11; depends on T-006A merged and independently reviewed)
+- Lock acquired before processing; a second worker fails safely with a clear diagnostic; released on normal shutdown; a killed worker leaves no held lock (Linux tested; Windows not claimed until T-020)
+- Established cross-platform locking library (`filelock` is a candidate only): version and licence in docs/MODELS.md, a genuine OS-level lock verified per supported platform, process-termination release tested, Windows validated under T-020; no custom OS primitives; SQLite keeps transaction integrity; single machine only
+- Fixed start-up order, strict head check, `launch_check`, start and stop anchors; failures fail closed
+- Maintenance mode (its migration takes the next free registry version when prepared, so T-006B and T-032 can merge in either order); bounded shutdown with exit 75 on an abandoned or refused step
+- `run_bounded`: spurious wake-up never abandons, only an expired deadline does; first transition wins; no helper access after a terminal state; Case B abandonment keeps the resource with the helper; Case A refusal leaves it with the main thread; registry reaped, closed atomically at teardown
+- No lease, heartbeat or fencing code
 
 ### Phase 2 - Workflow W1 (bank statement to Excel)
 
@@ -170,6 +184,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 ### Phase 2/3 close - Windows validation and shadow mode
 
 **T-020 Windows validation, backup/restore and W1 shadow-mode readiness** (Spec: MS §5, §10, §11, §17)
+- Validate the T-006B file lock on Windows (second worker refused, lock released on kill, antivirus and handle-inheritance behaviour)
 - Clean install on both machines
 - Restore test passes
 - Shadow-mode process ready
@@ -231,11 +246,11 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 
 ### External agent access (proposed parallel track, T-033 to T-037)
 
-**T-033 Stable external tool contract** (Spec: MS §20)
-- Versioned operations and schemas; O-14 decided; no approval operation exposed
+**T-033 Stable external tool contract** (Spec: MS §20; D-044)
+- Versioned read-only operations (discover, job status, approved summaries) with a closed response allowlist of operational metadata only (opaque job reference, workflow, state and stage enumerations, timestamps, counts, fixed outcome and error codes, system flags); no client names or identifiers, raw documents or extracted text, financial figures, bank, tax or account details, or free-text fields; "approved" never permits confidential client content; local transport only; no submit, result-retrieval, approval or export-approval operation
 
 **T-034 MCP server** (Spec: MS §20)
-- Thin adapter; every call validated, policy-checked and audited; negative bypass tests
+- Thin adapter; local transport only, no publicly exposed server; every call validated, policy-checked and audited; only status and approved summaries returned; negative bypass tests
 
 **T-035 Google ADK consumer validation** / **T-036 Microsoft Agent Framework consumer validation** / **T-037 Other compatible clients (OPTIONAL)**
 - Synthetic-data run through the contract with all controls intact; gaps recorded
@@ -245,5 +260,5 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - T-016 and T-017 touch disjoint files and may run in parallel only with two recorded claims and owner approval.
 - T-020 needs the Windows laptop. T-021 onward waits for W1 to pass shadow mode.
 - T-027 (amount formatter) depends only on T-002 and may be pulled earlier if useful.
-- T-033 to T-037 (external agent access, MS §20, guide section 13B) are a parallel track. They must not delay or block T-007 to T-020. T-032 (durable policy persistence, guide section 13A) is separate and follows T-006, as does T-033; T-034 follows T-033 and T-014; T-035 to T-037 follow T-034; T-037 is optional.
-- T-020 also carries job-store backup and restore (design record section 11).
+- T-033 to T-037 (external agent access, MS §20, guide section 13B) are a parallel track. They must not delay or block T-007 to T-020. T-032 (durable policy persistence, guide section 13A) is separate and follows T-006A, as does T-033; T-034 follows T-033 and T-014; T-035 to T-037 follow T-034; T-037 is optional.
+- T-006A precedes T-006B; T-006B starts only after T-006A is merged and independently reviewed. T-020 also carries job-store backup and restore and Windows validation of the file lock (design record sections 9.2 and 11).
