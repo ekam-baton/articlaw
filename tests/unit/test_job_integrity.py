@@ -178,7 +178,7 @@ def test_retry_transition_has_no_checkpoint_and_one_is_refused(tmp_path: Path) -
         raise RuntimeError("x")
 
     with pytest.raises(StageFailure):
-        run_pipeline(store, job.job_id, before_stage=fail_once)  # type: ignore[arg-type]
+        run_pipeline(store, job.job_id, prepare_stage=fail_once)  # type: ignore[arg-type]
     store.retry_job(job.job_id, key="r1", actor="worker")
     before = count(audit)
     tamper(
@@ -494,7 +494,7 @@ def test_forged_approval_never_reaches_a_stage_callback(tmp_path: Path, variant:
     audit_before, db_before = count(audit), table_snapshot(tmp_path)
 
     with pytest.raises(JobStoreCorruptError):
-        run_pipeline(store, job_id, before_stage=seen.append)
+        run_pipeline(store, job_id, prepare_stage=seen.append)
 
     assert seen == []  # not even a callback for EXPORT: validation precedes every callback
     assert Stage.EXPORT not in seen
@@ -547,7 +547,7 @@ def test_a_tamper_after_the_state_was_read_is_caught_by_the_writer(tmp_path: Pat
         tamper(tmp_path, "UPDATE jobs SET retries = 2")
 
     with pytest.raises(JobStoreCorruptError):
-        run_pipeline(store, job.job_id, before_stage=tamper_during_callback)
+        run_pipeline(store, job.job_id, prepare_stage=tamper_during_callback)
     assert seen == [Stage.INGEST]
     assert count(audit) == audit_before
     assert len(raw_history(tmp_path, job.job_id)) == 1
@@ -568,10 +568,10 @@ def test_pipeline_callbacks_see_only_legitimate_stages(tmp_path: Path) -> None:
             raise RuntimeError("transient")
 
     with pytest.raises(StageFailure):
-        run_pipeline(store, job.job_id, before_stage=record)
-    assert run_pipeline(store, job.job_id, before_stage=record).state is S.NEEDS_REVIEW
+        run_pipeline(store, job.job_id, prepare_stage=record)
+    assert run_pipeline(store, job.job_id, prepare_stage=record).state is S.NEEDS_REVIEW
     assert Stage.EXPORT not in seen
     approve(tmp_path / "jobs.db", audit, job.job_id)  # test-only approval
-    assert run_pipeline(store, job.job_id, before_stage=record).state is S.EXPORTED
-    assert seen[-1] is Stage.EXPORT  # EXPORT is reached only after a genuine approval
+    assert run_pipeline(store, job.job_id, prepare_stage=record).state is S.EXPORTED
+    assert Stage.EXPORT not in seen  # export has no callback at all, even after approval
     assert store.reconcile().aborted == 0
