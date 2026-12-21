@@ -1,0 +1,44 @@
+{
+  "fixtures": [
+    {
+      "files": [
+        "layout_a_001.digital.pdf",
+        "layout_a_001.scanned.pdf",
+        "layout_a_001.truth.json",
+        "layout_a_001.truth.xlsx"
+      ],
+      "layout": "layout_a",
+      "name": "layout_a_001",
+      "password_protected": false,
+      "seed": 7001,
+      "truth_json_sha256": "3d38db256f2fed51fc2c9b39d0fd461f89fb2a6adb5af462cc222d7e0bccd885"
+    },
+    {
+      "files": [
+        "layout_b_001.digital.pdf",
+        "layout_b_001.scanned.pdf",
+        "layout_b_001.truth.json",
+        "layout_b_001.truth.xlsx"
+      ],
+      "layout": "layout_b",
+      "name": "layout_b_001",
+      "password_protected": false,
+      "seed": 7002,
+      "truth_json_sha256": "c61b3fabfe5c7e8e8e7ea4568767d17ecf94bf080f4153537ec30ddc5ae1df8c"
+    },
+    {
+      "files": [
+        "layout_a_protected_001.protected.pdf",
+        "layout_a_protected_001.truth.json",
+        "layout_a_protected_001.truth.xlsx"
+      ],
+      "layout": "layout_a",
+      "name": "layout_a_protected_001",
+      "password_protected": true,
+      "seed": 7003,
+      "truth_json_sha256": "d611ae112aedbed78cf07d04936472f7f28bf05c61a5d2a6ce400f3aa9557dfe"
+    }
+  ],
+  "synthetic": true,
+  "test_password_documented_in": "README.md"
+}

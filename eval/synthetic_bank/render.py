@@ -1,0 +1,137 @@
+"""Render drawing lists to PDF: digital (selectable text), scanned (image only), encrypted.
+
+Optional libraries (reportlab, Pillow) are imported lazily so the ground-truth side of this
+package keeps working without them.
+"""
+
+from __future__ import annotations
+
+import io
+import random
+from typing import TYPE_CHECKING, Final
+
+from .layouts import PAGE_HEIGHT, PAGE_WIDTH, Line, Page, Rect, Text, paginate
+from .model import MARKER, Statement
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
+
+__all__ = ["raster_page", "render_digital_pdf", "render_scanned_pdf"]
+
+_SCAN_DPI: Final = 100
+
+
+def _canvas(buffer: io.BytesIO, statement: Statement, variant: str, password: str | None) -> object:
+    from reportlab.lib import pdfencrypt
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    encrypt = (
+        pdfencrypt.StandardEncryption(
+            password, ownerPassword=f"{password}-owner", canPrint=1, strength=128
+        )
+        if password is not None
+        else None
+    )
+    # invariant=1 removes timestamps and random ids, so repeated runs give identical bytes.
+    pdf = canvas.Canvas(buffer, pagesize=A4, invariant=1, pageCompression=1, encrypt=encrypt)
+    pdf.setTitle(f"{MARKER} ({statement.layout}, {variant})")
+    pdf.setAuthor("synthetic-fixture-generator")
+    pdf.setSubject(MARKER)
+    pdf.setKeywords("SYNTHETIC")
+    return pdf
+
+
+def render_digital_pdf(statement: Statement, *, password: str | None = None) -> bytes:
+    """A PDF with a real text layer. ``password`` (the documented synthetic one) encrypts it."""
+    buffer = io.BytesIO()
+    pdf = _canvas(buffer, statement, "digital-protected" if password else "digital", password)
+    for page in paginate(statement):
+        for item in page:
+            y = PAGE_HEIGHT - item.y if isinstance(item, Text) else 0.0
+            if isinstance(item, Text):
+                pdf.setFont("Helvetica-Bold" if item.bold else "Helvetica", item.size)  # type: ignore[attr-defined]
+                draw = {"l": pdf.drawString, "r": pdf.drawRightString, "c": pdf.drawCentredString}  # type: ignore[attr-defined]
+                draw[item.align](item.x, y, item.text)
+            elif isinstance(item, Line):
+                pdf.setLineWidth(item.width)  # type: ignore[attr-defined]
+                pdf.line(item.x1, PAGE_HEIGHT - item.y1, item.x2, PAGE_HEIGHT - item.y2)  # type: ignore[attr-defined]
+            elif isinstance(item, Rect):
+                pdf.setLineWidth(item.width)  # type: ignore[attr-defined]
+                pdf.rect(item.x, PAGE_HEIGHT - item.y - item.h, item.w, item.h)  # type: ignore[attr-defined]
+        pdf.showPage()  # type: ignore[attr-defined]
+    pdf.save()  # type: ignore[attr-defined]
+    return buffer.getvalue()
+
+
+def raster_page(page: Page, *, dpi: int = _SCAN_DPI) -> Image:
+    """Draw one page into a grayscale image (no text layer exists anywhere)."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    scale = dpi / 72
+    image = Image.new("L", (round(PAGE_WIDTH * scale), round(PAGE_HEIGHT * scale)), 255)
+    draw = ImageDraw.Draw(image)
+    anchors = {"l": "ls", "r": "rs", "c": "ms"}
+    for item in page:
+        if isinstance(item, Text):
+            font = ImageFont.load_default(size=max(6, round(item.size * scale)))
+            position = (item.x * scale, item.y * scale)
+            draw.text(position, item.text, fill=0, font=font, anchor=anchors[item.align])
+            if item.bold:  # the bundled font has one weight: overstrike for emphasis
+                draw.text(
+                    (position[0] + 1, position[1]),
+                    item.text,
+                    fill=0,
+                    font=font,
+                    anchor=anchors[item.align],
+                )
+        elif isinstance(item, Line):
+            draw.line(
+                [item.x1 * scale, item.y1 * scale, item.x2 * scale, item.y2 * scale],
+                fill=0,
+                width=max(1, round(item.width * scale)),
+            )
+        elif isinstance(item, Rect):
+            draw.rectangle(
+                [
+                    item.x * scale,
+                    item.y * scale,
+                    (item.x + item.w) * scale,
+                    (item.y + item.h) * scale,
+                ],
+                outline=0,
+                width=max(1, round(item.width * scale)),
+            )
+    return image
+
+
+def _degrade(image: Image, rng: random.Random, *, skew: bool, noise: bool) -> Image:
+    from PIL import Image, ImageChops
+
+    if skew:
+        angle = round(rng.uniform(-1.2, 1.2), 2)
+        image = image.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=255)
+    if noise:  # seeded speckle: about 0.4% of pixels turn dark
+        raw = Image.frombytes("L", image.size, rng.randbytes(image.width * image.height))
+        speckle = raw.point(lambda v: 0 if v < 1 else 255)
+        image = ImageChops.darker(image, speckle)
+    return image
+
+
+def render_scanned_pdf(
+    statement: Statement, *, seed: int, skew: bool = True, noise: bool = True
+) -> bytes:
+    """An image-only PDF: each page is one JPEG, with no text, fonts or annotations."""
+    from reportlab.lib.utils import ImageReader
+
+    rng = random.Random(f"scan-{seed}")  # noqa: S311 - reproducible degradation
+    buffer = io.BytesIO()
+    pdf = _canvas(buffer, statement, "scanned", None)
+    for page in paginate(statement):
+        image = _degrade(raster_page(page), rng, skew=skew, noise=noise)
+        jpeg = io.BytesIO()
+        image.save(jpeg, format="JPEG", quality=45, optimize=False)
+        pdf.drawImage(ImageReader(io.BytesIO(jpeg.getvalue())), 0, 0, PAGE_WIDTH, PAGE_HEIGHT)  # type: ignore[attr-defined]
+        pdf.showPage()  # type: ignore[attr-defined]
+    pdf.save()  # type: ignore[attr-defined]
+    return buffer.getvalue()

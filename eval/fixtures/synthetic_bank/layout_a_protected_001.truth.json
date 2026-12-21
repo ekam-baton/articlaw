@@ -1,0 +1,235 @@
+{
+  "account_number": "SYN-ACC-7003-FAKE",
+  "bank_name": "Northwind Example Bank (fictional)",
+  "closing_balance": "93404.50",
+  "currency": "INR",
+  "holder_name": "TEST ACCOUNT HOLDER ONE",
+  "layout": "layout_a",
+  "marker": "SYNTHETIC — NOT A REAL BANK STATEMENT",
+  "opening_balance": "83458.48",
+  "period_end": "2026-11-30",
+  "period_start": "2026-11-01",
+  "schema_version": 1,
+  "seed": 7003,
+  "synthetic": true,
+  "total_credits": "188846.83",
+  "total_debits": "178900.81",
+  "transactions": [
+    {
+      "balance": "64157.21",
+      "credit": null,
+      "date": "2026-11-03",
+      "debit": "19301.27",
+      "description": "NEFT-SYNTH TRADERS 61",
+      "n": 1,
+      "reference": "SYN460577"
+    },
+    {
+      "balance": "66693.24",
+      "credit": "2536.03",
+      "date": "2026-11-03",
+      "debit": null,
+      "description": "SALARY SYNTHETIC EMPLOYER LTD",
+      "n": 2,
+      "reference": "SYN671146"
+    },
+    {
+      "balance": "74019.63",
+      "credit": "7326.39",
+      "date": "2026-11-04",
+      "debit": null,
+      "description": "NEFT-SYNTH CUSTOMER",
+      "n": 3,
+      "reference": "SYN926691"
+    },
+    {
+      "balance": "105271.10",
+      "credit": "31251.47",
+      "date": "2026-11-04",
+      "debit": null,
+      "description": "SALARY SYNTHETIC EMPLOYER LTD",
+      "n": 4,
+      "reference": "SYN969375"
+    },
+    {
+      "balance": "156992.04",
+      "credit": "51720.94",
+      "date": "2026-11-05",
+      "debit": null,
+      "description": "NEFT-SYNTH CUSTOMER",
+      "n": 5,
+      "reference": "SYN358141"
+    },
+    {
+      "balance": "146728.05",
+      "credit": null,
+      "date": "2026-11-05",
+      "debit": "10263.99",
+      "description": "BILL PAY DEMO UTILITY 87",
+      "n": 6,
+      "reference": "SYN028896"
+    },
+    {
+      "balance": "143135.94",
+      "credit": null,
+      "date": "2026-11-05",
+      "debit": "3592.11",
+      "description": "ATM WDL SYNTHETIC ATM 85",
+      "n": 7,
+      "reference": "SYN652488"
+    },
+    {
+      "balance": "120156.14",
+      "credit": null,
+      "date": "2026-11-09",
+      "debit": "22979.80",
+      "description": "BILL PAY DEMO UTILITY 13",
+      "n": 8,
+      "reference": "SYN584012"
+    },
+    {
+      "balance": "120039.44",
+      "credit": null,
+      "date": "2026-11-09",
+      "debit": "116.70",
+      "description": "UPI-DEMO MERCHANT 71",
+      "n": 9,
+      "reference": "SYN136371"
+    },
+    {
+      "balance": "97018.50",
+      "credit": null,
+      "date": "2026-11-10",
+      "debit": "23020.94",
+      "description": "IMPS-TEST PAYEE 67",
+      "n": 10,
+      "reference": "SYN091410"
+    },
+    {
+      "balance": "93394.53",
+      "credit": null,
+      "date": "2026-11-11",
+      "debit": "3623.97",
+      "description": "NEFT-SYNTH TRADERS 31",
+      "n": 11,
+      "reference": "SYN658186"
+    },
+    {
+      "balance": "83383.92",
+      "credit": null,
+      "date": "2026-11-11",
+      "debit": "10010.61",
+      "description": "POS SYNTHETIC STORE 32",
+      "n": 12,
+      "reference": "SYN881818"
+    },
+    {
+      "balance": "104267.27",
+      "credit": "20883.35",
+      "date": "2026-11-13",
+      "debit": null,
+      "description": "INTEREST CREDIT SYNTHETIC",
+      "n": 13,
+      "reference": "SYN178856"
+    },
+    {
+      "balance": "133116.29",
+      "credit": "28849.02",
+      "date": "2026-11-16",
+      "debit": null,
+      "description": "UPI-DEMO REFUND",
+      "n": 14,
+      "reference": "SYN600850"
+    },
+    {
+      "balance": "110072.72",
+      "credit": null,
+      "date": "2026-11-17",
+      "debit": "23043.57",
+      "description": "POS SYNTHETIC STORE 73",
+      "n": 15,
+      "reference": "SYN230595"
+    },
+    {
+      "balance": "97075.67",
+      "credit": null,
+      "date": "2026-11-19",
+      "debit": "12997.05",
+      "description": "UPI-DEMO MERCHANT 50",
+      "n": 16,
+      "reference": "SYN950351"
+    },
+    {
+      "balance": "89429.02",
+      "credit": null,
+      "date": "2026-11-21",
+      "debit": "7646.65",
+      "description": "IMPS-TEST PAYEE 93",
+      "n": 17,
+      "reference": "SYN154517"
+    },
+    {
+      "balance": "99934.69",
+      "credit": "10505.67",
+      "date": "2026-11-21",
+      "debit": null,
+      "description": "SALARY SYNTHETIC EMPLOYER LTD",
+      "n": 18,
+      "reference": "SYN197524"
+    },
+    {
+      "balance": "122332.59",
+      "credit": "22397.90",
+      "date": "2026-11-22",
+      "debit": null,
+      "description": "NEFT-SYNTH CUSTOMER",
+      "n": 19,
+      "reference": "SYN095690"
+    },
+    {
+      "balance": "113312.60",
+      "credit": null,
+      "date": "2026-11-23",
+      "debit": "9019.99",
+      "description": "ATM WDL SYNTHETIC ATM 59",
+      "n": 20,
+      "reference": "SYN200268"
+    },
+    {
+      "balance": "126688.66",
+      "credit": "13376.06",
+      "date": "2026-11-23",
+      "debit": null,
+      "description": "UPI-DEMO REFUND",
+      "n": 21,
+      "reference": "SYN785221"
+    },
+    {
+      "balance": "122777.11",
+      "credit": null,
+      "date": "2026-11-27",
+      "debit": "3911.55",
+      "description": "BILL PAY DEMO UTILITY 24",
+      "n": 22,
+      "reference": "SYN427759"
+    },
+    {
+      "balance": "118151.20",
+      "credit": null,
+      "date": "2026-11-28",
+      "debit": "4625.91",
+      "description": "BILL PAY DEMO UTILITY 33",
+      "n": 23,
+      "reference": "SYN823923"
+    },
+    {
+      "balance": "93404.50",
+      "credit": null,
+      "date": "2026-11-30",
+      "debit": "24746.70",
+      "description": "UPI-DEMO MERCHANT 06",
+      "n": 24,
+      "reference": "SYN234948"
+    }
+  ]
+}
