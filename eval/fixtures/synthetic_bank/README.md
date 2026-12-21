@@ -21,6 +21,6 @@ float; the XLSX stores amounts as text cells for the same reason. Regenerate wit
     python -m eval.synthetic_bank --out eval/fixtures/synthetic_bank
 
 (needs the optional `eval` extra: `pip install -e ".[eval]"`). The ground truth is byte-for-byte
-deterministic for a seed. PDFs are generated without timestamps but are only tested by content,
+deterministic for a seed. PDFs and XLSX files are only tested by content (XLSX zip entries carry the build time),
 because library versions may change their bytes. `MANIFEST.json` records hashes of the
 deterministic JSON only.

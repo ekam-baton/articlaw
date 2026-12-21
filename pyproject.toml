@@ -24,6 +24,14 @@ dev = [
   "mypy==2.3.1",
   "ruff==0.16.9",
 ]
+# Evaluation-only: builds the synthetic fixtures (T-007). Never a runtime dependency of the
+# application; tests that need it skip explicitly when it is absent. Pins and licences: docs/MODELS.md.
+eval = [
+  "reportlab==5.0.1",
+  "Pillow==13.0.0.post1",
+  "openpyxl==3.1.5",
+  "pypdf==6.17.0",
+]
 
 [tool.setuptools.packages.find]
 # Flat layout (MS 4.2). Add tools*, utilities*, bot* when those packages exist.

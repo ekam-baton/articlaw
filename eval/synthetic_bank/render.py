@@ -118,20 +118,72 @@ def _degrade(image: Image, rng: random.Random, *, skew: bool, noise: bool) -> Im
     return image
 
 
+def _image_only_pdf(jpegs: list[tuple[bytes, int, int]], statement: Statement) -> bytes:
+    """Assemble a minimal PDF whose pages are nothing but one JPEG each.
+
+    Written by hand (no PDF library) so there is genuinely no font, no text operator, no
+    annotation and no timestamp anywhere in the file; the output is also deterministic.
+    """
+    title = f"{MARKER} ({statement.layout}, scanned)"
+    objects: list[bytes] = []
+
+    def add(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)
+
+    info = add(
+        b"<< /Title <"
+        + (b"\xfe\xff" + title.encode("utf-16-be")).hex().encode()
+        + b"> /Subject (SYNTHETIC) /Keywords (SYNTHETIC) /Author (synthetic-fixture-generator) >>"
+    )
+    catalog = add(b"")  # filled in once the page tree id is known
+    tree = add(b"")
+    kids: list[int] = []
+    for data, width, height in jpegs:
+        image = add(
+            f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+            f"/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode "
+            f"/Length {len(data)} >>\nstream\n".encode()
+            + data
+            + b"\nendstream"
+        )
+        draw = f"q {PAGE_WIDTH} 0 0 {PAGE_HEIGHT} 0 0 cm /Im0 Do Q".encode()
+        content = add(f"<< /Length {len(draw)} >>\nstream\n".encode() + draw + b"\nendstream")
+        kids.append(
+            add(
+                f"<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 {PAGE_WIDTH} {PAGE_HEIGHT}] "
+                f"/Resources << /XObject << /Im0 {image} 0 R >> >> "
+                f"/Contents {content} 0 R >>".encode()
+            )
+        )
+    objects[catalog - 1] = f"<< /Type /Catalog /Pages {tree} 0 R >>".encode()
+    refs = " ".join(f"{k} 0 R" for k in kids)
+    objects[tree - 1] = f"<< /Type /Pages /Count {len(kids)} /Kids [{refs}] >>".encode()
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root {catalog} 0 R /Info {info} 0 R >>\n"
+        f"startxref\n{xref}\n%%EOF\n"
+    ).encode()
+    return bytes(out)
+
+
 def render_scanned_pdf(
     statement: Statement, *, seed: int, skew: bool = True, noise: bool = True
 ) -> bytes:
     """An image-only PDF: each page is one JPEG, with no text, fonts or annotations."""
-    from reportlab.lib.utils import ImageReader
-
     rng = random.Random(f"scan-{seed}")  # noqa: S311 - reproducible degradation
-    buffer = io.BytesIO()
-    pdf = _canvas(buffer, statement, "scanned", None)
+    pages: list[tuple[bytes, int, int]] = []
     for page in paginate(statement):
         image = _degrade(raster_page(page), rng, skew=skew, noise=noise)
         jpeg = io.BytesIO()
-        image.save(jpeg, format="JPEG", quality=45, optimize=False)
-        pdf.drawImage(ImageReader(io.BytesIO(jpeg.getvalue())), 0, 0, PAGE_WIDTH, PAGE_HEIGHT)  # type: ignore[attr-defined]
-        pdf.showPage()  # type: ignore[attr-defined]
-    pdf.save()  # type: ignore[attr-defined]
-    return buffer.getvalue()
+        image.save(jpeg, format="JPEG", quality=45)
+        pages.append((jpeg.getvalue(), image.width, image.height))
+    return _image_only_pdf(pages, statement)
