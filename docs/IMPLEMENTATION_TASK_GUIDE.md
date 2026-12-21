@@ -1,8 +1,10 @@
 # ARTICLAW — Implementation Task Guide
 
-**Version 2.0 | 12 December 2026 | Smartphone-first | Free tools | Synthetic data only**
+**Version 2.1 (draft) | 18 December 2026 | Smartphone-first | Free tools | Synthetic data only**
 
-This guide turns Master Specification v3.1 (docs/MASTER_SPECIFICATION.md, cited as "MS §n") into small, sequential tasks. It replaces Task Guide v1.0. Task status lives in docs/TASKS.md; this guide holds the full scope, acceptance criteria, tests and security requirements.
+*v2.1 additions (T-006 reconciliation, T-020 amendment, T-032 durable policy persistence, T-033 to T-037 external agent access) are proposals until the owner merges the proposing PR and accepts D-039 to D-043. Task IDs T-000 to T-031 are unchanged.*
+
+This guide turns Master Specification v3.2 draft (docs/MASTER_SPECIFICATION.md, cited as "MS §n") into small, sequential tasks. It replaces Task Guide v1.0. Task status lives in docs/TASKS.md; this guide holds the full scope, acceptance criteria, tests and security requirements.
 
 ## 1. Working method
 
@@ -10,6 +12,7 @@ This guide turns Master Specification v3.1 (docs/MASTER_SPECIFICATION.md, cited 
 - Use synthetic data only. Never paste client documents, client details, secrets, bot tokens, API keys or local configuration into GitHub or any AI chat.
 - Work in order. A task starts only when its dependencies are MERGED. Do not skip acceptance criteria.
 - One agent implements one task on one branch (`task/T-0xx-short-name`). The owner merges. The roles, risk tiers, review protocol and token-saving rules are in MS §15 and AGENTS.md; they are not repeated here.
+- **External agent access (MCP and platform consumers) is a separate, parallel track** (section 13B, T-033 to T-037). It is proposed, not implemented, and no task in it is a dependency of any W1 task (T-007 to T-020).
 - **OCRia (T-011) and BitNet.cpp (T-018) are optional.** Skipping either must not block any other task, and the base application, its tests and digital-PDF processing must work without them.
 
 ## 2. Standard task template
@@ -56,6 +59,12 @@ Small, reviewable diff. Tests pass in CI. No secrets or client data. Docs and ha
 | T-029 | PDF compressor (U1) | T-001 | no | R2 |
 | T-030 | Compliance due-date calendar | T-025 | no | R2 |
 | T-031 | Operational hardening and licence audit | T-020 | no | R2 |
+| T-032 | Durable policy persistence (follow-up to T-005 and T-006) | T-005, T-006 | no | R3 |
+| T-033 | Stable external tool contract (design) | T-005, T-006 | no | R3 |
+| T-034 | MCP server | T-033, T-014 | no | R3 |
+| T-035 | Google ADK consumer validation | T-034 | no | R2 |
+| T-036 | Microsoft Agent Framework consumer validation | T-034 | no | R2 |
+| T-037 | Claude and other compatible client validation | T-034 | yes | R2 |
 
 Parallel work is allowed only when two tasks' file sets are disjoint and the owner records both claims. Example: T-016 (`bot/`) and T-017 (`core/llm/`). Sequential is the default because free usage limits and one reviewer make parallel work rarely worth it.
 
@@ -211,26 +220,51 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 - Heuristic redaction is documented as imperfect in code and UI text.
 
 ### T-006 — SQLite job store, migrations and dummy job
-**Risk tier:** R2 | **Depends on:** T-003, T-004, T-005 | **Spec:** MS §4.4, §11
+**Risk tier:** R2 | **Depends on:** T-003, T-004, T-005 | **Spec:** MS §4.4, §11 | **Design record:** docs/design/T-006-job-store-design.md (PROPOSED; D-042, D-043 open)
 
-**Objective.** Persist jobs and prove the foundation end to end with a dummy pipeline before any real parsing.
+**Objective.** Persist jobs and prove the foundation end to end with a dummy pipeline before any real parsing. The task must stay practical: it is a foundation for W1, not a distributed-systems project.
 
-**Scope.**
-- Versioned SQL migrations; job table; persisted state transitions using T-003; checkpoints; idempotency keys.
-- Minimal worker process running a dummy multi-stage job; cancellation; resume after interruption.
-- Audit events for transitions (T-004). No document content in the database beyond what later tasks explicitly add.
+**Scope (core).**
+- Versioned SQL migrations; job table; persisted state transitions using T-003; transition history; checkpoints; idempotency keys.
+- A minimal worker process running a dummy multi-stage job; cancellation; resume after interruption.
+- Audit events for transitions (T-004), written so that a crash cannot leave a state change without an audit trail or the reverse unreported.
+- No document content in the database beyond what later tasks explicitly add.
+
+**Scope (hardening proposed in the design record).** Each item below exists only because of a named requirement in design section 2; the owner may drop or simplify items (O-13, O-15) before T-006 is marked READY:
+- Two-phase audit-first writer with a `pending_ops` table and positive-evidence reconciliation after a crash.
+- Single-worker exclusion with a lease, fencing and heartbeat (alternative under O-13: an exclusive OS file lock, which would remove the lease, heartbeat and fencing code).
+- A `run_bounded` helper so a hung step or hung teardown cannot stall the worker indefinitely, with a bounded exit (exit code 75 via `os._exit`) when cleanup cannot finish.
+- Maintenance mode flag, refused writes while set.
+
+**Out of scope.** Durable policy persistence (T-032); backup, restore and external head-hash storage (T-020); review UI and any approval path (T-014); any MCP or agent interface (T-033 onwards). The worker has no production approval path.
+
+**`run_bounded` and teardown rules (normative for implementation and tests).**
+- The decision cell has the states PENDING, COMPLETED, FAILED and ABANDONED, guarded by a mutex. The first transition out of PENDING wins; later attempts are no-ops.
+- A waiter wake-up is only a hint. After any wake-up the main thread takes the mutex and reads the cell. If the cell is COMPLETED or FAILED it uses the result. If it is still PENDING it compares the injected monotonic clock with the deadline: before the deadline it waits again for the remaining time; only at or after the deadline may it transition PENDING to ABANDONED. An early or spurious wake-up never abandons.
+- After recording COMPLETED or FAILED the helper never touches its guarded resource again. After ABANDONED (a helper that has started and whose deadline genuinely expired) the helper keeps ownership of the guarded resource permanently, the main thread never accesses it again, late helper results are discarded, and an abandoned step is never retried in-process. A refused registration (helper never started) is a different case, described in the helper registry bullet below.
+- Test barriers and hooks sit before mutex acquisition, never inside the critical section, and carry their own timeouts so a test cannot deadlock.
+- Production helper registry: registration (closed check, cap check, thread creation, entry and start) is one critical section under the registry lock; a failed or refused registration (Case A: registry closed, cap exceeded or thread start failure, raised as `RegistryClosed`, `TooManyHelpers` or `HelperStartFailed`) means the helper never started: `fn` is never invoked, the main thread keeps ownership of the resource, no thread or entry remains, and the state is not ABANDONED. Teardown closes the registry under the same lock before its final snapshot. A helper never removes its own entry. Entries are removed only by a reap that confirms the thread has terminated, so teardown can never miss a helper that has recorded its outcome but is still unwinding. Completed handles are reaped at the next `run_bounded` call, after a terminal state is observed, and at teardown, so they do not accumulate; the cap (`MAX_HELPERS`, 8) is checked after a reap. Diagnostics live in a bounded ring buffer (16 entries of step, final state, deadline, exception type name; no content) and a leak flag records helpers still alive at teardown.
+- Bounded teardown: closing connections and releasing resources follows the ownership rules in the design record and is time-bounded; on overrun the process exits with the bounded exit rather than hanging.
 
 **Acceptance criteria.**
 - A dummy job passes CREATED to EXPORTED through legal transitions; illegal attempts fail.
 - Killing the worker mid-job leaves a job that resumes or fails with a clear reason.
 - Migrations apply from an empty database and are idempotent.
 - The audit chain verifies after the run.
+- Idempotent replays of the same request produce no duplicate transition or audit event.
+- Two workers cannot run the same job at once (by lease or OS lock, per O-13).
+- `run_bounded`: a spurious wake-up with an unexpired deadline does not abandon; only an expired deadline abandons; the first transition wins; no helper access after a terminal state is recorded; Case B: a hung step whose helper has started is abandoned after the genuine deadline, the helper keeps the resource, the main thread never touches it again, the late result is discarded, and the step is never retried; Case A: a refused registration is never reported or tested as ABANDONED and leaves resource ownership with the main thread; teardown completes within its bound or exits with the bounded exit; completed helper handles are reaped and the registry does not grow across many runs; teardown still finds a helper that recorded a terminal state but has not yet terminated; teardown first closes the registry atomically under the registry lock (closing flag, reap and final snapshot in one critical section), so no helper can register or start after closure or between closure and the snapshot, a registration after closure is refused (Case A) without starting a thread or leaving a handle, and all registered helpers are joined within the one overall teardown deadline; diagnostics and the leak flag are populated.
 
 **Tests.**
-- Integration tests on a temporary database; kill/resume test; migration test.
+- Integration tests on a temporary database; kill/resume test; migration test; crash-point tests for the two-phase writer.
+- Registry-closing tests: no registration after closure; no helper can start between closure and the final snapshot (barrier before lock acquisition, both orderings); registered helpers are joined within the overall deadline; a failed registration (start failure, cap, closed; Case A) leaves no orphan thread or registry entry, `fn` is not invoked and the main thread keeps the resource; separate Case B tests cover a started helper whose deadline expires (ABANDONED, helper keeps the resource, no main-thread access, late result discarded, no retry); neither case's tests replace the other's.
+- `run_bounded` tests use a shared fake timeline (a simulated timeout advances the injected monotonic clock; a spurious wake-up does not), barriers before mutex acquisition, and a spy asserting no hook runs under the mutex. Subprocess termination is proved with a real child process.
+- No test may depend on real elapsed time beyond short, bounded waits.
 
 **Security requirements.**
-- Database lives in the ignored workspace; parameterised SQL only.
+- Database lives in the ignored workspace; parameterised SQL only; no document content, secrets or tokens in rows, logs or exception text; audit names follow `core/audit.py` rules.
+
+**Size and ordering.** The hardened scope is large for a phone-reviewed PR. The owner may split it into two PRs (O-15): store, writer and reconciliation first; worker, lease and `run_bounded` second. T-006 is not READY until O-13 and O-15 are decided and the owner sets READY.
 
 ## 7. Phase 2 - Workflow W1 (bank statement to Excel)
 
@@ -550,6 +584,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 **Scope.**
 - Documented Windows install; launch-time warning when device encryption cannot be confirmed.
 - Backup and restore procedure and a restore test on a separate location; external storage of the audit head hash.
+- Backup and restore of the T-006 job store (carried from design record section 11): use the maintenance mode flag, take a consistent copy, verify the audit chain and job store head after restore, and refuse to start workers on a mismatch.
 - docs/SOPs/W1 and docs/runbook.md; shadow-mode log template (time saved, corrections, exceptions).
 - Run the private evaluation locally. Update maturity labels honestly (WINDOWS-VALIDATED only where run).
 - Before real client data: owner completes the pilot checklist, including the repository-visibility decision.
@@ -768,6 +803,55 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 
 **Security requirements.**
 - Review repository history and visibility before any pilot.
+
+## 13A. Durable policy persistence (follow-up to T-005 and T-006, proposed)
+
+T-032 is not part of the external agent track (section 13B). It does not block W1.
+
+### T-032 — Durable policy persistence
+**Risk tier:** R3 | **Depends on:** T-005, T-006 | **Spec:** MS §4.1, §5
+**Objective.** Persist policy decisions and approvals so they survive restarts and are auditable. Follow-up that T-006 deliberately excludes.
+**Scope.** Storage of policy state and approval records through the T-006 store; migrations; audit events. No new policy rules.
+**Acceptance criteria.** Approvals and decisions survive restart; replay is idempotent; audit chain verifies; expired approvals are refused.
+**Tests.** Temporary-database integration tests; tamper and expiry tests.
+**Security requirements.** No content in rows; fail closed on missing or unreadable state.
+
+## 13B. External agent access (parallel track, proposed)
+
+**Status.** Proposed in v2.1 (D-039 to D-041, MS §20). Nothing here is implemented. None of T-033 to T-037 is a dependency of any W1 task and none may delay T-007 to T-020. Task IDs T-033 to T-037 are reserved for this track by the proposing PR; the owner confirms them by merging.
+
+**Common security requirements (T-033 to T-037).** Strict input schemas for every tool; no arbitrary shell, unrestricted filesystem or direct database access; the policy gate (T-005) runs on every operation and fails closed; no cloud transfer without policy permission and explicit approval; no document or client content in logs; professional outputs stay DRAFT and need human review before export; external callers cannot approve or export-approve in the first contract; tests prove each bypass attempt fails; Articlaw job records are the source of truth.
+
+### T-033 — Stable external tool contract (design)
+**Risk tier:** R3 | **Depends on:** T-005, T-006 | **Spec:** MS §20
+**Objective.** Define the stable, versioned operations and schemas through which any external agent may use Articlaw, independent of transport.
+**Scope.** Document and (only if the owner then asks) type-define: discover tools; submit job; job status; bounded result reference; validation, review and evidence summaries. Decide O-14 (transport, authentication, what may be returned to an agent). Define error codes, size limits and the audit record for each call.
+**Acceptance criteria.** Contract reviewed by architect and security reviewer; O-14 decided or defaults recorded; no approval or export-approval operation; every operation names its policy check.
+**Tests.** Schema examples validated; negative examples listed.
+**Security requirements.** As common requirements; separate data-flow boundaries documented.
+
+### T-034 — MCP server
+**Risk tier:** R3 | **Depends on:** T-033, T-014 | **Spec:** MS §20
+**Objective.** Expose the T-033 contract over MCP as a thin adapter over the shared core.
+**Scope.** Server module with no business logic; schema validation; authentication per O-14; audit of every call.
+**Acceptance criteria.** Only contract operations exist; injected, oversized, malformed and path-traversal arguments are rejected; policy, audit and review gates cannot be bypassed; result bytes are never returned unless O-14 allows.
+**Tests.** Negative security tests for each bypass route; contract tests; core-without-MCP-dependency CI job still passes.
+**Security requirements.** Optional dependency, licence recorded in docs/MODELS.md before adoption; no secrets in logs.
+
+### T-035 — Google ADK consumer validation
+**Risk tier:** R2 | **Depends on:** T-034
+**Objective.** Show a Google ADK agent can use the MCP server through the contract with every control intact. Uses synthetic data only; no native adapter unless a concrete gap is documented.
+**Acceptance criteria.** Recorded run on synthetic data; controls not bypassed; gaps listed.
+
+### T-036 — Microsoft Agent Framework consumer validation
+**Risk tier:** R2 | **Depends on:** T-034
+**Objective.** As T-035 for Microsoft Agent Framework.
+**Acceptance criteria.** As T-035.
+
+### T-037 — Claude and other compatible client validation (OPTIONAL)
+**Risk tier:** R2 | **Depends on:** T-034
+**Objective.** Validate Claude or another MCP-capable client only when a concrete client or requirement exists. Skipping it blocks nothing.
+**Acceptance criteria.** As T-035.
 
 ## 14. First prompts
 

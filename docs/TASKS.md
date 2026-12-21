@@ -6,7 +6,10 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 
 **Claiming rule.** An agent may start a task only if its status is `READY` and every dependency is `MERGED`. The owner or architect sets `CLAIMED` with the agent name and branch before work starts. A claimed task is closed to other agents (MS §15.3). Only the claim holder edits its row, and only in the last commit of its PR (MS §16, ledger-file rule).
 
-**Status notes (verified against GitHub, 13 Dec 2026; T-004 and T-005 re-verified 16 Dec 2026).**
+**Status notes (verified against GitHub, 13 Dec 2026; T-004 and T-005 re-verified 16 Dec 2026; ledger reconciled 18 Dec 2026 against `main` at 7098dac with no open PRs).**
+- 18 Dec 2026 reconciliation: T-004 and T-005 moved from `IN_REVIEW` to `MERGED` because every PR for them is merged. Maturity labels are unchanged. The owner should confirm that the owner-reported reviews are accepted as closing both tasks.
+- T-006 stays `BACKLOG`. A proposed design is in docs/design/T-006-job-store-design.md; the task is not `READY` until the owner decides O-13 and O-15.
+- T-032 (durable policy persistence) is proposed and `BACKLOG`; it follows T-006 and does not block W1. T-033 to T-037 are the proposed external-agent track (D-039 to D-041), `BACKLOG`, and are not dependencies of any W1 task. T-032 is not part of that track.
 - T-000 stays `READY`: the documentation PR (#1) and `.gitignore` hardening are merged, but D-017 (licence decision) and the repository-settings record (O-10: no branch protection or ruleset on `main` yet) are still owner actions. T-001 was started on the strength of the merged docs; T-000 is not fully closed.
 - T-001 `MERGED` (PR #2); CI green on `main`.
 - T-002 `MERGED` (PR #4); hardening merged in PRs #5 and #6 (exact negation, order-independent exact `total()`, canonical zeros). It is R3. ChatGPT's source review found no blocking defect (owner-reported 16 Dec 2026; the review text is not in the repository; no independent test execution is claimed). Maturity stays TESTED.
@@ -22,8 +25,8 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-001 | Project skeleton, quality tooling and CI | MERGED | TESTED | R2 | T-000 | Claude / task/T-001-skeleton |
 | T-002 | Decimal money module | MERGED | TESTED (source review: no blocking defect) | R3 | T-001 | Claude / task/T-002-decimal-money (PR #4); hardening PRs #5, #6 |
 | T-003 | Job state machine | MERGED | TESTED | R2 | T-001 | Claude / task/T-003-job-state-machine (PR #7) |
-| T-004 | Audit log with hash chain | IN_REVIEW | TESTED (source review: CONDITIONAL PASS; head export and Windows validation outstanding) | R3 | T-001 | Claude / task/T-004-full-chain-verify (merged, PR #13) |
-| T-005 | Sensitivity classes and policy gate | IN_REVIEW | TESTED (source review: PASS with documented limitations) | R3 | T-004 | Claude / PRs #11, #14, #15, #16 (all merged) |
+| T-004 | Audit log with hash chain | MERGED | TESTED (source review: CONDITIONAL PASS; head export and Windows validation outstanding) | R3 | T-001 | Claude / task/T-004-full-chain-verify (merged, PR #13) |
+| T-005 | Sensitivity classes and policy gate | MERGED | TESTED (source review: PASS with documented limitations) | R3 | T-004 | Claude / PRs #11, #14, #15, #16 (all merged) |
 | T-006 | SQLite job store, migrations and dummy job | BACKLOG | PLANNED | R2 | T-003, T-004, T-005 | — |
 | T-007 | Synthetic bank statement fixture generator | BACKLOG | PLANNED | R2 | T-002 | — |
 | T-008 | Document ingestion and workspace safety | BACKLOG | PLANNED | R3 | T-004, T-006 | — |
@@ -50,6 +53,12 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-029 | PDF compressor (U1) | BACKLOG | PLANNED | R2 | T-001 | — |
 | T-030 | Compliance due-date calendar | BACKLOG | PLANNED | R2 | T-025 | — |
 | T-031 | Operational hardening and licence audit | BACKLOG | PLANNED | R2 | T-020 | — |
+| T-032 | Durable policy persistence (proposed) | BACKLOG | PLANNED | R3 | T-005, T-006 | — |
+| T-033 | Stable external tool contract (proposed) | BACKLOG | PLANNED | R3 | T-005, T-006 | — |
+| T-034 | MCP server (proposed) | BACKLOG | PLANNED | R3 | T-033, T-014 | — |
+| T-035 | Google ADK consumer validation (proposed) | BACKLOG | PLANNED | R2 | T-034 | — |
+| T-036 | Microsoft Agent Framework consumer validation (proposed) | BACKLOG | PLANNED | R2 | T-034 | — |
+| T-037 | Claude and other compatible client validation (OPTIONAL, proposed) | BACKLOG | PLANNED | R2 | T-034 | — |
 
 ## Headline acceptance criteria
 
@@ -90,6 +99,8 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - Dummy job completes legal path
 - Interrupted job resumes or fails clearly
 - Audit verifies afterwards
+- Idempotent replay creates no duplicate transition or audit event; one worker per job
+- `run_bounded`: spurious wake-up never abandons, only an expired deadline does; first transition wins; no helper access after a terminal state; no retry after ABANDONED; bounded teardown; registry does not accumulate (design record; O-13, O-15 undecided)
 
 ### Phase 2 - Workflow W1 (bank statement to Excel)
 
@@ -213,8 +224,26 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 - Performance and security tests
 - Pilot checklist
 
+### Durable policy persistence (proposed follow-up)
+
+**T-032 Durable policy persistence** (Spec: MS §4.1, §5)
+- Approvals and decisions survive restart; fail closed on missing state
+
+### External agent access (proposed parallel track, T-033 to T-037)
+
+**T-033 Stable external tool contract** (Spec: MS §20)
+- Versioned operations and schemas; O-14 decided; no approval operation exposed
+
+**T-034 MCP server** (Spec: MS §20)
+- Thin adapter; every call validated, policy-checked and audited; negative bypass tests
+
+**T-035 Google ADK consumer validation** / **T-036 Microsoft Agent Framework consumer validation** / **T-037 Other compatible clients (OPTIONAL)**
+- Synthetic-data run through the contract with all controls intact; gaps recorded
+
 ## Sequencing notes
 - T-011 and T-018 each begin with a verification document merged in its own PR, before adapter code.
 - T-016 and T-017 touch disjoint files and may run in parallel only with two recorded claims and owner approval.
 - T-020 needs the Windows laptop. T-021 onward waits for W1 to pass shadow mode.
 - T-027 (amount formatter) depends only on T-002 and may be pulled earlier if useful.
+- T-033 to T-037 (external agent access, MS §20, guide section 13B) are a parallel track. They must not delay or block T-007 to T-020. T-032 (durable policy persistence, guide section 13A) is separate and follows T-006, as does T-033; T-034 follows T-033 and T-014; T-035 to T-037 follow T-034; T-037 is optional.
+- T-020 also carries job-store backup and restore (design record section 11).
