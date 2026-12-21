@@ -14,6 +14,7 @@ from .layouts import PAGE_HEIGHT, PAGE_WIDTH, Line, Page, Rect, Text, paginate
 from .model import MARKER, Statement
 
 if TYPE_CHECKING:
+    from PIL import ImageDraw, ImageFont
     from PIL.Image import Image
 
 __all__ = ["raster_page", "render_digital_pdf", "render_scanned_pdf"]
@@ -71,20 +72,10 @@ def raster_page(page: Page, *, dpi: int = _SCAN_DPI) -> Image:
     scale = dpi / 72
     image = Image.new("L", (round(PAGE_WIDTH * scale), round(PAGE_HEIGHT * scale)), 255)
     draw = ImageDraw.Draw(image)
-    anchors = {"l": "ls", "r": "rs", "c": "ms"}
     for item in page:
         if isinstance(item, Text):
             font = ImageFont.load_default(size=max(6, round(item.size * scale)))
-            position = (item.x * scale, item.y * scale)
-            draw.text(position, item.text, fill=0, font=font, anchor=anchors[item.align])
-            if item.bold:  # the bundled font has one weight: overstrike for emphasis
-                draw.text(
-                    (position[0] + 1, position[1]),
-                    item.text,
-                    fill=0,
-                    font=font,
-                    anchor=anchors[item.align],
-                )
+            _draw_text(draw, item, font, scale)
         elif isinstance(item, Line):
             draw.line(
                 [item.x1 * scale, item.y1 * scale, item.x2 * scale, item.y2 * scale],
@@ -103,6 +94,26 @@ def raster_page(page: Page, *, dpi: int = _SCAN_DPI) -> Image:
                 width=max(1, round(item.width * scale)),
             )
     return image
+
+
+def _draw_text(
+    draw: ImageDraw.ImageDraw, item: Text, font: ImageFont.FreeTypeFont, scale: float
+) -> None:
+    """Draw one text item. The bundled font has no em dash, so a dash is drawn as a rule."""
+    parts = item.text.split("—")
+    dash = font.size  # an em is one font size wide
+    widths = [draw.textlength(part, font=font) for part in parts]
+    total = sum(widths) + dash * (len(parts) - 1)
+    x = item.x * scale - {"l": 0.0, "c": total / 2, "r": total}[item.align]
+    baseline = item.y * scale
+    for index, part in enumerate(parts):
+        for offset in (0, 1) if item.bold else (0,):  # one weight only: overstrike for bold
+            draw.text((x + offset, baseline), part, fill=0, font=font, anchor="ls")
+        x += widths[index]
+        if index < len(parts) - 1:
+            mid = baseline - font.size * 0.3
+            draw.line([x, mid, x + dash, mid], fill=0, width=max(1, round(font.size / 9)))
+            x += dash
 
 
 def _degrade(image: Image, rng: random.Random, *, skew: bool, noise: bool) -> Image:
