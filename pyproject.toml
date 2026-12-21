@@ -28,7 +28,7 @@ dev = [
 # application; tests that need it skip explicitly when it is absent. Pins and licences: docs/MODELS.md.
 eval = [
   "reportlab==5.0.1",
-  "Pillow==13.0.0.post1",
+  "Pillow==13.0.0",
   "openpyxl==3.1.5",
   "pypdf==6.17.0",
 ]
