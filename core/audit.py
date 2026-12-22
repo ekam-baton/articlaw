@@ -65,6 +65,7 @@ __all__ = [
     "AuditError",
     "AuditLog",
     "AuditSchemaError",
+    "AuditSnapshot",
     "HeadExport",
     "LaunchCheck",
     "VerifyFailure",
@@ -443,8 +444,13 @@ def _failure(kind: VerifyFailure, count: int, prev: str) -> VerifyResult:
     return VerifyResult(False, count, prev, kind, count)
 
 
-def _verify_fd(fd: int, expected: HeadExport | None) -> VerifyResult:
-    """Verify the whole chain from an already locked descriptor."""
+def _verify_fd(
+    fd: int, expected: HeadExport | None, collect: list[AuditEntry] | None = None
+) -> VerifyResult:
+    """Verify the whole chain from an already locked descriptor.
+
+    When ``collect`` is given, every verified entry is appended to it (used by ``iter_entries``).
+    """
     os.lseek(fd, 0, os.SEEK_SET)
     prev = GENESIS_HASH
     count = 0
@@ -481,6 +487,8 @@ def _verify_fd(fd: int, expected: HeadExport | None) -> VerifyResult:
                 return _failure(VerifyFailure.HASH_MISMATCH, count, prev)
             prev = entry.entry_hash
             count += 1
+            if collect is not None:
+                collect.append(entry)
             if expected and count == expected.entries:
                 at_expected = prev
     if expected is not None:
@@ -639,12 +647,44 @@ class AuditLog:
             _fsync_directory(self._path.parent)
         return replace(result, recorded=True)
 
+    def iter_entries(self) -> AuditSnapshot:
+        """Return every entry of a fully verified chain. READ ONLY; never writes or repairs.
+
+        Opens the file read-only under a shared lock and verifies the whole chain first. A missing
+        file is an empty log. Any damage raises ``AuditCorruptError`` (nothing is returned from a
+        chain that does not verify).
+        """
+        try:
+            fd = _open_fd(self._path, create=False, readonly=True)
+        except FileNotFoundError:
+            return AuditSnapshot((), GENESIS_HASH, -1)
+        except (AuditCorruptError, OSError) as exc:
+            raise AuditCorruptError("audit log is not readable") from exc
+        try:
+            with _locked(fd, shared=True):
+                entries: list[AuditEntry] = []
+                result = _verify_fd(fd, None, entries)
+        finally:
+            os.close(fd)
+        if not result.ok:
+            raise _refuse_damaged(result)
+        return AuditSnapshot(tuple(entries), result.head_hash, result.entries - 1)
+
     def export_head(self) -> HeadExport:
         """Entry count and head hash of a verified chain, to be stored off this machine."""
         result = self.verify()
         if not result.ok:
             raise AuditCorruptError("refusing to export the head of a log that fails verification")
         return HeadExport(entries=result.entries, head_hash=result.head_hash)
+
+
+@dataclass(frozen=True, slots=True)
+class AuditSnapshot:
+    """Immutable, fully verified view of the log at one moment (T-006A)."""
+
+    entries: tuple[AuditEntry, ...]
+    head_hash: str  # hash of the last entry (genesis when empty)
+    head_seq: int  # sequence of the last entry (-1 when empty)
 
 
 @dataclass(frozen=True, slots=True)
