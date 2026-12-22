@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Final
 
 from core.audit import GENESIS_HASH, AuditEntry, AuditLog, AuditSnapshot
-from core.migrations import MIGRATIONS, Migration, apply_migrations
+from core.migrations import MIGRATIONS, apply_migrations
 from core.state_machine import (
     IdempotencyConflict,
     IllegalTransition,
@@ -62,6 +62,7 @@ from core.state_machine import (
 )
 
 __all__ = [
+    "ConfirmationPending",
     "ACTORS",
     "DatabaseBehindAudit",
     "IdempotencyConflict",
@@ -113,6 +114,12 @@ class StaleBase(JobStoreError):
 
 class JobStoreCorruptError(JobStoreError):
     """A row, an audit event or their relationship is invalid. Fatal; nothing is repaired."""
+
+
+class ConfirmationPending(JobStoreError):
+    """The transition COMMITTED, but its confirmation step could not run (for example the database
+    was busy). Nothing is lost or duplicated: call the same operation again with the SAME key; it
+    is replayed, not repeated, and completes the confirmation. ``reconcile()`` also completes it."""
 
 
 class DatabaseBehindAudit(JobStoreCorruptError):
@@ -372,7 +379,6 @@ class JobStore:
         workspace: Path | str,
         clock: Callable[[], datetime] | None = None,
         fault_hook: Callable[[str], None] | None = None,
-        migrations: tuple[Migration, ...] = MIGRATIONS,
     ) -> None:
         self._path = guard_db_path(workspace, db_path)
         self._audit = audit
@@ -380,7 +386,13 @@ class JobStore:
         self._fault_hook = fault_hook
         self._conn = self._open(self._path)
         self._verify_opened(workspace, db_path)
-        apply_migrations(self._conn, migrations, now=_timestamp(self._clock()))
+        try:
+            # The canonical registry is the only schema source. There is no constructor parameter
+            # for it; tests that need another registry patch ``core.job_store.MIGRATIONS``.
+            apply_migrations(self._conn, MIGRATIONS, now=_timestamp(self._clock()))
+        except BaseException:
+            self._conn.close()  # never leave a connection open when initialisation fails
+            raise
 
     # ------------------------------------------------------------------ connection
 
@@ -648,7 +660,7 @@ class JobStore:
                 n = self._phase2(intent, job_id, raw_key, target, reason, actor)
             except StaleBase:
                 continue
-            self._confirm(job_id, n)
+            self._confirm_after_commit(job_id, n)
             return self.get_job(job_id)
         raise StaleBase("the store kept changing; retry")
 
@@ -688,6 +700,7 @@ class JobStore:
                 deferred = StaleBase("another writer committed first")
             else:
                 try:
+                    self._verify_store_integrity(self._audit.iter_entries())
                     n = self._phase2_body(intent, job_id, raw_key, target, reason, actor, head, now)
                 except (JobStoreError, StateMachineError) as exc:
                     self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
@@ -854,6 +867,19 @@ class JobStore:
         with self._txn():
             self._confirm_in_txn(job_id, n)
 
+    def _confirm_after_commit(self, job_id: str, n: int) -> None:
+        """Phase 3. The transition is already committed, so a busy database is not a failure of
+        the operation: report ``ConfirmationPending`` and let the caller replay the same key."""
+        try:
+            self._confirm(job_id, n)
+        except sqlite3.OperationalError as exc:
+            if self._conn.in_transaction:  # never leave a half-open transaction behind
+                with suppress(sqlite3.Error):
+                    self._conn.execute("ROLLBACK")
+            raise ConfirmationPending(
+                "transition committed; confirmation pending: retry with the same key"
+            ) from exc
+
     def _confirm_in_txn(self, job_id: str, n: int) -> bool:
         """Append ``job.store.committed`` once and set ``conf_state = 1``. True if it changed."""
         row = self._conn.execute(
@@ -895,6 +921,7 @@ class JobStore:
         with self._txn():
             self._maintenance_check()
             snapshot = self._audit.iter_entries()
+            self._verify_store_integrity(snapshot)
             self._audit.append(
                 {
                     "actor": "system",
@@ -948,6 +975,23 @@ class JobStore:
         return ReconcileResult(aborted=aborted, confirmed=confirmed, pending_removed=removed)
 
     # ------------------------------------------------------------------ history validation
+
+    def _verify_store_integrity(self, snapshot: AuditSnapshot) -> None:
+        """Whole-store check run under the write lock before ANY write (create and anchor too).
+
+        Every job is replayed through T-003, every committed row is proven against its audit event
+        and the row bases must chain. A database that disagrees with the audit log (for example the
+        audit log was deleted or replaced) refuses the write, and nothing is appended.
+        """
+        rows = self._all_rows()
+        self._validate_all_jobs(rows)
+        by_seq = {e.seq: e for e in snapshot.entries}
+        previous = GENESIS_HASH
+        for r in rows:
+            _check_row_against_audit(r, by_seq)
+            if r.base != previous:
+                raise JobStoreCorruptError("a committed row does not match its audit event")
+            previous = r.audit_entry_hash
 
     def _validate_all_jobs(self, rows: list[_Row]) -> None:
         """Every job's persisted state must equal the replay of its committed transitions."""
