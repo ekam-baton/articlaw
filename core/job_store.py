@@ -992,6 +992,31 @@ class JobStore:
             if r.base != previous:
                 raise JobStoreCorruptError("a committed row does not match its audit event")
             previous = r.audit_entry_hash
+        self._check_audit_completeness({r.audit_entry_hash for r in rows}, snapshot)
+
+    @staticmethod
+    def _check_audit_completeness(row_hashes: set[str], snapshot: AuditSnapshot) -> None:
+        """The reverse direction: nothing the audit log proves may be missing from the database.
+
+        Same conditions, errors and evidence rules as ``_reconcile_plan`` (steps 1-2): a confirmed
+        commit, a job event's starting state or an anchor's commit that the database lacks means
+        rows were deleted or an older database was restored (``DatabaseBehindAudit``). An unmatched,
+        unconfirmed event whose own predecessor exists is NOT refused here: that is the ordinary
+        crash leftover, and only ``reconcile()`` may mark it aborted, with positive evidence.
+        """
+        for e in snapshot.entries:
+            if e.action == "job.store.committed":
+                _check_marker(e, "committed_entry", "ok")
+                if e.object_hashes["committed_entry"] not in row_hashes:
+                    raise DatabaseBehindAudit("a confirmed commit is missing from the database")
+            elif e.action == "job.store.anchor" or _is_job_event(e):
+                lastc = e.object_hashes.get("lastc")
+                if lastc is None:
+                    raise JobStoreCorruptError("a job event is malformed")
+                if lastc != GENESIS_HASH and lastc not in row_hashes:
+                    raise DatabaseBehindAudit(
+                        "the audit log references a commit this database lacks"
+                    )
 
     def _validate_all_jobs(self, rows: list[_Row]) -> None:
         """Every job's persisted state must equal the replay of its committed transitions."""

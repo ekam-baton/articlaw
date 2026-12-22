@@ -146,3 +146,50 @@ def test_busy_database_in_phase_three_reports_pending_and_the_same_key_completes
     assert store.reconcile().aborted == 0
     blocker.close()
     store.close()
+
+
+@pytest.mark.parametrize("operation", ["create", "anchor", "advance"])
+@pytest.mark.parametrize("scope", ["all_jobs", "latest_transition_only"])
+def test_writes_fail_closed_when_confirmed_audit_commits_are_missing_from_the_database(
+    tmp_path: Path, operation: str, scope: str
+) -> None:
+    store, _ = make_store(tmp_path)
+    first = store.create_job(key="k1", actor="owner")
+    second = store.create_job(key="k2", actor="owner")
+    store.advance_stage(second.job_id, job_store_module.Stage.INGEST, key="k3", actor="worker")
+    store.close()
+
+    # Delete rows through a separate connection with foreign keys OFF; the audit log is untouched.
+    raw = sqlite3.connect(tmp_path / "jobs.db", isolation_level=None)
+    raw.execute("PRAGMA foreign_keys=OFF")
+    if scope == "all_jobs":
+        for table in ("checkpoints", "job_transitions", "jobs"):
+            raw.execute(f"DELETE FROM {table}")  # noqa: S608
+    else:  # a whole job removed, and the newest transition of the other removed
+        raw.execute(
+            "DELETE FROM checkpoints WHERE job_id = ? AND transition_n = 2", (second.job_id,)
+        )
+        raw.execute("DELETE FROM job_transitions WHERE job_id = ? AND n = 2", (second.job_id,))
+        raw.execute(
+            "UPDATE jobs SET state = 'CREATED', n = 1, last_idem ="
+            " (SELECT idem FROM job_transitions WHERE job_id = ? AND n = 1) WHERE job_id = ?",
+            (second.job_id, second.job_id),
+        )
+    raw.close()
+    audit_before = (tmp_path / "audit.log").read_bytes()
+    counts_before = _db_counts(tmp_path / "jobs.db")
+
+    fresh = _reopen(tmp_path)
+    with pytest.raises(JobStoreCorruptError):
+        if operation == "create":
+            fresh.create_job(key="k9", actor="owner")
+        elif operation == "anchor":
+            fresh.append_anchor("start")
+        else:
+            fresh.advance_stage(
+                first.job_id, job_store_module.Stage.INGEST, key="k8", actor="worker"
+            )
+    fresh.close()
+
+    assert (tmp_path / "audit.log").read_bytes() == audit_before  # no new audit event
+    assert _db_counts(tmp_path / "jobs.db") == counts_before  # no job, transition or pending row
