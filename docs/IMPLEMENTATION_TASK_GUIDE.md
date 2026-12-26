@@ -329,9 +329,9 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 ### T-008 — Document ingestion and workspace safety
 **Risk tier:** R3 | **Depends on:** T-004, T-006A | **Spec:** MS §7.1, §5 | **Status:** BACKLOG (scope decided 26 Dec 2026; see "Before READY")
 
-**Objective.** Accept a PDF into an existing job safely: validate it as hostile input, stage a content-addressed copy inside the job directory and record the input atomically and audit-first. Detail, rationale, threat analysis and the full acceptance and test lists are in the design record `docs/design/T-008-ingestion-design.md` (draft PR #26, owner decisions OD-1 to OD-17). Where this entry and the design record differ, stop and ask the owner; do not choose.
+**Objective.** Accept a PDF into an existing job safely: validate it as hostile input, stage a content-addressed copy inside the job directory and record the input atomically and audit-first. Detail, rationale, threat analysis and the full acceptance and test lists are in the design record `docs/design/T-008-ingestion-design.md` (introduced by PR #26, which MUST be merged before this entry is merged, otherwise this reference is broken; owner decisions OD-1 to OD-17). Where this entry and the design record differ, stop and ask the owner; do not choose.
 
-**Decided scope (owner dispositions of 26 Dec 2026; the design record, section 11, is the detailed list).**
+**Decided scope (owner dispositions of 26 Dec 2026, except OD-15 which stays open; the design record, section 11, is the detailed list).**
 - `core/ingest/`: PDF only. Streaming SHA-256, byte checks, then a structural probe in a separate process. Limits: defaults 100 MiB and 300 pages with ceilings 250 MiB and 1000 pages; fixed caps of 200 000 objects, depth 32, 20 s and 512 MiB where the OS supports it (lowered by configuration, never raised). Enforced and best-effort limits are stated per row in the design record (Q2); only "enforced" rows are guarantees. The memory limit is Linux-only; Windows has timeout-only containment; there is NO sandbox, network isolation or filesystem isolation.
 - Reject active content and anything not conclusively inspected (`InspectionIncomplete`); fail closed. Only the final revision is inspected.
 - Encrypted PDFs: per-job password held only in memory; ONE attempt per call; no attempt limit is claimed; when the password is no longer available fail closed with `PasswordRequired`. AES-256 through `cryptography`.
@@ -355,9 +355,9 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 
 **Dependency gate (before any dependency is added to `pyproject.toml`).** Rerun the design's version-specific evidence (Q2 and F17, observed at pypdf 6.17.0) at the chosen versions; reconcile the `eval` pin `pypdf==6.17.0` with the T-008 candidate (7.4.2); pin `cryptography`, `cffi` and `pycparser` explicitly; decide the hash-locking approach; record results in docs/MODELS.md; the independent reviewer checks them.
 
-**Before READY.** All of: OD-1 to OD-17 (including OD-5b and OD-17a to 17c) have explicit dispositions (recorded in the design record and in docs/TASKS.md); this guide entry and the docs/TASKS.md entry are updated in one reviewed PR; the dependency records are in docs/MODELS.md (merged in PR #27); the migration version is confirmed free. A documentation update alone does not make T-008 READY. The owner sets READY and CLAIMED.
+**Before READY.** All of: OD-1 to OD-17 (including OD-5b and OD-17a to 17c) have explicit dispositions, which today leaves OD-15 (claim and READY status) open for the owner; this guide entry and the docs/TASKS.md entry are updated in one reviewed PR, and the design record (PR #26) is merged first; the dependency records are in docs/MODELS.md (merged in PR #27); the migration version is confirmed free. A documentation update alone does not make T-008 READY. The owner sets READY and CLAIMED.
 
-**Review.** R3: an independent reviewer who is not the implementing agent reviews the diff (OD-15 disposition, 26 Dec 2026; see docs/TASKS.md).
+**Review.** R3: an independent reviewer who is not the implementing agent reviews the diff. Intended implementer: Claude. Independent R3 reviewer: Codex (ChatGPT), who accepted the role on 26 Dec 2026 (design review and implementation review). The claim itself (OD-15) is not yet made; the owner sets READY and CLAIMED.
 
 ### T-009 — Native PDF text extraction and page routing
 **Risk tier:** R2 | **Depends on:** T-008, T-007 | **Spec:** MS §7.2, §7.3, §13
