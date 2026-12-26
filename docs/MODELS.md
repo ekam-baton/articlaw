@@ -44,4 +44,52 @@ Downloaded with `pip download --only-binary=:all: --no-deps` on Ubuntu 24.04 (gl
 
 Hosts with glibc older than 2.34 would select a different `cryptography` wheel, whose hash is not recorded here.
 
+## T-008 dependency gate (run 27 Dec 2026)
+
+**Result: PASS.** No behaviour the T-008 design relies on differs between pypdf 6.17.0 and 7.4.2. This is evidence for the owner and the independent reviewer, not a production validation. Linux x86_64 only.
+
+**Environment.** Ubuntu 24.04, glibc 2.39, CPython 3.13.18 and 3.11.18, fresh virtual environments, pip offline from the hash-verified wheels: `pypdf==7.4.2`, `cryptography==51.0.1`, `cffi==2.1.1`, `pycparser==3.12` (`pip check`: no broken requirements). A control environment used `pypdf==6.17.0` from PyPI with the other three unchanged.
+
+**Commands.**
+
+```
+pip download --only-binary=:all: --no-deps --python-version 3.13 --implementation cp \
+  --platform manylinux_2_34_x86_64 --platform manylinux_2_28_x86_64 \
+  --platform manylinux2014_x86_64 --platform manylinux_2_17_x86_64 \
+  -d WHEELS cryptography==51.0.1 cffi==2.1.1 pypdf==7.4.2 pycparser==3.12   # and 3.11
+python3.13 -m venv V && V/bin/python -I -m pip install --no-index --find-links WHEELS \
+  --require-hashes -r REQ                                                  # and python3.11
+V/bin/python -I scripts/t008_dependency_gate.py                            # 7.4.2 and control
+```
+
+The design's samples were partly built with `pikepdf`, which is not a dependency. The gate builds its own with `tests/support/hostile_pdf.py` (standard library), so byte sizes differ from the design's.
+
+**Results at 7.4.2 (3.11 and 3.13 output identical apart from the version line).**
+
+| Check | Observed |
+|---|---|
+| F13 RC4-40 (V1 R2), RC4-128 (V2 R3), AES-128 (V4 R4), AES-256-R5 (V5 R5), AES-256 (V5 R6) | correct user password returns 1, page count and an encrypted `/Title` read; wrong returns 0; no password raises `FileNotDecryptedError` |
+| F13 with `cryptography` import blocked | RC4 works; AES-128 authentication plus reading raises `DependencyError`; AES-256-R5 right password raises `DependencyError` (wrong password still returns 0); AES-256 R6 raises `DependencyError` for right, wrong and none |
+| F15 object stream and `#53` escape | raw bytes hide the action; pypdf reports `/JavaScript` |
+| F16 streams decoded on the compressed sample | only `/XRef`, `/XRef`, `/ObjStm` |
+| F17 caps | `ZLIB_MAX_OUTPUT_LENGTH` and the other decoder caps are 75 000 000; a 200 MiB Flate `/ObjStm` bomb raises `LimitReachedError` |
+| F17 broken `startxref` | `strict=False` silently rebuilds (two WARNING records); `strict=True` raises `PdfReadError("Broken xref table")` |
+| F17 nesting | at recursion limit 1000: depth 100 parses, 1000 and 100 000 raise `PdfReadError`; at 200: 33 parses, 100 raises |
+| Q2 clean classic and compressed files, `strict=True` | open with no WARNING records |
+| Q2 `/Size` that lies | accepted by the library |
+
+**Differences from 6.17.0 (control run).** Two, both message text with the same exception class: the recursion rejection says "Error reading PDF file." instead of wrapping `RecursionError`, and a 70 MiB under-cap garbage object stream fails with a different `PdfReadError` message.
+
+**Differences from the design's recorded observations (same in both versions).**
+1. F13 says AES-128 decrypts without `cryptography`. It does not when an encrypted string or stream is read. No effect on the plan, since `cryptography` is adopted; the design's "pure-Python schemes only" alternative was narrower than stated.
+2. F13's `2` for a correct password came from using one password as user and owner; a distinct user password returns `1`.
+3. A self-referencing object-stream `/Extends` is **accepted** by pypdf. The Q9 rule that such a chain is `InspectionIncomplete` must be enforced by the probe itself.
+4. The library does not enforce the design depth of 32 (100 levels parse). The probe must count depth itself.
+
+**Licences.** The `LICENSE` files inside the installed wheels match the rows above (not a legal review).
+
+**The `eval` pin.** Move `pypdf` in `articlaw[eval]` from 6.17.0 to 7.4.2 by making it a core dependency and removing the `eval` line, so there is one pin. The full suite on 3.13 gave 1107 passed, 1 skipped both before and after the change, including the T-007 fixture tests.
+
+**Hash-locking recommendation.** Keep exact `==` pins in `pyproject.toml` and add `requirements/runtime.lock` with SHA-256 hashes for the four runtime packages only, wheels only (`pip install --require-hashes --only-binary=:all: -r requirements/runtime.lock`, then `pip install --no-deps -e .`). Covered and checked: Linux x86_64 installs on 3.11 and 3.13; Windows x64 resolution on 3.11 and 3.13 (resolution only, nothing ran on Windows). Not covered: macOS, ARM, musl, glibc older than 2.34, and dev and `eval` tools (a separate follow-up). CI does not use the lock file yet; wiring it in changes `.github/workflows/ci.yml` and is left to the owner.
+
 Rules: pin exact versions and (for models/runtimes) SHA-256; record where each came from; no auto-updates; note any licence condition that affects internal use, distribution or a future product.
