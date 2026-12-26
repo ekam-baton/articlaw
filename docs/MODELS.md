@@ -32,4 +32,16 @@ Transitive packages of the `eval` extra (et-xmlfile, charset-normalizer) are not
 
 T-008 candidate review status (26 Dec 2026): the four T-008 candidate rows above record package metadata, file names, published checksums and licence text that an independent reviewer and the owner verified against PyPI and the tagged GitHub files. The preparer could not open those pages in the session and has not re-checked them, so hashes and licence text are reviewer-verified, not preparer-verified. These records are evidence only and none of the rows is an approval. They do NOT replace the adoption conditions: rerun the T-008 design's version-specific PDF tests (docs/design/T-008-ingestion-design.md, Q2 and F17, recorded at pypdf 6.17.0) at the chosen versions; reconcile the `eval` pin of `pypdf` (`==6.17.0`) with the T-008 candidate; pin `cryptography`, `cffi` and `pycparser` explicitly; and decide the hash-locking approach (a hash-locked requirements file is still a follow-up). Adoption is a separate owner decision and part of the T-008 implementation, not of this record.
 
+### T-008 Linux x86_64 artefacts (verified 26 Dec 2026)
+
+Downloaded with `pip download --only-binary=:all: --no-deps` on Ubuntu 24.04 (glibc 2.39) and checked by hashing the downloaded bytes against PyPI's JSON API (`https://pypi.org/pypi/<name>/<version>/json`). All downloads matched, and so did every Windows, `py3-none-any` and sdist hash recorded in the rows above. PyPI listed no vulnerabilities and no yanked file for the four versions on that date. `pypdf` and `pycparser` use the `py3-none-any` wheels already recorded.
+
+| Item | File | SHA-256 | Python | Direct source |
+|---|---|---|---|---|
+| cryptography 51.0.1 | `cryptography-51.0.1-cp311-abi3-manylinux_2_34_x86_64.whl` | `17805e0fa1d90997b0841d4091e7f96b333af9ad5807f6dfee3ea2e630f5ed54` | CPython 3.11 and 3.13 (one abi3 wheel; there is no cp313-specific file) | <https://files.pythonhosted.org/packages/fa/c2/26ca25185c0c1c42b6fbb1ec514c6fdf139be1d791c9071fd36d88987503/cryptography-51.0.1-cp311-abi3-manylinux_2_34_x86_64.whl> |
+| cffi 2.1.1 | `cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl` | `a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2` | CPython 3.13 | <https://files.pythonhosted.org/packages/95/95/86342356ff5953b3fb06f7ef7c5bee212d45e770abc7218d451b9148313c/cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl> |
+| cffi 2.1.1 | `cffi-2.1.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl` | `34e261f78cb6ceaaa36f42f2613f4380d94d9c759a9c73c769ee6e0247364632` | CPython 3.11 (CI) | <https://files.pythonhosted.org/packages/f7/a4/4399daaf8f7dfee9d7c3327fdb0426ee041cc63edc358b93911ceb2bfc7a/cffi-2.1.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl> |
+
+Hosts with glibc older than 2.34 would select a different `cryptography` wheel, whose hash is not recorded here.
+
 Rules: pin exact versions and (for models/runtimes) SHA-256; record where each came from; no auto-updates; note any licence condition that affects internal use, distribution or a future product.
