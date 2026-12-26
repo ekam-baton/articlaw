@@ -11,9 +11,14 @@ readme = "README.md"
 # stable typing features. Windows machines are not yet validated (T-020); raise or lower
 # only with a recorded decision.
 requires-python = ">=3.11"
-# Base package has NO runtime dependencies yet. Add one only with a licence check and a
-# docs/MODELS.md entry (AGENTS.md rule 13).
-dependencies = []
+# Exact pins; licences, hashes and the dependency gate are in docs/MODELS.md. Hash-locked install:
+# requirements/runtime.lock. Add a dependency only with a licence check (AGENTS.md rule 13).
+dependencies = [
+  "pypdf==7.4.2",
+  "cryptography==51.0.1",
+  "cffi==2.1.1; platform_python_implementation != 'PyPy'",
+  "pycparser==3.12; implementation_name != 'PyPy'",
+]
 
 [project.optional-dependencies]
 # Exact pins (see docs/MODELS.md). Lockfile approach: exact == pins here for T-001;
@@ -30,7 +35,6 @@ eval = [
   "reportlab==5.0.1",
   "Pillow==13.0.0",
   "openpyxl==3.1.5",
-  "pypdf==6.17.0",
 ]
 
 [tool.setuptools.packages.find]
