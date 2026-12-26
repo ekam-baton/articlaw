@@ -327,26 +327,37 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 - Synthetic only. Reviewer confirms no identifier resembles a real account.
 
 ### T-008 — Document ingestion and workspace safety
-**Risk tier:** R3 | **Depends on:** T-004, T-006A | **Spec:** MS §7.1, §5
+**Risk tier:** R3 | **Depends on:** T-004, T-006A | **Spec:** MS §7.1, §5 | **Status:** BACKLOG (scope decided 26 Dec 2026; see "Before READY")
 
-**Objective.** Accept a file into a job safely.
+**Objective.** Accept a PDF into an existing job safely: validate it as hostile input, stage a content-addressed copy inside the job directory and record the input atomically and audit-first. Detail, rationale, threat analysis and the full acceptance and test lists are in the design record `docs/design/T-008-ingestion-design.md` (merged in PR #26 on 26 Dec 2026; owner decisions OD-1 to OD-17). Where this entry and the design record differ, stop and ask the owner; do not choose.
 
-**Scope.**
-- `core/ingest/`: SHA-256, magic-byte and extension check, size and page-count limits, safe filename normalisation, job workspace layout, copy-in with hash verification, CLIENT_CONFIDENTIAL classification.
-- Encrypted PDF detection and a per-job password interface held only in memory.
-- Audit events for ingestion (hash, size; no content, no filename if it could identify a client).
+**Decided scope (owner dispositions of 26 Dec 2026, except OD-15 which stays open; the design record, section 11, is the detailed list).**
+- `core/ingest/`: PDF only. Streaming SHA-256, byte checks, then a structural probe in a separate process. Limits: defaults 100 MiB and 300 pages with ceilings 250 MiB and 1000 pages; fixed caps of 200 000 objects, depth 32, 20 s and 512 MiB where the OS supports it (lowered by configuration, never raised). Enforced and best-effort limits are stated per row in the design record (Q2); only "enforced" rows are guarantees. The memory limit is Linux-only; Windows has timeout-only containment; there is NO sandbox, network isolation or filesystem isolation.
+- Reject active content and anything not conclusively inspected (`InspectionIncomplete`); fail closed. Only the final revision is inspected.
+- Encrypted PDFs: per-job password held only in memory; ONE attempt per call; no attempt limit is claimed; when the password is no longer available fail closed with `PasswordRequired`. AES-256 through `cryptography`.
+- Workspace: the fixed layout `jobs/<job_id>/{input,scratch}` and `inbox/`, owner-only modes, a new guard module `core/ingest/paths.py`; `guard_db_path` and T-006A code untouched. Stage content-addressed copies inside the job directory before commit. No original filename is persisted anywhere. Sensitivity is fixed to `client_confidential`.
+- Input recording: Option A. Migration `job_inputs` (the next free registry version, expected 2; confirmed free on `main` at `4ce23d4` on 26 Dec 2026, re-check at claim) plus `JobStore.ingest_job` and `get_input`, atomic and audit-first. This edits R3-reviewed `core/job_store.py` and needs its own independent review. `advance_stage(Stage.INGEST)` stays available for the dummy pipeline; T-009 must call `get_input` and fail closed.
+- Inbox: opaque `InboxId` interface (`inbox_save`, `inbox_open`, `inbox_discard`, read-only `inbox_list` and `inbox_report`); explicit discard only, no automatic deletion. Policy proposals accepted: 1 GiB and 20 files, ceilings 20 GiB and 1000 files, 7-day and 1-hour age labels, `REJECT_NEW`, best-effort (not strict) aggregate enforcement. Separate fixed scan bound 1 000 entries and report budget 1 GiB, with `truncated` and `unrecognised_entries`. Audit saves and actual discards with hashes only; listings and reports are read-only and unaudited. `InboxSaveUnrecorded` exposes the exact id in `recovery_id`, never in `str` or `repr`.
+- Audit rejected inputs only for an existing job, with fixed reason hashes and no filename.
+- Dependencies (candidates recorded in docs/MODELS.md; NOT adopted): `pypdf` and `cryptography` as core dependencies, with their transitive `cffi` and `pycparser`.
+- Out of scope: retention and purge (a later task; orphan scratch files remain until then), a bulk cleanup helper (deferred), strict cross-process inbox limits (T-006B lock facility D-043 or a reservation scheme, separate scoping), T-006B itself, text extraction (T-009), OCR (T-010), any approval or export path.
 
-**Acceptance criteria.**
+**Acceptance criteria.** The criteria in section 9 of the design record (items 1 to 13) are this task's criteria, together with:
 - Path traversal names, oversized files, zero-byte files, non-PDFs renamed .pdf and wrong passwords are rejected with explicit errors.
-- A scan of the database, logs and audit file after a password job finds no password.
+- A scan of the database, logs and audit file after a password job finds no password and no original filename.
 - Hashes match known vectors.
 
-**Tests.**
-- Security tests for each rejection; artefact scan for passwords; hash vectors.
+**Tests.** Security tests for each rejection and each "enforced" row of the Q2 table; artefact scan for passwords and filenames; hash vectors; crash-injection at each step; inbox tests as listed in the design record. The AES-256 and pypdf tests run against the real installed libraries and are not skipped.
 
 **Security requirements.**
-- No content or filenames in logs.
-- Treat PDFs as hostile input: limits enforced before parsing.
+- No content or filenames in logs. Never log or broadly expose an `InboxId` carried by `InboxSaveUnrecorded`.
+- Treat PDFs as hostile input: limits enforced before and during parsing as the Q2 table states, and nothing is claimed beyond it.
+
+**Dependency gate (before any dependency is added to `pyproject.toml`).** Rerun the design's version-specific evidence (Q2 and F17, observed at pypdf 6.17.0) at the chosen versions; reconcile the `eval` pin `pypdf==6.17.0` with the T-008 candidate (7.4.2); pin `cryptography`, `cffi` and `pycparser` explicitly; decide the hash-locking approach; record results in docs/MODELS.md; the independent reviewer checks them.
+
+**Before READY.** All of: OD-1 to OD-14, OD-16 and OD-17 (including OD-5b and OD-17a to 17c) have explicit dispositions (done); OD-15 (claim, READY status and reviewer) is closed by the owner as part of the READY and CLAIMED action itself, so it is open until then; this guide entry and the docs/TASKS.md entry are updated in one reviewed PR, and the design record (merged, PR #26) is on `main`; the dependency records are in docs/MODELS.md (merged in PR #27); the migration version is confirmed free. A documentation update alone does not make T-008 READY. The owner sets READY and CLAIMED.
+
+**Review.** R3: an independent reviewer who is not the implementing agent reviews the diff. Intended implementer: Claude. Independent R3 reviewer: Codex (ChatGPT), who accepted the role on 26 Dec 2026 (design review and implementation review). The claim itself (OD-15) is not yet made; the owner sets READY and CLAIMED.
 
 ### T-009 — Native PDF text extraction and page routing
 **Risk tier:** R2 | **Depends on:** T-008, T-007 | **Spec:** MS §7.2, §7.3, §13
