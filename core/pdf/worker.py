@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import os
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -41,14 +42,25 @@ class WorkerFailure(PdfError):
 
 
 @contextlib.contextmanager
-def _verified_input_copy(path: Path, expected_sha256: str, expected_size: int) -> Iterator[Path]:
-    """Yield a private verified copy of the staged input.
+def _verified_input_copy(
+    path: Path,
+    expected_sha256: str,
+    expected_size: int,
+    work_root: Path,
+) -> Iterator[Path]:
+    """Yield a private verified copy under a job-scoped work root.
 
+    ``work_root`` is the supervisor's per-job directory below the workspace job scratch.
     The copy is written and hashed from one source handle, then parsed from that private
-    copy. Replacing the original path after verification cannot change what the parser
-    reads; the temporary directory is removed on every exit path.
+    copy; replacing the original path after verification cannot change what the parser
+    reads. The temporary copy directory is removed on normal exit. If the process is
+    hard-killed, the supervisor removes ``work_root`` so an uncleaned copy cannot linger
+    outside the job workspace.
     """
-    with tempfile.TemporaryDirectory(prefix="t009-worker-") as directory:
+    work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        work_root.chmod(0o700)
+    with tempfile.TemporaryDirectory(prefix="copy-", dir=work_root) as directory:
         copy = Path(directory) / "input.pdf"
         digest = hashlib.sha256()
         size = 0
@@ -62,6 +74,8 @@ def _verified_input_copy(path: Path, expected_sha256: str, expected_size: int) -
             raise WorkerFailure("input_unavailable") from None
         if digest.hexdigest() != expected_sha256 or size != expected_size:
             raise WorkerFailure("input_unavailable")
+        if os.name == "posix":
+            copy.chmod(0o600)
         yield copy
 
 
@@ -72,9 +86,14 @@ def run_extraction_worker(
     input_size: int,
     expected_page_count: int,
     limits: ExtractionLimits,
+    work_root: Path,
 ) -> ExtractionResult:
-    """Extract, classify and validate one staged PDF, returning a complete result."""
-    with _verified_input_copy(pdf_path, input_sha256, input_size) as verified_path:
+    """Extract, classify and validate one staged PDF, returning a complete result.
+
+    ``work_root`` must be the supervisor's per-job work directory inside the workspace.
+    The worker never falls back to the system temporary directory.
+    """
+    with _verified_input_copy(pdf_path, input_sha256, input_size, work_root) as verified_path:
         result = extract_pages(
             verified_path,
             input_sha256=input_sha256,
@@ -99,6 +118,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--size", required=True, type=int)
     parser.add_argument("--pages", required=True, type=int)
     parser.add_argument("--limits-json", required=True)
+    parser.add_argument("--work-root", required=True, type=Path)
     return parser
 
 
@@ -116,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             input_size=args.size,
             expected_page_count=args.pages,
             limits=limits,
+            work_root=args.work_root,
         )
     except WorkerFailure as exc:
         _emit_error(exc.reason_code, "WorkerFailure")

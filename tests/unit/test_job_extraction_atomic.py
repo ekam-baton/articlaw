@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -483,6 +485,79 @@ def test_supervisor_timeout_kills_worker_and_commits_failure(tmp_path: Path) -> 
     assert store.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
 
 
+_SLOW_COPY_WORKER = """
+import argparse
+import json
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.environ["ARTICLAW_REPO_ROOT"])
+from core.pdf.worker import _verified_input_copy
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--size", required=True, type=int)
+    parser.add_argument("--pages", required=True, type=int)
+    parser.add_argument("--limits-json", required=True)
+    parser.add_argument("--work-root", required=True)
+    args = parser.parse_args()
+    with _verified_input_copy(
+        Path(args.input), args.sha256, args.size, Path(args.work_root)
+    ) as copy:
+        if os.name == "posix":
+            assert stat.S_IMODE(Path(args.work_root).stat().st_mode) == 0o700
+            assert stat.S_IMODE(copy.stat().st_mode) == 0o600
+        Path(os.environ["T009_OBSERVED"]).write_text(
+            json.dumps({"copy": str(copy), "work_root": str(args.work_root)})
+        )
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_supervisor_timeout_hard_kill_removes_job_scoped_copy(tmp_path: Path, monkeypatch) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    scratch = tmp_path / "jobs" / job_id / "scratch"
+    scratch.mkdir(mode=0o700, exist_ok=True)
+    observed = tmp_path / "observed.json"
+    monkeypatch.setenv("ARTICLAW_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
+    monkeypatch.setenv("T009_OBSERVED", str(observed))
+    script_path = tmp_path / "slow_copy_worker.py"
+    script_path.write_text(_SLOW_COPY_WORKER)
+    supervisor = PdfExtractionSupervisor(
+        store,
+        timeout=2,
+        worker_command=(sys.executable, str(script_path)),
+    )
+
+    out = supervisor.run(
+        job_id,
+        _input_path(tmp_path, job_id, view),
+        key="extract-hard-kill",
+    )
+
+    assert out.job.state is S.FAILED
+    assert store.transitions(job_id)[-1].reason is JobReason.WORKER_INTERRUPTED
+    observed_data = json.loads(observed.read_text())
+    copy_path = Path(observed_data["copy"])
+    work_root = Path(observed_data["work_root"])
+    assert work_root.parent == scratch
+    assert work_root in copy_path.parents
+    assert copy_path.parent.name.startswith("copy-")
+    assert not work_root.exists()
+    assert list(scratch.iterdir()) == []
+
+
 def test_supervisor_success_commits_native_pages_and_payload(tmp_path: Path) -> None:
     _require_pdfminer()
     pytest.importorskip("reportlab.pdfgen")
@@ -706,9 +781,16 @@ def test_worker_uses_private_copy_when_input_is_replaced(tmp_path: Path, monkeyp
     path = tmp_path / "input.pdf"
     path.write_bytes(original)
     sha = hashlib.sha256(original).hexdigest()
+    scratch = tmp_path / "jobs" / "job" / "scratch"
+    work_root = scratch / "t009-worker-test"
+    work_root.mkdir(mode=0o700, parents=True)
     real_extract = worker_module.extract_pages
 
     def racing(pdf_path: Path, **kwargs: object) -> ExtractionResult:
+        assert work_root in pdf_path.parents
+        if os.name == "posix":
+            assert stat.S_IMODE(work_root.stat().st_mode) == 0o700
+            assert stat.S_IMODE(pdf_path.stat().st_mode) == 0o600
         assert hashlib.sha256(pdf_path.read_bytes()).hexdigest() == sha
         path.write_bytes(replacement)
         return real_extract(pdf_path, **kwargs)  # type: ignore[arg-type]
@@ -720,8 +802,10 @@ def test_worker_uses_private_copy_when_input_is_replaced(tmp_path: Path, monkeyp
         input_size=len(original),
         expected_page_count=2,
         limits=ExtractionLimits(),
+        work_root=work_root,
     )
     assert result.page_count == 2
+    assert list(work_root.iterdir()) == []
 
 
 def test_worker_cli_json_contract(tmp_path: Path) -> None:
@@ -731,6 +815,8 @@ def test_worker_cli_json_contract(tmp_path: Path) -> None:
     path.write_bytes(data)
     sha = hashlib.sha256(data).hexdigest()
     limits = json.dumps(asdict(ExtractionLimits()))
+    work_root = tmp_path / "work-root"
+    work_root.mkdir(mode=0o700)
     base = [
         sys.executable,
         "-m",
@@ -745,6 +831,8 @@ def test_worker_cli_json_contract(tmp_path: Path) -> None:
         "2",
         "--limits-json",
         limits,
+        "--work-root",
+        str(work_root),
     ]
 
     ok = subprocess.run(base, capture_output=True, text=True)  # noqa: S603
@@ -752,6 +840,7 @@ def test_worker_cli_json_contract(tmp_path: Path) -> None:
     payload = json.loads(ok.stdout)
     assert payload["status"] == "ok"
     assert payload["result"]["page_count"] == 2
+    assert list(work_root.iterdir()) == []
 
     bad = list(base)
     bad[bad.index("--sha256") + 1] = "0" * 64

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -152,25 +154,35 @@ class PdfExtractionSupervisor:
         if state.state not in (JobState.INGESTED, JobState.EXTRACTED):
             raise IllegalTransition("extraction requires an INGESTED or unconfirmed EXTRACTED job")
 
-        proc = self._spawn(view, input_path)
+        work_root = self._new_worker_root(job_id)
+        proc: subprocess.Popen[str] | None = None
         result: ExtractionResult | None = None
         failure: WorkerFailure | None = None
         try:
-            stdout, _ = proc.communicate(timeout=self._timeout)
-        except subprocess.TimeoutExpired:
-            self._kill(proc)
-            failure = WorkerFailure("timeout", JobReason.WORKER_INTERRUPTED)
-        else:
-            payload = _parse_worker_result(stdout)
-            if proc.returncode != 0:
-                if payload is not None and _error_payload(payload) is not None:
-                    failure = _failure_from_error(_error_payload(payload))
-                else:
-                    failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
-            elif payload is None:
-                failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+            proc = self._spawn(view, input_path, work_root)
+            try:
+                stdout, _ = proc.communicate(timeout=self._timeout)
+            except subprocess.TimeoutExpired:
+                self._kill(proc)
+                failure = WorkerFailure("timeout", JobReason.WORKER_INTERRUPTED)
             else:
-                result, failure = _result_from_payload(payload, view, self._limits)
+                payload = _parse_worker_result(stdout)
+                if proc.returncode != 0:
+                    if payload is not None and _error_payload(payload) is not None:
+                        failure = _failure_from_error(_error_payload(payload))
+                    else:
+                        failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+                elif payload is None:
+                    failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+                else:
+                    result, failure = _result_from_payload(payload, view, self._limits)
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    self._kill(proc)
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+            shutil.rmtree(work_root, ignore_errors=True)
 
         if failure is not None:
             if state.state is not JobState.INGESTED:
@@ -235,7 +247,24 @@ class PdfExtractionSupervisor:
         )
         return ExtractionOutcome(job_id, result, self._store.get_job(job_id))
 
-    def _spawn(self, view: InputView, input_path: Path) -> subprocess.Popen[str]:
+    def _new_worker_root(self, job_id: str) -> Path:
+        """Create a private per-job work root below the workspace job scratch."""
+        scratch = self._store.workspace / "jobs" / job_id / "scratch"
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(scratch, 0o700)
+        work_root = scratch / f"t009-worker-{secrets.token_hex(16)}"
+        work_root.mkdir(mode=0o700)
+        if os.name == "posix":
+            os.chmod(work_root, 0o700)
+        return work_root
+
+    def _spawn(
+        self,
+        view: InputView,
+        input_path: Path,
+        work_root: Path,
+    ) -> subprocess.Popen[str]:
         command = (
             list(self._worker_command)
             if self._worker_command is not None
@@ -257,6 +286,8 @@ class PdfExtractionSupervisor:
                 str(view.page_count),
                 "--limits-json",
                 json.dumps(asdict(self._limits), separators=(",", ":")),
+                "--work-root",
+                str(work_root),
             ]
         )
         if os.name == "nt":
