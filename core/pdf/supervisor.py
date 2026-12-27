@@ -1,0 +1,298 @@
+"""T-009 extraction supervisor: one isolated worker, one atomic JobStore commit.
+
+The supervisor owns the JobStore and audit log; the worker is a separate process that only
+reads the staged PDF and returns a complete result. A worker timeout or crash is committed as
+a complete all-UNUSABLE page set and a FAILED job, never as a partial extraction. The commit
+is audit-first and single-transaction. This is process isolation for wall-clock and crash
+containment, not a sandbox: no memory cap, network isolation or Windows Job Object is claimed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, cast
+
+from core.job_store import (
+    InputView,
+    JobReason,
+    JobStore,
+    JobView,
+    PageCommit,
+    PayloadCommit,
+)
+from core.pdf.errors import OutputLimitExceeded, PageCountMismatch
+from core.pdf.limits import ExtractionLimits, validate_extraction_limits
+from core.pdf.models import ExtractionResult
+from core.pdf.payload import dump_extraction
+from core.state_machine import IdempotencyConflict, IllegalTransition, JobState
+
+
+class WorkerFailure(Exception):
+    """A typed supervisor-side worker failure with the job reason to commit."""
+
+    def __init__(self, reason_code: str, job_reason: JobReason) -> None:
+        self.reason_code = reason_code
+        self.job_reason = job_reason
+        super().__init__(reason_code)
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionOutcome:
+    """The outcome of one extraction attempt, including a committed failure."""
+
+    job_id: str
+    result: ExtractionResult | None
+    job: JobView
+
+
+def _failure_from_error(error: object) -> WorkerFailure:
+    if not isinstance(error, dict):
+        return WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+    reason = error.get("reason")
+    if not isinstance(reason, str) or not reason:
+        return WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+    if reason in {"timeout", "worker_crashed"}:
+        return WorkerFailure(reason, JobReason.WORKER_INTERRUPTED)
+    if reason in {
+        "output_limit_exceeded",
+        "page_count_mismatch",
+        "dependency_unavailable",
+        "extraction_failed",
+        "input_unavailable",
+        "configuration_error",
+    }:
+        return WorkerFailure(reason, JobReason.STAGE_ERROR)
+    return WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+
+
+def _parse_worker_result(stdout: str) -> dict[str, object] | None:
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _error_payload(payload: dict[str, object]) -> dict[str, object] | None:
+    if payload.get("status") != "error":
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        return error
+    return {
+        key: payload[key]
+        for key in ("reason", "type", "limit_name", "actual", "maximum")
+        if key in payload
+    }
+
+
+def _result_from_payload(
+    payload: dict[str, object],
+    view: InputView,
+    limits: ExtractionLimits,
+) -> tuple[ExtractionResult | None, WorkerFailure | None]:
+    error = _error_payload(payload)
+    if error is not None:
+        return None, _failure_from_error(error)
+    try:
+        result = ExtractionResult.from_dict(cast(dict[str, Any], payload["result"]))
+        validate_extraction_limits(result, view.size_bytes, limits)
+        if result.input_sha256 != view.input_sha256 or result.page_count != view.page_count:
+            return None, WorkerFailure("page_count_mismatch", JobReason.STAGE_ERROR)
+        return result, None
+    except OutputLimitExceeded:
+        return None, WorkerFailure("output_limit_exceeded", JobReason.STAGE_ERROR)
+    except PageCountMismatch:
+        return None, WorkerFailure("page_count_mismatch", JobReason.STAGE_ERROR)
+    except (KeyError, TypeError, ValueError):
+        return None, WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+
+
+class PdfExtractionSupervisor:
+    """Run one extraction in a child process and commit it atomically.
+
+    ``timeout`` is a wall-clock deadline for the whole worker process. The worker is started
+    with the staged input path, hash, size, page count and limits; it writes one JSON result
+    line. The supervisor validates the result, maps any worker failure to a complete
+    all-UNUSABLE page set, and calls ``JobStore.commit_extraction``.
+    """
+
+    def __init__(
+        self,
+        store: JobStore,
+        *,
+        timeout: float = 30.0,
+        limits: ExtractionLimits | None = None,
+        worker_command: tuple[str, ...] | list[str] | None = None,
+    ) -> None:
+        if not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError("timeout must be a positive number")
+        self._store = store
+        self._timeout = float(timeout)
+        self._limits = limits or ExtractionLimits()
+        self._worker_command = tuple(worker_command) if worker_command is not None else None
+
+    def run(
+        self,
+        job_id: str,
+        input_path: Path,
+        *,
+        key: str,
+        actor: str = "worker",
+    ) -> ExtractionOutcome:
+        view = self._store.get_input(job_id)
+        state = self._store.get_job(job_id)
+        if state.state not in (JobState.INGESTED, JobState.EXTRACTED):
+            raise IllegalTransition("extraction requires an INGESTED or unconfirmed EXTRACTED job")
+
+        proc = self._spawn(view, input_path)
+        result: ExtractionResult | None = None
+        failure: WorkerFailure | None = None
+        try:
+            stdout, _ = proc.communicate(timeout=self._timeout)
+        except subprocess.TimeoutExpired:
+            self._kill(proc)
+            failure = WorkerFailure("timeout", JobReason.WORKER_INTERRUPTED)
+        else:
+            payload = _parse_worker_result(stdout)
+            if proc.returncode != 0:
+                if payload is not None and _error_payload(payload) is not None:
+                    failure = _failure_from_error(_error_payload(payload))
+                else:
+                    failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+            elif payload is None:
+                failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+            else:
+                result, failure = _result_from_payload(payload, view, self._limits)
+
+        if failure is not None:
+            if state.state is not JobState.INGESTED:
+                raise IllegalTransition("a failed extraction cannot overwrite an EXTRACTED job")
+            pages = tuple(
+                PageCommit(page, "UNUSABLE", failure.reason_code, 1.0, 1.0, 0)
+                for page in range(1, view.page_count + 1)
+            )
+            self._store.commit_extraction(
+                job_id,
+                key=key,
+                actor=actor,
+                pages=pages,
+                reason=failure.job_reason,
+            )
+            return ExtractionOutcome(job_id, None, self._store.get_job(job_id))
+
+        if result is None:
+            raise RuntimeError("supervisor internal error: missing result")
+        payload_bytes, payload_sha256 = dump_extraction(result)
+        pages = tuple(
+            PageCommit(
+                page.page_number,
+                page.decision,
+                page.reason_code,
+                page.page_width,
+                page.page_height,
+                page.rotation,
+            )
+            for page in result.pages
+        )
+        if state.state is JobState.EXTRACTED:
+            if self._store.extraction_idempotency(job_id, key) is None:
+                raise IdempotencyConflict("the key does not match the stored extraction")
+            stored = self._store.get_extraction(job_id)
+            if stored.payload_sha256 != payload_sha256:
+                raise IdempotencyConflict("the same key was used for a different extraction")
+            self._store.commit_extraction(
+                job_id,
+                key=key,
+                actor=actor,
+                pages=pages,
+                payload=PayloadCommit(
+                    view.input_sha256,
+                    view.page_count,
+                    payload_sha256,
+                    payload_bytes,
+                ),
+            )
+            return ExtractionOutcome(job_id, result, self._store.get_job(job_id))
+        self._store.commit_extraction(
+            job_id,
+            key=key,
+            actor=actor,
+            pages=pages,
+            payload=PayloadCommit(
+                view.input_sha256,
+                view.page_count,
+                payload_sha256,
+                payload_bytes,
+            ),
+        )
+        return ExtractionOutcome(job_id, result, self._store.get_job(job_id))
+
+    def _spawn(self, view: InputView, input_path: Path) -> subprocess.Popen[str]:
+        command = (
+            list(self._worker_command)
+            if self._worker_command is not None
+            else [
+                sys.executable,
+                "-m",
+                "core.pdf.worker",
+            ]
+        )
+        command.extend(
+            [
+                "--input",
+                str(input_path),
+                "--sha256",
+                view.input_sha256,
+                "--size",
+                str(view.size_bytes),
+                "--pages",
+                str(view.page_count),
+                "--limits-json",
+                json.dumps(asdict(self._limits), separators=(",", ":")),
+            ]
+        )
+        if os.name == "nt":
+            return subprocess.Popen(  # noqa: S603
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+        return subprocess.Popen(  # noqa: S603
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+
+    def _kill(self, proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(  # noqa: S603,S607
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],  # noqa: S607
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return
+        killpg = getattr(os, "killpg", None)
+        getpgid = getattr(os, "getpgid", None)
+        sigkill = getattr(signal, "SIGKILL", None)
+        if callable(killpg) and callable(getpgid) and sigkill is not None:
+            with suppress(ProcessLookupError, PermissionError):
+                killpg(getpgid(proc.pid), sigkill)

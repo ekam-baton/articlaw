@@ -36,8 +36,9 @@ def validate_extraction_budget(
 
     The page count is advisory until the parser reports pages, but it is still capped
     before parsing so a mislabelled job cannot ask the parser to iterate an unbounded
-    page count. This bounds counters, not parser memory or CPU; the worker/supervisor
-    is not implemented, so the parser is not resource-contained.
+    page count. This bounds counters, not parser memory or CPU. The T-009 supervisor runs
+    this in a separate worker process and kills it on a wall-clock deadline; that bounds
+    CPU/wall time only, not parser memory or network use, so this is not a sandbox.
     """
     if limits is None:
         limits = ExtractionLimits()
