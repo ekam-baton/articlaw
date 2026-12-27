@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
+import dataclasses
 import hashlib
 import io
+import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -357,3 +360,97 @@ def test_concurrent_saves_keep_the_documented_invariants(tmp_path: Path) -> None
     assert sorted(f"{i}.upload" for i in kept) == names(tmp_path)
     total = sum(p.stat().st_size for p in (tmp_path / "inbox").iterdir())
     assert total <= limit + writers * size
+
+
+def test_only_discard_and_the_save_cleanup_can_remove_an_inbox_file() -> None:
+    """Static check: every removal call in the module sits in one of the two expected functions."""
+    tree = ast.parse(Path(inbox.__file__).read_text(encoding="utf-8"))
+    removers = {"unlink", "remove", "rmdir", "rmtree", "replace", "rename"}
+    found = {
+        function.name
+        for function in ast.walk(tree)
+        if isinstance(function, ast.FunctionDef)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in removers
+    }
+    assert found == {"inbox_save", "inbox_discard"}  # save withdraws only its own file
+
+
+def test_a_full_inbox_never_evicts(tmp_path: Path) -> None:
+    store, audit, _ = fx.workspace(tmp_path)
+    config = fx.make_config(tmp_path, max_pending=1)
+    kept = save(config, audit)
+    age(tmp_path, f"{kept}.upload", 10_000_000)
+    for _ in range(3):
+        with pytest.raises(InboxFull) as caught:
+            save(config, audit)
+        assert not {"hard", "strict", "guarantee"} & set(str(caught.value).lower().split())
+    inbox_list(config)
+    inbox_report(config, store)
+    assert names(tmp_path) == [f"{kept}.upload"]
+
+
+def test_listing_exposes_only_id_size_age_and_state(tmp_path: Path) -> None:
+    store, audit, config = fx.workspace(tmp_path)
+    save(config, audit)
+    before = (tmp_path / "audit.log").read_bytes()
+    for view in (inbox_list(config), inbox_report(config, store)):
+        (entry,) = view.entries
+        assert {f.name for f in dataclasses.fields(entry)} == {
+            "inbox_id",
+            "size_bytes",
+            "age_s",
+            "state",
+        }
+    assert (tmp_path / "audit.log").read_bytes() == before
+
+
+def test_discard_interrupted_between_the_two_files_is_completed_by_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, audit, config = fx.workspace(tmp_path)
+    (tmp_path / "inbox").mkdir()
+    both = InboxId("b" * 32)
+    for suffix in ("upload", "part"):
+        (tmp_path / "inbox" / f"{both}.{suffix}").write_bytes(b"x")
+    real = inbox.GuardedDir.unlink
+    calls: list[str] = []
+
+    def second_fails(self: inbox.GuardedDir, name: str) -> None:
+        calls.append(name)
+        if len(calls) == 2:
+            raise OSError("injected")
+        real(self, name)
+
+    monkeypatch.setattr(inbox.GuardedDir, "unlink", second_fails)
+    with pytest.raises(IngestStorageError):
+        inbox_discard(config, both, audit)
+    monkeypatch.undo()
+    assert len(names(tmp_path)) == 1
+    assert inbox_discard(config, both, audit) is True
+    assert names(tmp_path) == []
+
+
+def test_recovery_id_names_the_new_file_among_others_and_is_not_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, audit, config = fx.workspace(tmp_path)
+    older = [save(config, audit), save(config, audit)]
+    broken_audit(monkeypatch, audit)
+
+    def refuse(self: inbox.GuardedDir, name: str) -> None:
+        raise OSError("injected")
+
+    monkeypatch.setattr(inbox.GuardedDir, "unlink", refuse)
+    with caplog.at_level(logging.DEBUG), pytest.raises(InboxSaveUnrecorded) as caught:
+        save(config, audit)
+    monkeypatch.undo()
+    recovery = caught.value.recovery_id
+    assert recovery not in older
+    assert sorted(names(tmp_path)) == sorted(f"{i}.upload" for i in [*older, recovery])
+    assert recovery not in caplog.text
+    assert recovery.encode() not in (tmp_path / "audit.log").read_bytes()
+    assert inbox_discard(config, recovery, audit)
+    assert names(tmp_path) == sorted(f"{i}.upload" for i in older)
