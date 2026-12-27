@@ -236,4 +236,4 @@ Purge must delete these and verify absence/counts where practical. It must not c
 
 ## 10. Approval requested
 
-Please review this docs-only design record. It does not adopt dependencies, change task status, or implement T-009. The next step, only after your review/merge decision and if T-009 is moved to `READY`, is implementation from current `main`, with the JobStore change sent for independent R3 review.
+Please review this docs-only design record. It does not adopt dependencies or implement T-009. T-009 is already `READY` (phase 0 merged at `8d92936`); this record covers the remaining worker/supervisor and atomic JobStore design. The next step, after your review/merge decision, is implementation from current `main` only after D-046 owner approval and an explicit implementer claim; the JobStore change will be sent for independent R3 review.
