@@ -50,6 +50,8 @@ from pathlib import Path
 from typing import Final
 
 from core.audit import GENESIS_HASH, AuditEntry, AuditLog, AuditSnapshot
+from core.ingest.errors import IngestStorageError
+from core.ingest.paths import check_staged_file
 from core.migrations import MIGRATIONS, apply_migrations
 from core.policy import Sensitivity
 from core.state_machine import (
@@ -114,6 +116,11 @@ class JobNotFound(JobStoreError):
 
 class InputNotFound(JobStoreError):
     """The job has no recorded input."""
+
+
+class InputUnavailable(JobStoreError):
+    """The input is recorded but its staged file is missing or no longer matches the record.
+    ``ingest_pdf`` with the same bytes republishes it."""
 
 
 class StaleBase(JobStoreError):
@@ -488,6 +495,7 @@ class JobStore:
         fault_hook: Callable[[str], None] | None = None,
     ) -> None:
         self._path = guard_db_path(workspace, db_path)
+        self._workspace = Path(workspace).resolve(strict=True)  # where staged inputs live
         self._audit = audit
         self._clock = clock or (lambda: datetime.now(UTC))
         self._fault_hook = fault_hook
@@ -634,8 +642,22 @@ class JobStore:
         record, n = self._trusted_state(job_id)
         return JobView(job_id, record.state, record.retries, n)
 
+    @property
+    def workspace(self) -> Path:
+        return self._workspace
+
     def get_input(self, job_id: str) -> InputView:
-        """The job's input, verified against the audit log. Raises if absent or tampered."""
+        """The job's usable input: the record is verified against the audit log and the staged
+        file against the record. Raises if either is absent or tampered."""
+        view = self._recorded_input(job_id)
+        try:
+            check_staged_file(self._workspace, job_id, view.input_sha256, view.size_bytes)
+        except IngestStorageError:
+            raise InputUnavailable("the staged input is missing or has changed") from None
+        return view
+
+    def _recorded_input(self, job_id: str) -> InputView:
+        """The record only, NOT proof of a usable file. For ``ingest_pdf``'s repair path."""
         _check_job_id(job_id)
         with self._read_txn():
             self._trusted_state(job_id)  # proves the input row, when there is one

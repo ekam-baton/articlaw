@@ -36,7 +36,7 @@ from core.ingest.inbox import (
 from core.ingest.limits import IngestLimits
 from core.ingest.service import ingest_pdf
 from tests.support import ingest_fixtures as fx
-from tests.support.job_fixtures import SimulatedCrash
+from tests.support.job_fixtures import SimulatedCrash, make_store
 
 UNKNOWN = InboxId("0" * 32)
 
@@ -227,7 +227,18 @@ def test_unrecordable_and_unremovable_upload_returns_a_hidden_recovery_id(
         error.recovery_id = UNKNOWN  # type: ignore[misc]
     with inbox_open(config, error.recovery_id) as handle:
         assert handle.read() == b"data"
+    # still visible, still counted, and never recorded as saved
+    store, _ = make_store(tmp_path)
+    for view in (inbox_list(config), inbox_report(config, store)):
+        assert [(e.inbox_id, e.size_bytes) for e in view.entries] == [(error.recovery_id, 4)]
+    assert inbox_report(config, store).entries[0].state == "pending"
+    assert actions(audit) == []
+    for limit in ({"max_pending": 1}, {"max_total_bytes": 4}):
+        with pytest.raises(InboxFull):
+            save(fx.make_config(tmp_path, **limit), audit)
+    assert names(tmp_path) == [f"{error.recovery_id}.upload"]
     assert inbox_discard(config, error.recovery_id, audit)
+    assert save(fx.make_config(tmp_path, max_pending=1, max_total_bytes=4), audit)
 
 
 def test_discard_reports_an_audit_failure_after_removing(
@@ -454,3 +465,32 @@ def test_recovery_id_names_the_new_file_among_others_and_is_not_logged(
     assert recovery.encode() not in (tmp_path / "audit.log").read_bytes()
     assert inbox_discard(config, recovery, audit)
     assert names(tmp_path) == sorted(f"{i}.upload" for i in older)
+
+
+def test_crash_before_the_post_write_scan_overshoots_until_discarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The documented best-effort bound: a real save that dies leaves the inbox over its limit."""
+    _, audit, _ = fx.workspace(tmp_path)
+    config = fx.make_config(tmp_path, max_total_bytes=10)
+    kept = save(config, audit, b"x" * 6)
+
+    def die(*args: object, **kwargs: object) -> None:
+        raise SimulatedCrash
+
+    monkeypatch.setattr(inbox.GuardedDir, "publish", die)  # bytes written, no second scan yet
+    monkeypatch.setattr(inbox.GuardedDir, "unlink", lambda self, name: None)  # no cleanup ran
+    with pytest.raises(SimulatedCrash):
+        save(config, audit, b"y" * 8)
+    monkeypatch.undo()
+    left = names(tmp_path)
+    assert sum((tmp_path / "inbox" / n).stat().st_size for n in left) == 14  # over the limit of 10
+    (part,) = [e for e in inbox_list(config).entries if e.inbox_id != kept]
+    assert part.size_bytes == 8
+    for _ in range(2):
+        with pytest.raises(InboxFull):
+            save(config, audit, b"z")
+        assert names(tmp_path) == left
+    assert inbox_discard(config, part.inbox_id, audit)
+    assert save(config, audit, b"z" * 4)
+    assert len(names(tmp_path)) == 2

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import sqlite3
 from pathlib import Path
@@ -25,7 +26,14 @@ from core.state_machine import IllegalTransition, JobState
 from tests.support import ingest_fixtures as fx
 from tests.support.job_fixtures import SimulatedCrash, crash_at, make_store
 
-RECORD = InputRecord("a" * 64, 10, 2, "none")
+CONTENT = b"synthetic!"
+RECORD = InputRecord(hashlib.sha256(CONTENT).hexdigest(), len(CONTENT), 2, "none")
+
+
+def stage(root: Path, job_id: str) -> None:
+    folder = root / "jobs" / job_id / "input"
+    folder.mkdir(parents=True)
+    (folder / f"{RECORD.input_sha256}.pdf").write_bytes(CONTENT)
 
 
 def events(audit, action: str) -> list:
@@ -105,6 +113,7 @@ def test_key_used_by_the_dummy_stage_cannot_claim_an_input(tmp_path: Path) -> No
 def test_retry_into_ingested_cannot_add_a_second_input(tmp_path: Path) -> None:
     store, _, _ = fx.workspace(tmp_path)
     job = fx.new_job(store)
+    stage(tmp_path, job)
     store.ingest_job(job, RECORD, key="k", actor="worker")
     store.advance_stage(job, Stage.EXTRACT, key="x", actor="worker")
     with pytest.raises(IllegalTransition):
@@ -230,6 +239,7 @@ def test_migration_two_applies_on_a_version_one_database(tmp_path: Path) -> None
     conn.close()
     store = JobStore(path, fx.make_store(tmp_path)[1], workspace=tmp_path)
     job = fx.new_job(store)
+    stage(tmp_path, job)
     store.ingest_job(job, RECORD, key="k", actor="worker")
     assert [m.version for m in MIGRATIONS] == [1, 2]
     assert store.get_input(job).page_count == 2

@@ -8,6 +8,7 @@ and later operations use that descriptor, so check and use are one step. On Wind
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -18,7 +19,7 @@ from typing import BinaryIO, Final
 
 from core.ingest.errors import IngestStorageError
 
-__all__ = ["GuardedDir", "guarded_dir"]
+__all__ = ["GuardedDir", "check_staged_file", "guarded_dir"]
 
 _PART_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}", re.ASCII)
 _POSIX: Final = os.name == "posix"
@@ -163,3 +164,22 @@ def _open_directory(path: Path, parent: GuardedDir | None, handles: list[int]) -
         handle = os.open(target, flags, dir_fd=fd)
     handles.append(handle)
     return handle
+
+
+def check_staged_file(root: Path, job_id: str, sha256: str, size: int) -> None:
+    """Raise ``IngestStorageError`` unless ``input/<sha256>.pdf`` is a plain file with exactly
+    these bytes. A missing, linked, resized or altered file is refused."""
+    try:
+        with (
+            guarded_dir(root, "jobs", job_id, "input") as chain,
+            chain[-1].open_read(sha256 + ".pdf") as handle,
+        ):
+            if os.fstat(handle.fileno()).st_size != size:
+                raise IngestStorageError()
+            digest = hashlib.sha256()
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+            if digest.hexdigest() != sha256:
+                raise IngestStorageError()
+    except OSError:
+        raise IngestStorageError() from None

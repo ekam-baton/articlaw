@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import io
 import logging
+import os
 import pickle
 from pathlib import Path
 
@@ -31,7 +32,7 @@ from core.ingest.limits import InboxPolicy, IngestConfig, IngestLimits
 from core.ingest.names import validate_upload_name
 from core.ingest.secret import PdfPassword
 from core.ingest.service import ingest_pdf, verify_staged_input
-from core.job_store import JobNotFound, JobReason, JobStore, Stage
+from core.job_store import InputUnavailable, JobNotFound, JobReason, JobStore, Stage
 from core.state_machine import JobState
 from tests.support import ingest_fixtures as fx
 
@@ -256,8 +257,53 @@ def test_republishes_a_lost_or_damaged_staged_file(tmp_path: Path) -> None:
         damage()
         with pytest.raises(service.IngestStorageError):
             verify_staged_input(config, view)
+        with pytest.raises(InputUnavailable):
+            store.get_input(job)
         assert ingest(store, job, fx.pdf(), config) == view
         verify_staged_input(config, view)
+        assert store.get_input(job) == view
+
+
+@pytest.mark.parametrize("damage", ["missing", "same_size", "longer", "symlink", "hardlink"])
+def test_get_input_refuses_a_missing_or_tampered_file(tmp_path: Path, damage: str) -> None:
+    root = tmp_path / "ws"
+    root.mkdir()
+    store, audit, config = fx.workspace(root)
+    job, data = fx.new_job(store), fx.pdf()
+    view = ingest(store, job, data, config)
+    path = root / "jobs" / job / "input" / f"{view.input_sha256}.pdf"
+    outside = tmp_path / "copy.pdf"
+    outside.write_bytes(data)  # right bytes, wrong kind of directory entry
+    if damage == "same_size":
+        path.write_bytes(data[:-1] + b"!")
+    elif damage == "longer":
+        path.write_bytes(data + b"!")
+    else:
+        path.unlink()
+        if damage == "symlink":
+            path.symlink_to(outside)
+        elif damage == "hardlink":
+            os.link(outside, path)
+    before = (root / "audit.log").read_bytes()
+    with pytest.raises(InputUnavailable) as caught:
+        store.get_input(job)
+    assert str(root) not in str(caught.value) and view.input_sha256 not in str(caught.value)
+    assert (root / "audit.log").read_bytes() == before
+
+
+def test_config_for_another_workspace_is_refused_before_anything_is_written(
+    tmp_path: Path,
+) -> None:
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    store, audit, _ = fx.workspace(one)
+    job = fx.new_job(store)
+    before = len(audit.iter_entries().entries)
+    with pytest.raises(service.InvalidIngestConfig):
+        ingest(store, job, fx.pdf(), fx.make_config(two))
+    assert list(two.iterdir()) == [] and not (one / "jobs").exists()
+    assert len(audit.iter_entries().entries) == before
 
 
 def test_source_errors_are_typed_and_name_no_path(tmp_path: Path) -> None:

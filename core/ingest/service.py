@@ -20,18 +20,20 @@ from core.ingest.errors import (
     FileTooLarge,
     IngestError,
     IngestStorageError,
+    InvalidIngestConfig,
     JobNotIngestable,
     NotAPdf,
 )
 from core.ingest.limits import IngestConfig
 from core.ingest.names import validate_upload_name
-from core.ingest.paths import GuardedDir, guarded_dir
+from core.ingest.paths import GuardedDir, check_staged_file, guarded_dir
 from core.ingest.probe import run_probe
 from core.ingest.secret import PdfPassword
 from core.job_store import (
     ACTORS,
     InputNotFound,
     InputRecord,
+    InputUnavailable,
     InputView,
     InvalidJobRequest,
     JobStore,
@@ -114,6 +116,7 @@ def ingest_pdf(
     try:
         if actor not in ACTORS:
             raise InvalidJobRequest("actor must be worker, owner or system")
+        _check_same_workspace(store, config)
         job = store.get_job(job_id)  # unknown job: nothing is written anywhere
         try:
             if upload_name is not None:
@@ -130,9 +133,19 @@ def ingest_pdf(
             password.clear()
 
 
+def _check_same_workspace(store: JobStore, config: IngestConfig) -> None:
+    """``get_input`` looks for the file in the store's workspace, so staging must use it too."""
+    try:
+        same = os.path.samefile(store.workspace, config.workspace_root)
+    except OSError:
+        same = False
+    if not same:
+        raise InvalidIngestConfig("the job store and the configuration name different workspaces")
+
+
 def _recorded(store: JobStore, job_id: str) -> InputView | None:
     try:
-        return store.get_input(job_id)
+        return store._recorded_input(job_id)  # the file may be lost; this call can repair it
     except InputNotFound:
         return None
 
@@ -163,7 +176,14 @@ def _ingest(
         if winner is None:
             raise JobNotIngestable() from None
         raise AlreadyIngested() from None
-    return store.get_input(job_id)
+    return _usable_input(store, job_id)
+
+
+def _usable_input(store: JobStore, job_id: str) -> InputView:
+    try:
+        return store.get_input(job_id)
+    except InputUnavailable:
+        raise IngestStorageError() from None
 
 
 def _stage(
@@ -214,15 +234,7 @@ def _stage(
 
 
 def verify_staged_input(config: IngestConfig, view: InputView) -> None:
-    """Re-hash ``input/<sha256>.pdf``; raise ``IngestStorageError`` if absent or different.
-    A later task must call ``store.get_input`` and then this before reading the file."""
+    """Re-check ``input/<sha256>.pdf``; raise ``IngestStorageError`` if absent or different.
+    A later task must call this again immediately before reading the file."""
     record = InputRecord(view.input_sha256, view.size_bytes, view.page_count, view.encryption)
-    try:
-        with (
-            guarded_dir(config.workspace_root, "jobs", view.job_id, "input") as chain,
-            chain[-1].open_read(record.input_sha256 + ".pdf") as handle,
-        ):
-            if _hash_of(handle) != record.input_sha256:
-                raise IngestStorageError()
-    except OSError:
-        raise IngestStorageError() from None
+    check_staged_file(config.workspace_root, view.job_id, record.input_sha256, record.size_bytes)
