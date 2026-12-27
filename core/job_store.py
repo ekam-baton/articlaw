@@ -51,6 +51,7 @@ from typing import Final
 
 from core.audit import GENESIS_HASH, AuditEntry, AuditLog, AuditSnapshot
 from core.migrations import MIGRATIONS, apply_migrations
+from core.policy import Sensitivity
 from core.state_machine import (
     IdempotencyConflict,
     IllegalTransition,
@@ -66,6 +67,9 @@ __all__ = [
     "ACTORS",
     "DatabaseBehindAudit",
     "IdempotencyConflict",
+    "InputNotFound",
+    "InputRecord",
+    "InputView",
     "InvalidJobRequest",
     "JobNotFound",
     "JobReason",
@@ -106,6 +110,10 @@ class InvalidJobRequest(JobStoreError, ValueError):
 
 class JobNotFound(JobStoreError):
     """No such job."""
+
+
+class InputNotFound(JobStoreError):
+    """The job has no recorded input."""
 
 
 class StaleBase(JobStoreError):
@@ -180,12 +188,105 @@ class ReconcileResult:
     pending_removed: int
 
 
+# ------------------------------------------------------------------ job input (T-008)
+
+SENSITIVITY: Final = Sensitivity.CLIENT_CONFIDENTIAL.value
+LAYOUT_VERSION: Final = 1
+MAX_INPUT_BYTES: Final = 262_144_000
+MAX_INPUT_PAGES: Final = 1000
+_ENCRYPTIONS: Final = frozenset({"none", "rc4-40", "rc4-128", "aes-128", "aes-256"})
+_REJECT_CODE_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,47}", re.ASCII)
+
+
+@dataclass(frozen=True, slots=True)
+class InputRecord:
+    """Facts about a staged input. No name, path or password; sensitivity is not a parameter."""
+
+    input_sha256: str
+    size_bytes: int
+    page_count: int
+    encryption: str  # none | rc4-40 | rc4-128 | aes-128 | aes-256
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.input_sha256, str) or _HASH_RE.fullmatch(self.input_sha256) is None:
+            raise InvalidJobRequest("invalid input hash")
+        if type(self.size_bytes) is not int or not 1 <= self.size_bytes <= MAX_INPUT_BYTES:
+            raise InvalidJobRequest("invalid input size")
+        if type(self.page_count) is not int or not 1 <= self.page_count <= MAX_INPUT_PAGES:
+            raise InvalidJobRequest("invalid page count")
+        if self.encryption not in _ENCRYPTIONS:
+            raise InvalidJobRequest("invalid encryption label")
+
+    @property
+    def encrypted(self) -> bool:
+        return self.encryption != "none"
+
+
+@dataclass(frozen=True, slots=True)
+class InputView:
+    """A job input, returned only after verification against the audit log."""
+
+    job_id: str
+    input_sha256: str
+    size_bytes: int
+    page_count: int
+    encrypted: bool
+    encryption: str
+    sensitivity: str
+
+
+_INPUT_COLUMNS: Final = (
+    "job_id, input_sha256, size_bytes, page_count, encrypted, encryption, sensitivity,"
+    " layout_version, commitment"
+)
+
+
 # ------------------------------------------------------------------ hashing (domain separated)
 
 
 def _digest(domain: str, *parts: str) -> str:
     data = ("articlaw-" + domain + "-v1\n" + "\n".join(parts)).encode("utf-8")
     return hashlib.sha256(data).hexdigest()
+
+
+def _commitment(record: InputRecord) -> str:
+    return _digest(
+        "input",
+        record.input_sha256,
+        str(record.size_bytes),
+        str(record.page_count),
+        "1" if record.encrypted else "0",
+        record.encryption,
+        SENSITIVITY,
+        str(LAYOUT_VERSION),
+    )
+
+
+def _checked_input(row: tuple[object, ...]) -> tuple[InputRecord, str]:
+    """Rebuild and re-check a ``job_inputs`` row. The result is trusted only once its commitment
+    also matches the audit event (``_check_row_against_audit``)."""
+    _, sha, size, pages, encrypted, encryption, sensitivity, layout, stored = row
+    try:
+        record = InputRecord(sha, size, pages, encryption)  # type: ignore[arg-type]
+    except (InvalidJobRequest, TypeError) as exc:
+        raise JobStoreCorruptError("a job input row is invalid") from exc
+    if (
+        sensitivity != SENSITIVITY
+        or layout != LAYOUT_VERSION
+        or encrypted != int(record.encrypted)
+        or stored != _commitment(record)
+    ):
+        raise JobStoreCorruptError("a job input row is invalid")
+    return record, str(stored)
+
+
+def _is_ingest_row(row: _Row) -> bool:
+    return row.from_state == JobState.CREATED.value and row.to_state == JobState.INGESTED.value
+
+
+def _check_inputs_have_ingest(rows: list[_Row], inputs: dict[str, str]) -> None:
+    if not set(inputs) <= {r.job_id for r in rows if _is_ingest_row(r)}:
+        raise JobStoreCorruptError("a job input has no ingest transition")
 
 
 def _idem(job_id: str, raw_key: str) -> str:
@@ -253,11 +354,15 @@ def _check_marker(entry: AuditEntry, key: str, outcome: str) -> None:
         raise JobStoreCorruptError("a marker event is malformed")
 
 
-def _check_row_against_audit(r: _Row, by_seq: dict[int, AuditEntry]) -> None:
+def _check_row_against_audit(
+    r: _Row, by_seq: dict[int, AuditEntry], inputs: dict[str, str]
+) -> None:
     """A committed row is trusted only if the audit log holds the exact event that authorised it.
 
     The audit chain is the trust anchor: the event must exist at ``audit_seq`` with the row's hash,
     action, actor, job, outcome and the row's idempotency, request, base and intent hashes.
+    ``inputs`` maps job ids to input commitments: the CREATED to INGESTED event of a job carries
+    ``inp`` exactly when that job has an input row, so neither side can be added or removed alone.
     """
     event = by_seq.get(r.audit_seq)
     if event is None or event.entry_hash != r.audit_entry_hash:
@@ -267,6 +372,8 @@ def _check_row_against_audit(r: _Row, by_seq: dict[int, AuditEntry]) -> None:
         expected = {"idem": r.idem, "request": r.request, "lastc": r.base, "intent": r.intent}
         if r.reason is not None:
             expected["rsn"] = _reason_hash(JobReason(r.reason))
+        if _is_ingest_row(r) and r.job_id in inputs:
+            expected["inp"] = inputs[r.job_id]
     except ValueError as exc:
         raise JobStoreCorruptError("a committed row is invalid") from exc
     if (
@@ -527,6 +634,35 @@ class JobStore:
         record, n = self._trusted_state(job_id)
         return JobView(job_id, record.state, record.retries, n)
 
+    def get_input(self, job_id: str) -> InputView:
+        """The job's input, verified against the audit log. Raises if absent or tampered."""
+        _check_job_id(job_id)
+        with self._read_txn():
+            self._trusted_state(job_id)  # proves the input row, when there is one
+            row = self._conn.execute(
+                f"SELECT {_INPUT_COLUMNS} FROM job_inputs WHERE job_id = ?",  # noqa: S608
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            raise InputNotFound("the job has no recorded input")
+        record, _ = _checked_input(row)
+        return InputView(
+            job_id,
+            record.input_sha256,
+            record.size_bytes,
+            record.page_count,
+            record.encrypted,
+            record.encryption,
+            SENSITIVITY,
+        )
+
+    def input_hashes(self) -> frozenset[str]:
+        """SHA-256 of every recorded input, after the whole store is verified. Read-only."""
+        with self._read_txn():
+            self._verify_store_integrity(self._audit.iter_entries())
+            rows = self._conn.execute("SELECT input_sha256 FROM job_inputs").fetchall()
+        return frozenset(str(r[0]) for r in rows)
+
     def _load(self, job_id: str) -> tuple[JobRecord, int]:
         row = self._conn.execute(
             "SELECT state, retries, failed_from, last_reason, last_idem, n FROM jobs"
@@ -607,6 +743,53 @@ class JobStore:
             _check_actor(actor),
         )
 
+    def ingest_job(self, job_id: str, record: InputRecord, *, key: str, actor: str) -> JobView:
+        """Perform CREATED to INGESTED and record the input, atomically and audit-first.
+
+        Replaying the key with the same record returns the job. A different record under the same
+        key, or a key already used by ``advance_stage`` (no input), is an ``IdempotencyConflict``.
+        """
+        if not isinstance(record, InputRecord):
+            raise InvalidJobRequest("record must be an InputRecord")
+        return self._write(
+            _check_job_id(job_id),
+            _check_key(key),
+            S.INGESTED,
+            None,
+            _check_actor(actor),
+            record,
+        )
+
+    def record_ingest_rejection(
+        self, job_id: str, *, code: str, actor: str, input_sha256: str | None = None
+    ) -> None:
+        """Audit a rejected input of an existing job: hashes only, no state change.
+
+        Appended under the SQLite write lock, so it cannot land between an anchor's head read and
+        its append. The action is not ``job.*``, so reconciliation ignores it.
+        """
+        _check_job_id(job_id)
+        _check_actor(actor)
+        if not isinstance(code, str) or _REJECT_CODE_RE.fullmatch(code) is None:
+            raise InvalidJobRequest("invalid rejection code")
+        hashes = {"reason": _digest("ingest-reason", code)}
+        if input_sha256 is not None:
+            if _HASH_RE.fullmatch(input_sha256) is None:
+                raise InvalidJobRequest("invalid input hash")
+            hashes["input_sha256"] = input_sha256
+        with self._txn():
+            self._maintenance_check()
+            self._trusted_state(job_id)
+            self._audit.append(
+                {
+                    "actor": actor,
+                    "action": "ingest.rejected",
+                    "job_id": job_id,
+                    "object_hashes": hashes,
+                    "outcome": "failed",
+                }
+            )
+
     def fail_job(self, job_id: str, reason: JobReason, *, key: str, actor: str) -> JobView:
         """Move a job to FAILED with ``stage_error`` or ``worker_interrupted``."""
         if reason not in (JobReason.STAGE_ERROR, JobReason.WORKER_INTERRUPTED):
@@ -650,6 +833,7 @@ class JobStore:
         target: JobState | None,
         reason: JobReason | None,
         actor: str,
+        record: InputRecord | None = None,
     ) -> JobView:
         """Two-phase audit-first write. ``target is None`` means job creation."""
         for _ in range(MAX_ATTEMPTS):
@@ -657,7 +841,7 @@ class JobStore:
             self._phase1(intent, job_id)
             self._fault("after_phase1")
             try:
-                n = self._phase2(intent, job_id, raw_key, target, reason, actor)
+                n = self._phase2(intent, job_id, raw_key, target, reason, actor, record)
             except StaleBase:
                 continue
             self._confirm_after_commit(job_id, n)
@@ -681,6 +865,7 @@ class JobStore:
         target: JobState | None,
         reason: JobReason | None,
         actor: str,
+        record: InputRecord | None,
     ) -> int:
         """Return the transition number now committed for this request (new or replayed).
 
@@ -701,7 +886,9 @@ class JobStore:
             else:
                 try:
                     self._verify_store_integrity(self._audit.iter_entries())
-                    n = self._phase2_body(intent, job_id, raw_key, target, reason, actor, head, now)
+                    n = self._phase2_body(
+                        intent, job_id, raw_key, target, reason, actor, head, now, record
+                    )
                 except (JobStoreError, StateMachineError) as exc:
                     self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
                     deferred = exc
@@ -720,6 +907,7 @@ class JobStore:
         actor: str,
         head: str,
         now: str,
+        input_record: InputRecord | None,
     ) -> int:
         effective_target = S.CREATED if target is None else target
         idem = _idem(job_id, raw_key)
@@ -732,6 +920,10 @@ class JobStore:
         if existing is not None:  # idempotent replay, or a conflicting reuse of the key
             if existing[1] != request:
                 raise IdempotencyConflict("idempotency key already used for a different request")
+            if input_record is not None and self._inputs(job_id).get(job_id) != _commitment(
+                input_record
+            ):
+                raise IdempotencyConflict("idempotency key already used for a different input")
             self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
             return int(existing[0])
 
@@ -746,12 +938,16 @@ class JobStore:
             self._validate_job(job_id)  # never build on a history that does not hold together
             record = transition(before, target, None if reason is None else reason.value, idem)
             self._check_reason_shape(before.state, target, reason)
+            if input_record is not None and before.state is not S.CREATED:
+                raise IllegalTransition("an input is recorded only by the first ingest")
             from_state = before.state.value
             n = count + 1
 
         hashes = {"idem": idem, "request": request, "lastc": head, "intent": intent}
         if reason is not None:
             hashes["rsn"] = _reason_hash(reason)
+        if input_record is not None:
+            hashes["inp"] = _commitment(input_record)
         entry = self._audit.append(
             {
                 "actor": actor,
@@ -763,6 +959,8 @@ class JobStore:
         )
         self._fault("after_audit_append")
         self._store_job(job_id, record, n)
+        if input_record is not None:
+            self._insert_input(job_id, input_record)
         stage = (
             None
             if from_state is None
@@ -818,6 +1016,33 @@ class JobStore:
                 n,
             ),
         )
+
+    def _insert_input(self, job_id: str, record: InputRecord) -> None:
+        self._conn.execute(
+            f"INSERT INTO job_inputs ({_INPUT_COLUMNS})"  # noqa: S608
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                job_id,
+                record.input_sha256,
+                record.size_bytes,
+                record.page_count,
+                int(record.encrypted),
+                record.encryption,
+                SENSITIVITY,
+                LAYOUT_VERSION,
+                _commitment(record),
+            ),
+        )
+
+    def _inputs(self, job_id: str | None = None) -> dict[str, str]:
+        """Job id to verified input commitment, for one job or for all."""
+        sql = f"SELECT {_INPUT_COLUMNS} FROM job_inputs"  # noqa: S608
+        rows = (
+            self._conn.execute(sql).fetchall()
+            if job_id is None
+            else self._conn.execute(sql + " WHERE job_id = ?", (job_id,)).fetchall()
+        )
+        return {str(r[0]): _checked_input(r)[1] for r in rows}
 
     def _insert_transition(
         self,
@@ -986,9 +1211,11 @@ class JobStore:
         rows = self._all_rows()
         self._validate_all_jobs(rows)
         by_seq = {e.seq: e for e in snapshot.entries}
+        inputs = self._inputs()
+        _check_inputs_have_ingest(rows, inputs)
         previous = GENESIS_HASH
         for r in rows:
-            _check_row_against_audit(r, by_seq)
+            _check_row_against_audit(r, by_seq, inputs)
             if r.base != previous:
                 raise JobStoreCorruptError("a committed row does not match its audit event")
             previous = r.audit_entry_hash
@@ -1042,8 +1269,10 @@ class JobStore:
         # Self-consistency is not enough: every row must be backed by its genuine audit event
         # before the state is trusted (lock order: SQLite write lock held, then audit read lock).
         by_seq = {e.seq: e for e in self._audit.iter_entries().entries}
+        inputs = self._inputs(job_id)
+        _check_inputs_have_ingest(job_rows, inputs)
         for r in job_rows:
-            _check_row_against_audit(r, by_seq)
+            _check_row_against_audit(r, by_seq, inputs)
 
     def _validate_rows(self, job_id: str, rows: list[_Row]) -> None:
         """Replay ``rows`` through the T-003 state machine and compare with the jobs table."""
@@ -1115,9 +1344,11 @@ class JobStore:
         row_hashes = {r.audit_entry_hash for r in rows}
 
         # Step 1: every committed row matches its audit event exactly, and bases chain.
+        inputs = self._inputs()
+        _check_inputs_have_ingest(rows, inputs)
         previous = GENESIS_HASH
         for r in rows:
-            _check_row_against_audit(r, by_seq)
+            _check_row_against_audit(r, by_seq, inputs)
             if r.base != previous:
                 raise JobStoreCorruptError("a committed row does not match its audit event")
             previous = r.audit_entry_hash
@@ -1161,6 +1392,8 @@ class JobStore:
                 referenced.add(lastc)
             elif _is_job_event(e):
                 keys = set(hashes)
+                if e.action == "job.transition.ingested":
+                    keys.discard("inp")  # optional, only on ingest; rows prove its value
                 if (
                     keys not in ({"idem", "request", "lastc", "intent"}, _EVENT_KEYS_WITH_REASON)
                     or e.actor not in ACTORS
