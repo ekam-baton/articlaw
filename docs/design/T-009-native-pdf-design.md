@@ -1,14 +1,18 @@
 # T-009 design record: native PDF text extraction and page routing (Owner Decision Pack)
 
-**Status: docs-only design record for owner review. Nothing here is implemented or authorized for implementation. T-009 remains `BACKLOG` and is not claimed or `READY`; candidate dependencies remain unadopted.**
+**Status: design record for the original T-009 scope. Phase 0 is merged (PR #33, `8d92936`) and its phase 0 review is closed; T-009 is `READY` but not `CLAIMED` and remains incomplete (worker/supervisor and atomic JobStore design remain). Candidate dependencies remain unadopted; D-046 is OPEN.**
 
-This record changes no task status. It edits no `pyproject.toml`, no implementation code, no `docs/TASKS.md` claim/ready/status fields, and no shared decision ledger.
+This record changes no task status. It edits no `pyproject.toml`, no implementation code, no `docs/TASKS.md` claim/ready/status fields, and no shared decision ledger. The 27 Dec 2026 status update below supersedes only the phase status; it does not edit the ledger or decision ledgers, which are updated separately.
 
 **Decision status.** Several directions were already approved by the owner for documentation review only: the candidate dependency choice/records; the supervised-worker direction and stated limits; the `INGESTED -> EXTRACTED` mapping with OCR-pending pages (with the `EXTRACTED` definition below); the audit-first, single-SQLite-transaction approach in principle; the extraction API/payload boundary; T-012’s consumption gate; purge scope; the provisional payload limits; and the T-010 terminal-failure rule. Those approvals do not adopt dependencies or authorize implementation. Final schema, the JobStore commit hook/API, numeric limits, memory-cap values, platform/deployment details, purge/secure-erasure policy, and classifier thresholds remain proposals or unresolved questions. Every figure marked “candidate” or “provisional” is not fixed until measured and approved.
 
-**Baseline:** `main` at `a2dfd6c4d8040dfa65a521a7851a1eb6c9f86513` (27 Dec 2026). T-008 PR #30 is reported merged by the owner and recorded in the T-008 handoff; T-007 is merged. T-009 remains `BACKLOG` in `docs/TASKS.md`. This record does not change that status. Spec references are `MS §7.2`, `§7.3`, `§7.4`, `§7.5`, `§13`, and T-009/T-010/T-012 entries in `docs/IMPLEMENTATION_TASK_GUIDE.md`.
+**Baseline (original):** `main` at `a2dfd6c4d8040dfa65a521a7851a1eb6c9f86513` (27 Dec 2026); T-007 is merged. T-008 is `MERGED` (PR #30 at `a2dfd6c`). T-009 is `READY` / `PARTIAL` in `docs/TASKS.md`; phase 0 is merged at `8d92936`. This update supersedes only the phase status. Spec references are `MS §7.2`, `§7.3`, `§7.4`, `§7.5`, `§13`, and T-009/T-010/T-012 entries in `docs/IMPLEMENTATION_TASK_GUIDE.md`.
 
 **Not in scope:** OCR implementation (T-010), OCRia/LiteParse (T-011), bank parsing (T-012), verification (T-013), review/export (T-014), retention/purge implementation (later task), or any dependency adoption.
+
+### Phase 0 merge (27 Dec 2026)
+
+PR #33 merged at `8d92936`: the dependency gate, extraction API, canonical payload, union-coverage classification, limit enforcement, pipeline, plan and tests are implemented. The phase 0 review is closed. T-009 remains incomplete: the worker/supervisor and atomic JobStore design remain, while T-010/T-012 stay separate. The ledger row is `READY` / `PARTIAL: phase 0 TESTED; worker/supervisor and atomic JobStore design PLANNED`; it is not `CLAIMED` because no implementer has been assigned, while the T-008 dependency is `MERGED` (MS §15.3). D-046 is `OPEN`; no PDF dependency is adopted. The original design's candidate evidence and scope remain historical and unchanged.
 
 ## 1. Candidate dependencies — unadopted evidence
 
@@ -232,4 +236,4 @@ Purge must delete these and verify absence/counts where practical. It must not c
 
 ## 10. Approval requested
 
-Please review this docs-only design record. It does not adopt dependencies, change task status, or implement T-009. The next step, only after your review/merge decision and if T-009 is moved to `READY`, is implementation from current `main`, with the JobStore change sent for independent R3 review.
+Please review this docs-only design record. It does not adopt dependencies or implement T-009. T-009 is already `READY` (phase 0 merged at `8d92936`); this record covers the remaining worker/supervisor and atomic JobStore design. The next step, after your review/merge decision, is implementation from current `main` only after D-046 owner approval and an explicit implementer claim; the JobStore change will be sent for independent R3 review.
