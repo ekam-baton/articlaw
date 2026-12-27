@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from core.pdf.models import BBox, PageExtraction, SourceRef, Word
+from core.pdf.models import BBox, ExtractionResult, PageExtraction, SourceRef, Word
 
 INPUT_SHA256 = "0" * 64
 
@@ -71,6 +71,27 @@ def test_word_optional_font_size_roundtrips_and_defaults_to_none() -> None:
     assert data["font_name"] == "Helvetica-Bold"
     assert data["font_size"] == 12.0
     assert Word.from_dict(data) == bold
+
+
+def test_extraction_result_requires_matching_word_source_hashes() -> None:
+    page = _page((_word("hello", BBox(100_000, 100_000, 300_000, 200_000)),))
+    result = ExtractionResult(
+        input_sha256=INPUT_SHA256,
+        page_count=1,
+        library="fake",
+        library_version="1.0",
+        pages=(page,),
+    )
+    assert result.input_sha256 == INPUT_SHA256
+
+    with pytest.raises(ValueError, match="word source input_sha256"):
+        ExtractionResult(
+            input_sha256="1" * 64,
+            page_count=1,
+            library="fake",
+            library_version="1.0",
+            pages=(page,),
+        )
 
 
 def test_bbox_rejects_non_positive_scale() -> None:

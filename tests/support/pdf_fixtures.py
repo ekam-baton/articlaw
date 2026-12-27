@@ -28,11 +28,14 @@ def make_page(
     page_height: float = 842.0,
     rotation: int = 0,
     word_box: tuple[float, float, float, float] = (50_000.0, 50_000.0, 250_000.0, 150_000.0),
+    word_boxes: tuple[tuple[float, float, float, float], ...] | None = None,
     page_units: str = "points",
 ) -> PageExtraction:
     if text is None:
         text = " ".join(f"word{i}" for i in range(1, words + 1))
-    x0, y0, x1, y1 = word_box
+    boxes = word_boxes if word_boxes is not None else (word_box,) * words
+    if len(boxes) != words:
+        raise ValueError("word_boxes must match the word count")
     origin = "pdf" if page_units == "points" else "image"
     word_objects = tuple(
         Word(
@@ -48,7 +51,7 @@ def make_page(
             ),
             source=_source(page_number),
         )
-        for i in range(1, words + 1)
+        for i, (x0, y0, x1, y1) in enumerate(boxes, start=1)
     )
     return PageExtraction(
         page_number=page_number,

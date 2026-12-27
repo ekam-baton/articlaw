@@ -273,6 +273,12 @@ class ExtractionResult:
             raise ValueError("ExtractionResult.page_count must equal len(pages)")
         if [page.page_number for page in self.pages] != list(range(1, len(self.pages) + 1)):
             raise ValueError("ExtractionResult pages must be numbered 1..page_count")
+        for page in self.pages:
+            for word in page.words:
+                if word.source.input_sha256 != self.input_sha256:
+                    raise ValueError(
+                        "word source input_sha256 must match ExtractionResult.input_sha256"
+                    )
         _require_non_empty(self.library, "library")
         _require_non_empty(self.library_version, "library_version")
 

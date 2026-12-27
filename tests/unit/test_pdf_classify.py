@@ -61,3 +61,20 @@ def test_rotated_page_uses_reported_page_dimensions_for_coverage() -> None:
     result = classify_page(page)
     assert result.decision == "NATIVE"
     assert result.reason_code == "native_text_layer"
+
+
+def test_overlapping_word_boxes_do_not_double_count_coverage() -> None:
+    # Sum of areas is 1601 points^2 (above the 1001.58 threshold), but the union is
+    # only 801 points^2 plus one 1x1 point. The page must be OCR-pending, not NATIVE.
+    page = make_page(
+        words=3,
+        text="Invoice No 12345",
+        word_boxes=(
+            (50_000.0, 50_000.0, 90_000.0, 70_000.0),
+            (50_000.0, 50_000.0, 90_000.0, 70_000.0),
+            (500_000.0, 700_000.0, 501_000.0, 701_000.0),
+        ),
+    )
+    result = classify_page(page)
+    assert result.decision == "OCR"
+    assert result.reason_code == "low_text_coverage"
