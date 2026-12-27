@@ -267,7 +267,7 @@ class PdfExtractionSupervisor:
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200),
             )
         return subprocess.Popen(  # noqa: S603
             command,
