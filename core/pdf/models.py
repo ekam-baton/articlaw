@@ -21,10 +21,11 @@ def _require_non_empty(value: str, field_name: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class BBox:
-    """Axis-aligned box in thousandths of PDF/image points.
+    """Axis-aligned box in integer thousandths of PDF/image points by default.
 
     Coordinates are integers to keep canonical JSON and hashes deterministic. ``units`` and
-    ``origin`` distinguish native PDF points from later OCR image pixels.
+    ``origin`` distinguish native PDF points from later OCR image pixels; ``scale`` makes
+    the coordinate unit explicit in the serialized payload (1000 means 0.001 units).
     """
 
     x0: int
@@ -33,6 +34,7 @@ class BBox:
     y1: int
     units: Literal["points", "pixels"] = "points"
     origin: Literal["pdf", "image"] = "pdf"
+    scale: int = 1000
 
     def __post_init__(self) -> None:
         if self.x0 >= self.x1 or self.y0 >= self.y1:
@@ -41,6 +43,17 @@ class BBox:
             raise ValueError("BBox.units must be 'points' or 'pixels'")
         if self.origin not in ("pdf", "image"):
             raise ValueError("BBox.origin must be 'pdf' or 'image'")
+        if self.scale <= 0:
+            raise ValueError("BBox.scale must be > 0")
+
+    def to_float(self) -> tuple[float, float, float, float]:
+        """Return (x0, y0, x1, y1) scaled to the box's units."""
+        return (
+            self.x0 / self.scale,
+            self.y0 / self.scale,
+            self.x1 / self.scale,
+            self.y1 / self.scale,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -50,6 +63,7 @@ class BBox:
             "y1": self.y1,
             "units": self.units,
             "origin": self.origin,
+            "scale": self.scale,
         }
 
     @classmethod
@@ -61,7 +75,33 @@ class BBox:
             y1=int(data["y1"]),
             units=data.get("units", "points"),
             origin=data.get("origin", "pdf"),
+            scale=int(data.get("scale", 1000)),
         )
+
+
+def _validate_bbox_within_page(
+    bbox: BBox,
+    page_width: float,
+    page_height: float,
+    page_units: Literal["points", "pixels"],
+) -> None:
+    """Reject a word box that is not inside the page rectangle.
+
+    PDFMiner reports rotated pages with swapped width/height and boxes in that rotated
+    frame, so page_width/page_height are used exactly as reported; no extra transform is
+    applied here.
+    """
+    if bbox.units != page_units:
+        raise ValueError("word bbox units must match page units")
+    x0, y0, x1, y1 = bbox.to_float()
+    tolerance = 1e-6 * max(1.0, page_width, page_height)
+    if (
+        x0 < -tolerance
+        or y0 < -tolerance
+        or x1 > page_width + tolerance
+        or y1 > page_height + tolerance
+    ):
+        raise ValueError("word bbox outside page bounds")
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +184,7 @@ class PageExtraction:
     reason_code: str
     engine: str
     engine_version: str
+    page_units: Literal["points", "pixels"] = "points"
 
     def __post_init__(self) -> None:
         if self.page_number < 1:
@@ -152,6 +193,8 @@ class PageExtraction:
             raise ValueError("PageExtraction dimensions must be positive")
         if self.rotation not in (0, 90, 180, 270):
             raise ValueError("PageExtraction.rotation must be 0, 90, 180, or 270")
+        if self.page_units not in ("points", "pixels"):
+            raise ValueError("PageExtraction.page_units must be 'points' or 'pixels'")
         if self.decision not in ("NATIVE", "OCR", "UNUSABLE"):
             raise ValueError("PageExtraction.decision is invalid")
         _require_non_empty(self.reason_code, "reason_code")
@@ -161,6 +204,12 @@ class PageExtraction:
         for word in self.words:
             if word.source.page != self.page_number:
                 raise ValueError("word source page must match page_number")
+            _validate_bbox_within_page(
+                word.bbox,
+                self.page_width,
+                self.page_height,
+                self.page_units,
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -174,6 +223,7 @@ class PageExtraction:
             "reason_code": self.reason_code,
             "engine": self.engine,
             "engine_version": self.engine_version,
+            "page_units": self.page_units,
         }
 
     @classmethod
@@ -189,6 +239,7 @@ class PageExtraction:
             reason_code=str(data["reason_code"]),
             engine=str(data["engine"]),
             engine_version=str(data["engine_version"]),
+            page_units=data.get("page_units", "points"),
         )
 
 

@@ -12,7 +12,7 @@ from typing import Any, Protocol, cast
 
 from core.pdf.dependency import check_pdf_dependencies
 from core.pdf.errors import PageCountMismatch, PdfExtractionError
-from core.pdf.limits import ExtractionLimits
+from core.pdf.limits import ExtractionLimits, enforce_page_budget, validate_extraction_budget
 from core.pdf.models import BBox, ExtractionResult, PageExtraction, SourceRef, Word
 
 
@@ -56,10 +56,19 @@ class PdfminerExtractor:
         input_size: int,
         limits: ExtractionLimits,
     ) -> ExtractionResult:
+        """Extract and incrementally enforce page/output caps.
+
+        Input size and expected page count are checked before parsing. Per-page word,
+        per-page payload, and cumulative word/character/payload counters are checked as
+        each page is produced. These counters do not bound parser memory or CPU; the
+        worker/supervisor is not implemented, so this parser is not resource-contained.
+        """
         versions = check_pdf_dependencies()
+        validate_extraction_budget(input_size, expected_page_count, limits)
         extract_pages, LTChar, LTTextLine = _load_pdfminer_api()
 
         pages: list[PageExtraction] = []
+        totals: tuple[int, int, int] = (0, 0, 0)
         try:
             for page_number, layout in enumerate(extract_pages(str(pdf_path)), start=1):
                 if page_number > expected_page_count:
@@ -74,20 +83,20 @@ class PdfminerExtractor:
                     engine_version=versions["pdfminer.six"],
                 )
                 text = " ".join(word.text for word in words)
-                pages.append(
-                    PageExtraction(
-                        page_number=page_number,
-                        page_width=round(float(layout.width), 3),
-                        page_height=round(float(layout.height), 3),
-                        rotation=int(layout.rotate),
-                        words=words,
-                        text=text,
-                        decision="NATIVE",
-                        reason_code="pdfminer_text_layer",
-                        engine="pdfminer.six",
-                        engine_version=versions["pdfminer.six"],
-                    )
+                page = PageExtraction(
+                    page_number=page_number,
+                    page_width=round(float(layout.width), 3),
+                    page_height=round(float(layout.height), 3),
+                    rotation=int(layout.rotate),
+                    words=words,
+                    text=text,
+                    decision="NATIVE",
+                    reason_code="pdfminer_text_layer",
+                    engine="pdfminer.six",
+                    engine_version=versions["pdfminer.six"],
                 )
+                totals = enforce_page_budget(page, totals, limits)
+                pages.append(page)
         except PageCountMismatch:
             raise
         except Exception as exc:
@@ -162,11 +171,11 @@ class PdfminerExtractor:
                 flush()
                 last = char
                 continue
-            if (
-                last is not None
-                and self._same_line(last, char)
+            if last is not None and (
+                self._same_line(last, char)
                 and self._horizontal_gap(last, char)
                 <= max(1.0, 0.35 * min(float(last.size), float(char.size)))
+                or self._same_column(last, char)
             ):
                 current.append(char)
             else:
@@ -186,6 +195,19 @@ class PdfminerExtractor:
     def _same_line(left: Any, right: Any) -> bool:
         tolerance = max(1.0, 0.5 * min(float(left.size), float(right.size)))
         return abs(float(left.y0) - float(right.y0)) <= tolerance
+
+    @staticmethod
+    def _same_column(left: Any, right: Any) -> bool:
+        """True for vertically stacked characters, e.g. rotated text lines."""
+        x_overlap = min(float(left.x1), float(right.x1)) - max(float(left.x0), float(right.x0))
+        if x_overlap <= 0:
+            return False
+        left_cx = (float(left.x0) + float(left.x1)) / 2
+        right_cx = (float(right.x0) + float(right.x1)) / 2
+        left_cy = (float(left.y0) + float(left.y1)) / 2
+        right_cy = (float(right.y0) + float(right.y1)) / 2
+        tolerance = max(1.0, 1.25 * min(float(left.size), float(right.size)))
+        return abs(left_cx - right_cx) <= tolerance and abs(left_cy - right_cy) <= tolerance
 
     @staticmethod
     def _horizontal_gap(left: Any, right: Any) -> float:

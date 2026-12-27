@@ -70,6 +70,32 @@ def test_pipeline_enforces_limits() -> None:
         )
 
 
+def test_pipeline_checks_input_size_before_extraction() -> None:
+    fake = FakeExtractor(make_result(make_page()))
+    with pytest.raises(OutputLimitExceeded, match="input_bytes"):
+        extract_pages(
+            "fake.pdf",  # type: ignore[arg-type]
+            input_sha256="0" * 64,
+            expected_page_count=1,
+            input_size=1_001,
+            limits=ExtractionLimits(input_bytes_max=1_000),
+            extractor=fake,
+        )
+
+
+def test_pipeline_checks_expected_page_count_before_extraction() -> None:
+    fake = FakeExtractor(make_result(make_page()))
+    with pytest.raises(OutputLimitExceeded, match="expected_page_count"):
+        extract_pages(
+            "fake.pdf",  # type: ignore[arg-type]
+            input_sha256="0" * 64,
+            expected_page_count=0,
+            input_size=1_000,
+            limits=ExtractionLimits(),
+            extractor=fake,
+        )
+
+
 def test_extractor_fails_closed_before_reading_when_gate_raises(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pytest.TempPathFactory,

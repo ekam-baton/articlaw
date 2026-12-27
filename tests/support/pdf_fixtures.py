@@ -24,19 +24,27 @@ def make_page(
     text: str | None = None,
     decision: str = "NATIVE",
     reason_code: str = "native_text_layer",
+    page_width: float = 595.0,
+    page_height: float = 842.0,
+    rotation: int = 0,
+    word_box: tuple[float, float, float, float] = (50_000.0, 50_000.0, 250_000.0, 150_000.0),
+    page_units: str = "points",
 ) -> PageExtraction:
     if text is None:
         text = " ".join(f"word{i}" for i in range(1, words + 1))
+    x0, y0, x1, y1 = word_box
+    origin = "pdf" if page_units == "points" else "image"
     word_objects = tuple(
         Word(
             text=f"word{i}",
             bbox=BBox(
-                x0=i * 1000,
-                y0=0,
-                x1=i * 1000 + 900,
-                y1=1000,
-                units="points",
-                origin="pdf",
+                x0=x0,
+                y0=y0,
+                x1=x1,
+                y1=y1,
+                units=page_units,  # type: ignore[arg-type]
+                origin=origin,  # type: ignore[arg-type]
+                scale=1000,
             ),
             source=_source(page_number),
         )
@@ -44,15 +52,16 @@ def make_page(
     )
     return PageExtraction(
         page_number=page_number,
-        page_width=595.0,
-        page_height=842.0,
-        rotation=0,
+        page_width=page_width,
+        page_height=page_height,
+        rotation=rotation,
         words=word_objects,
         text=text,
         decision=decision,  # type: ignore[arg-type]
         reason_code=reason_code,
         engine="fake",
         engine_version="1.0",
+        page_units=page_units,  # type: ignore[arg-type]
     )
 
 

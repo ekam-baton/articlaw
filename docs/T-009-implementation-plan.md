@@ -2,7 +2,7 @@
 
 **Status: implementation plan for the T-009 work. This PR is a scoped first increment, not a claim that T-009 is complete.**
 
-T-009 is `READY`/`CLAIMED` in the owner's ledger, but this increment does **not** adopt `pdfminer.six`, edit `pyproject.toml`, change `core/job_store.py`, add a migration, or implement T-010 OCR. The dependencies remain unadopted. No claim/ready/status field is changed by this plan.
+T-009 is `READY`/`CLAIMED` in the owner's ledger, but the repo `docs/TASKS.md` still shows `BACKLOG`/`PLANNED`. This plan does not edit shared ledger files while PR #33 is open. This increment does **not** adopt `pdfminer.six`, edit `pyproject.toml`, change `core/job_store.py`, add a migration, or implement T-010 OCR. The dependencies remain unadopted. No claim/ready/status field is changed by this plan.
 
 ## Why this is the first increment
 
@@ -34,11 +34,11 @@ Required exact versions:
 
 ## 2. Extraction API and payload (implemented)
 
-- `core/pdf/models.py`: `BBox`, `SourceRef`, `Word`, `PageExtraction`, `ExtractionResult`; coordinates are integer thousandths; page numbering is contiguous; page/word provenance is retained.
+- `core/pdf/models.py`: `BBox`, `SourceRef`, `Word`, `PageExtraction`, `ExtractionResult`; coordinates are integer thousandths with an explicit `scale` (1000 by default), page numbering is contiguous, page/word provenance is retained, and each word box is validated against the reported page rectangle, including rotated pages whose width/height are swapped.
 - `core/pdf/payload.py`: canonical JSON (sorted keys, compact separators, UTF-8, no NaN/Infinity), SHA-256, and load-with-optional-expected-hash. A payload is hash-verified only when the read path recomputes and compares the hash.
-- `core/pdf/classify.py`: deterministic `NATIVE`/`OCR` routing. No text layer, sparse text, low non-whitespace ratio, or excessive glyph-mapping symbols is OCR-pending. Thresholds are provisional.
-- `core/pdf/limits.py`: provisional per-page and total limits, including T-008 hard ceilings for input size/page count, fail-closed on violation. The effective per-job limits must be honored; these are hard ceilings, not a claim that every job is configured at the ceiling.
-- `core/pdf/extract.py`: lazy pdfminer.six path using `extract_pages`, LTChar/LTTextLine traversal, word grouping in thousandths, and a typed `PdfExtractionError`/`PageCountMismatch`. It does not execute document content and does not claim a sandbox.
+- `core/pdf/classify.py`: deterministic `NATIVE`/`OCR` routing. No text layer, sparse text, or page coverage below the provisional `MIN_PAGE_COVERAGE` is OCR-pending. Coverage is the fraction of the page rectangle covered by word boxes, clipped to the page; it replaces the old text-whitespace ratio so sparse hidden text on a large scanned-looking page is caught. Thresholds are provisional.
+- `core/pdf/limits.py`: provisional per-page and total limits, including T-008 hard ceilings for input size/page count. Input size and expected page count are checked before parsing; per-page word/payload and cumulative word/character/payload counters are checked per page. Fail-closed on violation. The effective per-job limits must be honored; these are hard ceilings, not a claim that every job is configured at the ceiling.
+- `core/pdf/extract.py`: lazy pdfminer.six path using `extract_pages`, LTChar/LTTextLine traversal, word grouping in thousandths (including vertical grouping for rotated text), and a typed `PdfExtractionError`/`PageCountMismatch`. It checks the input budget before parsing and enforces output caps incrementally. It does not execute document content and does not claim a sandbox or resource containment: the counters bound output/page counts, not parser memory or CPU, and the worker/supervisor is not implemented.
 - `core/pdf/pipeline.py`: extraction → page reclassification → limit validation, with fail-closed errors. `PdfminerExtractor` is the real implementation; tests use a fake extractor for pipeline logic and the real path is covered by an opt-in test.
 
 The payload is not yet persisted. This increment has no `job_pages`/`job_extractions` schema and no JobStore commit.
@@ -63,11 +63,11 @@ There is no version 3 and no assumption of one. If the eventual JobStore/data sc
 ## 5. Verification matrix
 
 - Dependency gate: exact versions pass; missing distribution fails closed; wrong version fails closed.
-- Classifier: digital text, empty/whitespace, sparse text, low text ratio, garbled glyph mapping.
-- Limits: input size, page count, words/page, per-page payload, total payload; all fail closed.
+- Classifier: digital text, empty/whitespace, sparse text, low page coverage, sparse hidden text on a scanned-looking page, garbled glyph mapping, and rotated page coverage.
+- Limits: input size and expected page count before parsing; words/page, per-page payload, total words, total characters, and total payload, incrementally and at final validation. All fail closed.
 - Payload: canonical determinism, round trip, hash mismatch rejection, non-finite rejection.
-- Pipeline: fake extractor classification, page-count mismatch, limit enforcement.
-- Real pdfminer (when installed): digital fixture extracts words/boxes and NATIVE pages; scanned fixture routes to OCR-pending `no_text_layer`.
+- Pipeline: fake extractor classification, pre-parse input/page-count checks, page-count mismatch, and incremental limit enforcement.
+- Real pdfminer (when installed): digital fixture extracts words/boxes and NATIVE pages; scanned fixture routes to OCR-pending `no_text_layer`; a generated 90-degree-rotated PDF extracts with boxes validated against the swapped page dimensions.
 - Full suite, `ruff check`, `ruff format --check`, and `mypy core/pdf` must pass. CI matrix is Python 3.11 and 3.13. In CI without the unadopted dependency, the real pdfminer tests skip; the rest run.
 
 ## 6. Explicit non-goals for this increment
@@ -75,13 +75,14 @@ There is no version 3 and no assumption of one. If the eventual JobStore/data sc
 - No `pyproject.toml` edit and no dependency adoption.
 - No `core/job_store.py` change and no schema/migration change.
 - No T-010 OCR engine, T-011 adapter, T-012 parser, or T-013 verification.
-- No worker/supervisor process-tree implementation; no claim of sandbox, network isolation, or hard memory enforcement.
+- No worker/supervisor process-tree implementation; no claim of sandbox, network isolation, or hard memory enforcement. The parser checks input/page/output counters but does not claim to be resource-contained.
 - No secure-erasure or backup-deletion guarantee.
 
 ## 7. Risks / unresolved items
 
-- pdfminer.six 20260107 word grouping is heuristic; thresholds and grouping need fixture tuning.
+- pdfminer.six 20260107 word grouping is heuristic; vertical/rotated grouping and thresholds need fixture tuning.
 - Final payload serialization (canonical JSON vs MessagePack) and exact limits need measurement.
 - The effective per-job limit source is not yet persisted; T-008 currently records input size/page count and hard ceilings.
+- Incremental caps bound output counters, not parser memory or CPU; a hostile parser path could still consume memory/CPU before a page cap is reached. The worker/supervisor is not implemented.
 - JobStore hook/API and R3 review are unresolved by design.
 - Windows memory/Job Object behavior is not validated here; T-020 covers Windows validation.

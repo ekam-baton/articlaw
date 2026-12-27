@@ -8,7 +8,7 @@ from pathlib import Path
 from core.pdf.classify import classify_page
 from core.pdf.errors import PageCountMismatch
 from core.pdf.extract import PdfExtractor, PdfminerExtractor
-from core.pdf.limits import ExtractionLimits, validate_extraction_limits
+from core.pdf.limits import ExtractionLimits, validate_extraction_budget, validate_extraction_limits
 from core.pdf.models import ExtractionResult
 
 
@@ -24,10 +24,15 @@ def extract_pages(
     """Extract a PDF, classify every page, and apply provisional limits.
 
     The result is classified, not trusted: a page with no usable text layer is OCR-pending,
-    not silently treated as text. Any limit violation raises ``OutputLimitExceeded``.
+    not silently treated as text. Input size and expected page count are checked before
+    parsing, and per-page/cumulative output caps are enforced as pages are produced. These
+    counters do not bound parser memory or CPU; the worker/supervisor is not implemented,
+    so this parser is not resource-contained. Any limit violation raises
+    ``OutputLimitExceeded``.
     """
     if limits is None:
         limits = ExtractionLimits()
+    validate_extraction_budget(input_size, expected_page_count, limits)
     chosen = extractor or PdfminerExtractor()
     result = chosen.extract(
         pdf_path,
@@ -42,7 +47,7 @@ def extract_pages(
         )
     pages = []
     for page in result.pages:
-        decision = classify_page(page.text, len(page.words))
+        decision = classify_page(page)
         pages.append(
             replace(
                 page,
