@@ -55,6 +55,7 @@ _REASONS: Final = (
 )
 _ACTORS: Final = ("worker", "owner", "system")
 _STAGES: Final = ("ingest", "extract", "verify", "review_ready", "export")
+_ENCRYPTIONS: Final = ("none", "rc4-40", "rc4-128", "aes-128", "aes-256")
 
 
 def _in(values: Sequence[str]) -> str:
@@ -130,6 +131,23 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
                 base TEXT NOT NULL CHECK ({_hash_check("base")}),
                 job_id TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            )""",
+        ),
+    ),
+    Migration(
+        version=2,
+        name="job_inputs",
+        statements=(
+            f"""CREATE TABLE job_inputs (
+                job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
+                input_sha256 TEXT NOT NULL CHECK ({_hash_check("input_sha256")}),
+                size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 262144000),
+                page_count INTEGER NOT NULL CHECK (page_count BETWEEN 1 AND 1000),
+                encrypted INTEGER NOT NULL CHECK (encrypted IN (0, 1)),
+                encryption TEXT NOT NULL CHECK (encryption IN ({_in(_ENCRYPTIONS)})),
+                sensitivity TEXT NOT NULL CHECK (sensitivity = 'client_confidential'),
+                layout_version INTEGER NOT NULL CHECK (layout_version = 1),
+                commitment TEXT NOT NULL CHECK ({_hash_check("commitment")})
             )""",
         ),
     ),

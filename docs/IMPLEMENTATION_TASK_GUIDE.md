@@ -327,7 +327,7 @@ Parallel work is allowed only when two tasks' file sets are disjoint and the own
 - Synthetic only. Reviewer confirms no identifier resembles a real account.
 
 ### T-008 — Document ingestion and workspace safety
-**Risk tier:** R3 | **Depends on:** T-004, T-006A | **Spec:** MS §7.1, §5 | **Status:** CLAIMED (scope decided 26 Dec 2026; `READY` and `CLAIMED` set by the owner 26 Dec 2026; see "Readiness")
+**Risk tier:** R3 | **Depends on:** T-004, T-006A | **Spec:** MS §7.1, §5 | **Status:** IN_REVIEW (27 Dec 2026, PR #30, not merged; scope decided and claimed 26 Dec 2026; see "Readiness")
 
 **Objective.** Accept a PDF into an existing job safely: validate it as hostile input, stage a content-addressed copy inside the job directory and record the input atomically and audit-first. Detail, rationale, threat analysis and the full acceptance and test lists are in the design record `docs/design/T-008-ingestion-design.md` (merged in PR #26 on 26 Dec 2026; owner decisions OD-1 to OD-17). Where this entry and the design record differ, stop and ask the owner; do not choose.
 
