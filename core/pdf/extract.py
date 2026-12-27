@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from core.pdf.dependency import check_pdf_dependencies
 from core.pdf.errors import PageCountMismatch, PdfExtractionError
@@ -28,6 +28,22 @@ class PdfExtractor(Protocol):
     ) -> ExtractionResult: ...
 
 
+def _load_pdfminer_api() -> tuple[Any, Any, Any]:
+    """Load pdfminer lazily without requiring stubs when the package is unadopted."""
+    try:
+        import importlib
+
+        high_level = cast(Any, importlib.import_module("pdfminer.high_level"))
+        layout = cast(Any, importlib.import_module("pdfminer.layout"))
+    except Exception as exc:  # pragma: no cover - dependency gate should catch this first
+        raise PdfExtractionError("pdfminer import failed") from exc
+    return (
+        high_level.extract_pages,
+        layout.LTChar,
+        layout.LTTextLine,
+    )
+
+
 class PdfminerExtractor:
     library = "pdfminer.six"
 
@@ -41,11 +57,7 @@ class PdfminerExtractor:
         limits: ExtractionLimits,
     ) -> ExtractionResult:
         versions = check_pdf_dependencies()
-        try:
-            from pdfminer.high_level import extract_pages
-            from pdfminer.layout import LTChar, LTTextLine
-        except Exception as exc:  # pragma: no cover - dependency gate should catch this first
-            raise PdfExtractionError("pdfminer import failed") from exc
+        extract_pages, LTChar, LTTextLine = _load_pdfminer_api()
 
         pages: list[PageExtraction] = []
         try:
