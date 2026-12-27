@@ -54,6 +54,7 @@ def test_real_pdfminer_routes_scanned_fixture_to_ocr_pending() -> None:
 
 def _write_rotated_pdf(path: Path) -> None:
     """Create a 90-degree-rotated PDF with one text line."""
+    pytest.importorskip("reportlab.pdfgen")
     from pypdf import PdfReader, PdfWriter
     from reportlab.pdfgen import canvas
 
