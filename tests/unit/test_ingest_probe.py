@@ -128,6 +128,48 @@ def test_anything_inconclusive_is_rejected(tmp_path: Path, label: str) -> None:
         run(tmp_path, INCONCLUSIVE[label])
 
 
+@pytest.mark.parametrize(
+    "data",
+    [hp.compressed(hp.base_objects(), hex_xref=True), hp.hex_objstm(hp.base_objects())],
+    ids=["xref-stream", "object-stream"],
+)
+def test_non_flate_structural_filter_is_rejected_even_when_valid(
+    tmp_path: Path, data: bytes
+) -> None:
+    assert len(pypdf.PdfReader(io.BytesIO(data), strict=True).pages) == 1  # the library accepts it
+    with pytest.raises(InspectionIncomplete):
+        run(tmp_path, data)
+
+
+def test_action_hidden_behind_a_hybrid_reference_table(tmp_path: Path) -> None:
+    data = hp.hybrid(hp.with_open_action(), hidden=4)
+    with pytest.raises((ActiveContentRejected, InspectionIncomplete)):
+        run(tmp_path, data)
+    harmless = {**hp.base_objects(), 4: b"<< /S /JavaScript >>"}
+    with pytest.raises((ActiveContentRejected, InspectionIncomplete)):
+        run(tmp_path, hp.hybrid(harmless, hidden=4))
+
+
+def test_office_style_hybrid_file_is_accepted_and_scanned(tmp_path: Path) -> None:
+    clean = {**hp.base_objects(), 4: b"<< /Marker true >>"}
+    assert run(tmp_path, hp.hybrid_compressed(clean, hidden=4)).page_count == 1
+    with pytest.raises(ActiveContentRejected):
+        run(tmp_path, hp.hybrid_compressed(hp.with_open_action(), hidden=4))
+
+
+def test_a_deleted_object_in_an_incremental_update_is_not_a_conflict(tmp_path: Path) -> None:
+    base = hp.classic({**hp.base_objects(), 4: b"<< /Marker true >>"})
+    previous = int(base.rsplit(b"startxref\n", 1)[1].split()[0])
+    update = bytearray(base)
+    at = len(update)
+    update += b"xref\n0 1\n0000000000 65535 f \n4 1\n0000000000 00001 f \n"
+    update += b"trailer\n<< /Size 5 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (
+        previous,
+        at,
+    )
+    assert run(tmp_path, bytes(update)).page_count == 1
+
+
 def test_extends_chain_without_a_loop_is_followed(tmp_path: Path) -> None:
     objects = {**hp.base_objects(), 4: hp.stream(b"/Type /ObjStm /N 0 /First 0", b"")}
     data = hp.compressed(objects, objstm_extra=b"/Extends 4 0 R")
@@ -325,3 +367,80 @@ def test_no_probe_claims_more_than_process_separation() -> None:
         a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names
     }
     assert not imported & {"socket", "subprocess", "http", "urllib", "multiprocessing"}
+
+
+# ------------------------------------------------------------------ what separation does and not
+
+
+def _script(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
+    monkeypatch.setattr(probe, "_command", lambda: [sys.executable, "-I", "-c", code])
+
+
+ANSWER = "import json,os,sys; sys.stdin.buffer.read(); print(json.dumps({'status':'ok',"
+ANSWER_END = ",'encryption':'none'}))"
+
+
+def test_probe_runs_in_separate_process(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _script(monkeypatch, ANSWER + f"'pages':1 if os.getpid() != {os.getpid()} else 2" + ANSWER_END)
+    assert run(tmp_path, fx.pdf()).page_count == 1
+
+
+def test_probe_environment_is_minimal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ARTICLAW_CANARY", "leak")
+    _script(
+        monkeypatch,
+        ANSWER + "'pages':1 if 'ARTICLAW_CANARY' not in os.environ else 2" + ANSWER_END,
+    )
+    assert run(tmp_path, fx.pdf()).page_count == 1
+
+
+def test_probe_stderr_is_discarded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    _script(
+        monkeypatch,
+        ANSWER.replace("print(", "sys.stderr.write('canary-stderr'); print(")
+        + "'pages':1"
+        + ANSWER_END,
+    )
+    assert run(tmp_path, fx.pdf()).page_count == 1
+    assert "canary-stderr" not in "".join(capfd.readouterr())
+
+
+@linux_only
+def test_child_can_read_outside_the_job_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pinned LIMITATION: there is no filesystem isolation. A sandbox task would change this."""
+    outside = tmp_path / "outside.txt"
+    outside.write_text("readable")
+    read = f"open({str(outside)!r}).read() == 'readable'"
+    _script(monkeypatch, ANSWER + f"'pages':1 if {read} else 2" + ANSWER_END)
+    assert run(tmp_path, fx.pdf()).page_count == 1
+
+
+def test_owner_password_only_file_still_requires_a_password(tmp_path: Path) -> None:
+    """An empty user password (restrictions only) is not tried silently."""
+    data = fx.encrypted_pdf("AES-128", phrase="")
+    with pytest.raises(errors.PasswordRequired):
+        run(tmp_path, data)
+    assert run(tmp_path, data, phrase="").encryption == "aes-128"
+
+
+def test_synthetic_t007_fixtures_are_accepted(tmp_path: Path) -> None:
+    """Files from an unrelated generator (reportlab), so the probe is not only tested on its own."""
+    pytest.importorskip("reportlab")
+    pytest.importorskip("PIL")
+    pytest.importorskip("openpyxl")
+    from eval.synthetic_bank import TEST_PASSWORD
+    from eval.synthetic_bank.fixtures import generate_fixture_set
+
+    generate_fixture_set(tmp_path / "set")
+    found = sorted((tmp_path / "set").rglob("*.pdf"))
+    assert len(found) == 5
+    for path in found:
+        phrase = TEST_PASSWORD if ".protected." in path.name else None
+        password = None if phrase is None else PdfPassword(phrase)
+        result = probe.run_probe(path, IngestLimits(), password)
+        assert result.page_count >= 1, path.name
+        assert result.encryption == ("none" if phrase is None else "rc4-128"), path.name

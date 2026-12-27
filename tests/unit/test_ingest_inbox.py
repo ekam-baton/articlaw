@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -322,3 +323,37 @@ def test_scan_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra:
     else:
         inbox_id = InboxId("f" * 32)
         assert inbox_discard(config, inbox_id, audit) is False
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["a/b", "a\\b", "/etc/passwd", "a" * 31 + "A", "١" * 32, "0" * 31 + "\x00", "Acme FY24.pdf"],
+)
+def test_more_hostile_ids(tmp_path: Path, bad: str) -> None:
+    _, audit, config = fx.workspace(tmp_path)
+    for call in (lambda: inbox_open(config, bad), lambda: inbox_discard(config, bad, audit)):
+        with pytest.raises(InvalidInboxId):
+            call()
+    assert not (tmp_path / "inbox").exists()
+
+
+def test_concurrent_saves_keep_the_documented_invariants(tmp_path: Path) -> None:
+    """Best-effort admission, not a hard limit: each save returns an id with a file, or raises."""
+    fx.workspace(tmp_path)
+    writers, size, limit = 8, 100, 250
+    config = fx.make_config(
+        tmp_path, limits=IngestLimits(max_bytes=size), max_total_bytes=limit, max_pending=1000
+    )
+
+    def one(_: int) -> InboxId | None:
+        try:
+            return inbox_save(config, io.BytesIO(b"x" * size), AuditLog(tmp_path / "audit.log"))
+        except InboxFull:
+            return None
+
+    with ThreadPoolExecutor(writers) as pool:
+        results = list(pool.map(one, range(writers)))
+    kept = [r for r in results if r is not None]
+    assert sorted(f"{i}.upload" for i in kept) == names(tmp_path)
+    total = sum(p.stat().st_size for p in (tmp_path / "inbox").iterdir())
+    assert total <= limit + writers * size

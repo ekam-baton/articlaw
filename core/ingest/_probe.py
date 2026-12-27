@@ -8,7 +8,8 @@ Protocol: stdin carries one JSON line (path, limits, whether a password follows)
 password bytes. stdout carries one small JSON object with fixed keys. Nothing else is written.
 
 Only cross-reference and object streams are decoded (by the PDF library, which needs them to
-resolve objects). Page content, images, fonts and attachments are never decoded.
+resolve objects), and only when Flate is their sole filter. Page content, images, fonts and
+attachments are never decoded.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import logging
 import math
 import re
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Final
 
 # Keys or /S, /Subtype, /Type values that mean active or embedded content (OD-10).
@@ -144,6 +147,46 @@ def _is_flate_only(stream: Any) -> bool:
     return bool(filters == "/FlateDecode")
 
 
+@contextmanager
+def _structural_decoding_only() -> Iterator[list[bool]]:
+    """Refuse, before it happens, any decode that is not a Flate-only /XRef or /ObjStm stream.
+
+    The library decodes cross-reference streams while opening the file, so checking afterwards is
+    too late. It may swallow the exception, so the yielded list records that one was raised.
+    """
+    from pypdf.generic import EncodedStreamObject
+
+    original = EncodedStreamObject.get_data
+    refused: list[bool] = []
+
+    def guarded(stream: Any) -> Any:
+        if stream.get("/Type") not in ("/XRef", "/ObjStm") or not _is_flate_only(stream):
+            refused.append(True)
+            raise Rejected("incomplete")
+        return original(stream)
+
+    EncodedStreamObject.get_data = guarded  # type: ignore[assignment, method-assign]
+    try:
+        yield refused
+    finally:
+        EncodedStreamObject.get_data = original  # type: ignore[method-assign]
+
+
+def _in_use(reader: Any) -> list[tuple[int, int]]:
+    """Every object the file declares, rejecting entries that readers would resolve differently.
+
+    An offset that is also marked free (a hybrid file whose table hides an /XRefStm entry) is
+    ``null`` to this library and a real object to a PDF 1.5 viewer, so it cannot be inspected.
+    """
+    found: list[tuple[int, int]] = []
+    for generation, table in reader.xref.items():
+        free = reader.xref_free_entry.get(generation, {})
+        if any(free.get(number, False) for number in table):
+            raise Rejected("incomplete")
+        found += [(number, generation) for number in table]
+    return found + [(number, 0) for number in reader.xref_objStm]
+
+
 def _check_object_streams(reader: Any, max_depth: int) -> None:
     """Filters and /Extends chains of object streams, before anything inside them is resolved."""
     from pypdf.generic import IndirectObject
@@ -218,37 +261,37 @@ def inspect(request: dict[str, Any], password: bytes | None) -> dict[str, Any]:
             raise Rejected("incomplete")
         handle.seek(0)
 
-        reader = pypdf.PdfReader(handle, strict=True)
-        encryption = "none"
-        if reader.is_encrypted:
-            encryption = _encryption_label(reader.trailer["/Encrypt"].get_object())
-            if encryption.startswith("aes"):
-                try:
-                    import cryptography  # noqa: F401
-                except ImportError:
-                    raise Rejected("unsupported_encryption") from None
-            if password is None:
-                raise Rejected("password_required")
-            if not reader.decrypt(password.decode("utf-8")):
-                raise Rejected("wrong_password")
+        with _structural_decoding_only() as refused:
+            reader = pypdf.PdfReader(handle, strict=True)
+            encryption = "none"
+            if reader.is_encrypted:
+                encryption = _encryption_label(reader.trailer["/Encrypt"].get_object())
+                if encryption.startswith("aes"):
+                    try:
+                        import cryptography  # noqa: F401
+                    except ImportError:
+                        raise Rejected("unsupported_encryption") from None
+                if password is None:
+                    raise Rejected("password_required")
+                if not reader.decrypt(password.decode("utf-8")):
+                    raise Rejected("wrong_password")
 
-        in_use = [(n, g) for g, table in reader.xref.items() for n in table]
-        in_use += [(n, 0) for n in reader.xref_objStm]
-        if len(in_use) > max_objects:
-            raise Rejected("incomplete")
-        _check_object_streams(reader, max_depth)
-        pages = _count_pages(reader, request["max_pages"], max_depth)
-
-        _scan(reader.trailer, max_depth)
-        for number, generation in in_use:
-            if number == 0:
-                continue
-            value = reader.get_object(IndirectObject(number, generation, reader))
-            if value is None:
+            in_use = _in_use(reader)
+            if len(in_use) > max_objects:
                 raise Rejected("incomplete")
-            _scan(value, max_depth)
+            _check_object_streams(reader, max_depth)
+            pages = _count_pages(reader, request["max_pages"], max_depth)
 
-    if warnings.seen:
+            _scan(reader.trailer, max_depth)
+            for number, generation in in_use:
+                if number == 0:
+                    continue
+                value = reader.get_object(IndirectObject(number, generation, reader))
+                if value is None:
+                    raise Rejected("incomplete")
+                _scan(value, max_depth)
+
+    if warnings.seen or refused:
         raise Rejected("incomplete")
     return {"status": "ok", "pages": pages, "encryption": encryption}
 

@@ -215,3 +215,17 @@ def test_crash_at_publish_leaves_no_commit_and_no_part(
     assert fx.job_files(tmp_path, job) == []
     monkeypatch.undo()
     assert ingest(store, job, config).page_count == 1
+
+
+def test_reparse_point_is_treated_as_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulated: real Windows junctions have not been exercised."""
+    from types import SimpleNamespace
+
+    junction = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+    assert paths._is_link(junction)  # type: ignore[arg-type]
+    (tmp_path / "jobs").mkdir()
+    monkeypatch.setattr(paths, "_is_link", lambda info: True)
+    with pytest.raises(IngestStorageError), guarded_dir(tmp_path, "jobs"):
+        pass
