@@ -36,6 +36,8 @@ by design of core/audit.py).
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
 import re
 import secrets
@@ -49,7 +51,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Final
 
-from core.audit import GENESIS_HASH, AuditEntry, AuditLog, AuditSnapshot
+from core.audit import GENESIS_HASH, AuditEntry, AuditLog, AuditSnapshot, canonical_bytes
 from core.ingest.errors import IngestStorageError
 from core.ingest.paths import check_staged_file
 from core.migrations import MIGRATIONS, apply_migrations
@@ -68,6 +70,8 @@ __all__ = [
     "ConfirmationPending",
     "ACTORS",
     "DatabaseBehindAudit",
+    "ExtractionNotFound",
+    "ExtractionView",
     "IdempotencyConflict",
     "InputNotFound",
     "InputRecord",
@@ -79,6 +83,8 @@ __all__ = [
     "JobStoreCorruptError",
     "JobStoreError",
     "JobView",
+    "PageCommit",
+    "PayloadCommit",
     "ReconcileResult",
     "Stage",
     "StaleBase",
@@ -129,6 +135,10 @@ class StaleBase(JobStoreError):
 
 class JobStoreCorruptError(JobStoreError):
     """A row, an audit event or their relationship is invalid. Fatal; nothing is repaired."""
+
+
+class ExtractionNotFound(JobStoreError):
+    """The job has no complete, hash-verified extraction payload (for example a failed job)."""
 
 
 class ConfirmationPending(JobStoreError):
@@ -240,6 +250,82 @@ class InputView:
     encrypted: bool
     encryption: str
     sensitivity: str
+
+
+@dataclass(frozen=True, slots=True)
+class PageCommit:
+    """One complete page decision for an atomic extraction commit.
+
+    Page dimensions and rotation are the values the extractor reported for that page. A
+    failure commit uses ``UNUSABLE`` for every page; its dimensions are not meaningful and
+    the supervisor supplies a coarse positive placeholder.
+    """
+
+    page: int
+    decision: str
+    reason_code: str
+    page_width: float
+    page_height: float
+    rotation: int
+
+    def __post_init__(self) -> None:
+        if type(self.page) is not int or not 1 <= self.page <= 1000:
+            raise InvalidJobRequest("invalid page number")
+        if self.decision not in ("NATIVE", "OCR", "UNUSABLE"):
+            raise InvalidJobRequest("invalid page decision")
+        if not isinstance(self.reason_code, str) or not self.reason_code.strip():
+            raise InvalidJobRequest("page reason code must not be empty")
+        if (
+            type(self.page_width) not in (int, float)
+            or not math.isfinite(float(self.page_width))
+            or float(self.page_width) <= 0
+        ):
+            raise InvalidJobRequest("page width must be a positive finite number")
+        if (
+            type(self.page_height) not in (int, float)
+            or not math.isfinite(float(self.page_height))
+            or float(self.page_height) <= 0
+        ):
+            raise InvalidJobRequest("page height must be a positive finite number")
+        if type(self.rotation) is not int or self.rotation not in (0, 90, 180, 270):
+            raise InvalidJobRequest("invalid page rotation")
+
+
+@dataclass(frozen=True, slots=True)
+class PayloadCommit:
+    """A complete extraction payload and its SHA-256, for an atomic commit."""
+
+    input_sha256: str
+    page_count: int
+    payload_sha256: str
+    payload: bytes
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.input_sha256, str) or _HASH_RE.fullmatch(self.input_sha256) is None:
+            raise InvalidJobRequest("invalid input hash")
+        if type(self.page_count) is not int or not 1 <= self.page_count <= 1000:
+            raise InvalidJobRequest("invalid payload page count")
+        if (
+            not isinstance(self.payload_sha256, str)
+            or _HASH_RE.fullmatch(self.payload_sha256) is None
+        ):
+            raise InvalidJobRequest("invalid payload hash")
+        if not isinstance(self.payload, (bytes, bytearray)) or not self.payload:
+            raise InvalidJobRequest("payload must be non-empty bytes")
+        if hashlib.sha256(bytes(self.payload)).hexdigest() != self.payload_sha256:
+            raise InvalidJobRequest("payload hash does not match payload bytes")
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionView:
+    """A read-verified extraction: page decisions plus the payload bytes and hash."""
+
+    job_id: str
+    input_sha256: str
+    page_count: int
+    pages: tuple[PageCommit, ...]
+    payload: bytes
+    payload_sha256: str
 
 
 _INPUT_COLUMNS: Final = (
@@ -379,6 +465,10 @@ def _check_row_against_audit(
         expected = {"idem": r.idem, "request": r.request, "lastc": r.base, "intent": r.intent}
         if r.reason is not None:
             expected["rsn"] = _reason_hash(JobReason(r.reason))
+        if r.pages_sha256 is not None:
+            expected["pages"] = r.pages_sha256
+        if r.payload_sha256 is not None:
+            expected["payload"] = r.payload_sha256
         if _is_ingest_row(r) and r.job_id in inputs:
             expected["inp"] = inputs[r.job_id]
     except ValueError as exc:
@@ -412,17 +502,20 @@ class _Row:
     audit_seq: int
     audit_entry_hash: str
     conf_state: int
+    pages_sha256: str | None
+    payload_sha256: str | None
 
 
 @dataclass(frozen=True, slots=True)
 class _Plan:
     unmatched: tuple[AuditEntry, ...]
     resolved_intents: tuple[str, ...]
+    stale_pending: tuple[str, ...] = ()
 
 
 _ROW_COLUMNS: Final = (
     "job_id, n, from_state, to_state, reason, actor, idem, request, base, intent,"
-    " audit_seq, audit_entry_hash, conf_state"
+    " audit_seq, audit_entry_hash, conf_state, pages_sha256, payload_sha256"
 )
 
 
@@ -678,6 +771,93 @@ class JobStore:
             SENSITIVITY,
         )
 
+    def get_extraction(self, job_id: str) -> ExtractionView:
+        """Return a complete extraction after verifying the page rows, payload hash and audit chain.
+
+        A failed job has no consumable payload and raises ``ExtractionNotFound``.
+        """
+        _check_job_id(job_id)
+        with self._read_txn():
+            self._verify_store_integrity(self._audit.iter_entries())
+            job = self._conn.execute(
+                "SELECT state FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if job is None:
+                raise JobNotFound("no such job")
+            state = JobState(str(job[0]))
+            input_row = self._conn.execute(
+                f"SELECT {_INPUT_COLUMNS} FROM job_inputs WHERE job_id = ?",  # noqa: S608
+                (job_id,),
+            ).fetchone()
+            if input_row is None:
+                raise InputNotFound("the job has no recorded input")
+            record, _ = _checked_input(input_row)
+            if state in (S.CREATED, S.INGESTED):
+                raise ExtractionNotFound("the job has not been extracted")
+            page_rows = self._conn.execute(
+                "SELECT page, decision, reason_code, page_width, page_height, rotation"
+                " FROM job_pages WHERE job_id = ? ORDER BY page",
+                (job_id,),
+            ).fetchall()
+            payload_row = self._conn.execute(
+                "SELECT input_sha256, page_count, payload_sha256, payload"
+                " FROM job_payloads WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            pages = tuple(
+                PageCommit(
+                    int(row[0]),
+                    str(row[1]),
+                    str(row[2]),
+                    float(row[3]),
+                    float(row[4]),
+                    int(row[5]),
+                )
+                for row in page_rows
+            )
+            if state is S.FAILED:
+                if payload_row is not None:
+                    raise JobStoreCorruptError("a failed job has a payload")
+                raise ExtractionNotFound("the job is FAILED and has no extraction payload")
+            if payload_row is None:
+                raise JobStoreCorruptError("an extracted job has no payload")
+            if [page.page for page in pages] != list(range(1, record.page_count + 1)):
+                raise JobStoreCorruptError("page rows do not cover the input")
+            if any(page.decision == "UNUSABLE" for page in pages):
+                raise JobStoreCorruptError("a consumable extraction has an UNUSABLE page")
+            if (
+                str(payload_row[0]) != record.input_sha256
+                or int(payload_row[1]) != record.page_count
+            ):
+                raise JobStoreCorruptError("payload metadata does not match the input")
+            payload = bytes(payload_row[3])
+            if hashlib.sha256(payload).hexdigest() != str(payload_row[2]):
+                raise JobStoreCorruptError("payload hash does not match stored bytes")
+            return ExtractionView(
+                job_id,
+                record.input_sha256,
+                record.page_count,
+                pages,
+                payload,
+                str(payload_row[2]),
+            )
+
+    def extraction_idempotency(self, job_id: str, key: str) -> str | None:
+        """Return the idempotency hash if this key is the stored EXTRACTED transition.
+
+        The supervisor uses it to refuse a resume with a different key: an extraction is
+        immutable, and a different key must not create a second transition for the same job.
+        """
+        _check_job_id(job_id)
+        _check_key(key)
+        idem = _idem(job_id, key)
+        row = self._conn.execute(
+            "SELECT 1 FROM job_transitions WHERE job_id = ? AND idem = ?"
+            " AND to_state = 'EXTRACTED' LIMIT 1",
+            (job_id, idem),
+        ).fetchone()
+        return idem if row is not None else None
+
     def input_hashes(self) -> frozenset[str]:
         """SHA-256 of every recorded input, after the whole store is verified. Read-only."""
         with self._read_txn():
@@ -846,6 +1026,66 @@ class JobStore:
             raise InvalidJobRequest("reason and actor do not match a cancellation")
         return self._write(_check_job_id(job_id), _check_key(key), S.CANCELLED, reason, actor)
 
+    def commit_extraction(
+        self,
+        job_id: str,
+        *,
+        key: str,
+        actor: str,
+        pages: tuple[PageCommit, ...] | list[PageCommit],
+        payload: PayloadCommit | None = None,
+        reason: JobReason | None = None,
+    ) -> JobView:
+        """Commit a complete page set and, on success, a payload atomically.
+
+        The page rows, payload, transition, checkpoint and audit event are one SQLite
+        transaction; a failure before commit leaves none of them. A retry with the same key
+        is idempotent and completes confirmation if the commit already happened. The JobStore
+        change is R3-reviewed: see the T-009 design section 4.
+        """
+        _check_job_id(job_id)
+        _check_key(key)
+        _check_actor(actor)
+        page_tuple = tuple(pages)
+        if not page_tuple or any(not isinstance(page, PageCommit) for page in page_tuple):
+            raise InvalidJobRequest("pages must be a non-empty sequence of PageCommit")
+        if payload is not None and not isinstance(payload, PayloadCommit):
+            raise InvalidJobRequest("payload must be a PayloadCommit")
+        if payload is not None and reason is not None:
+            raise InvalidJobRequest("a successful extraction cannot carry a failure reason")
+        if payload is None:
+            if reason is None:
+                raise InvalidJobRequest("a failed extraction requires a reason")
+            if any(page.decision != "UNUSABLE" for page in page_tuple):
+                raise InvalidJobRequest("a failed extraction must contain only UNUSABLE pages")
+            if reason not in (JobReason.STAGE_ERROR, JobReason.WORKER_INTERRUPTED):
+                raise InvalidJobRequest("a failed extraction requires a worker/stage error reason")
+        view = self.get_input(job_id)
+        target = S.EXTRACTED if payload is not None else S.FAILED
+        for _ in range(MAX_ATTEMPTS):
+            intent = secrets.token_hex(32)
+            self._phase1(intent, job_id)
+            self._fault("after_phase1")
+            try:
+                n = self._phase2(
+                    intent,
+                    job_id,
+                    key,
+                    target,
+                    reason,
+                    actor,
+                    None,
+                    pages=page_tuple,
+                    payload=payload,
+                    expected_input=view,
+                    include_input_hash=False,
+                )
+            except StaleBase:
+                continue
+            self._confirm_after_commit(job_id, n)
+            return self.get_job(job_id)
+        raise StaleBase("the store kept changing; retry")
+
     # ------------------------------------------------------------------ the writer
 
     def _write(
@@ -888,6 +1128,10 @@ class JobStore:
         reason: JobReason | None,
         actor: str,
         record: InputRecord | None,
+        pages: tuple[PageCommit, ...] | None = None,
+        payload: PayloadCommit | None = None,
+        expected_input: InputView | None = None,
+        include_input_hash: bool = True,
     ) -> int:
         """Return the transition number now committed for this request (new or replayed).
 
@@ -909,7 +1153,19 @@ class JobStore:
                 try:
                     self._verify_store_integrity(self._audit.iter_entries())
                     n = self._phase2_body(
-                        intent, job_id, raw_key, target, reason, actor, head, now, record
+                        intent,
+                        job_id,
+                        raw_key,
+                        target,
+                        reason,
+                        actor,
+                        head,
+                        now,
+                        record,
+                        pages=pages,
+                        payload=payload,
+                        expected_input=expected_input,
+                        include_input_hash=include_input_hash,
                     )
                 except (JobStoreError, StateMachineError) as exc:
                     self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
@@ -930,13 +1186,33 @@ class JobStore:
         head: str,
         now: str,
         input_record: InputRecord | None,
+        pages: tuple[PageCommit, ...] | None = None,
+        payload: PayloadCommit | None = None,
+        expected_input: InputView | None = None,
+        include_input_hash: bool = True,
     ) -> int:
         effective_target = S.CREATED if target is None else target
         idem = _idem(job_id, raw_key)
         request = _request(job_id, effective_target, reason, actor)
 
+        if expected_input is not None:
+            current = self._recorded_input(job_id)
+            try:
+                check_staged_file(self._workspace, job_id, current.input_sha256, current.size_bytes)
+            except IngestStorageError:
+                raise InputUnavailable("the staged input is missing or has changed") from None
+            if (current.input_sha256, current.page_count) != (
+                expected_input.input_sha256,
+                expected_input.page_count,
+            ):
+                raise InputUnavailable("the staged input no longer matches the recorded input")
+            self._validate_extraction_pages(pages, payload, current)
+        else:
+            self._validate_extraction_pages(pages, payload, None)
+
         existing = self._conn.execute(
-            "SELECT n, request FROM job_transitions WHERE job_id = ? AND idem = ?",
+            "SELECT n, request, to_state, reason, pages_sha256, payload_sha256"
+            " FROM job_transitions WHERE job_id = ? AND idem = ?",
             (job_id, idem),
         ).fetchone()
         if existing is not None:  # idempotent replay, or a conflicting reuse of the key
@@ -946,6 +1222,8 @@ class JobStore:
                 input_record
             ):
                 raise IdempotencyConflict("idempotency key already used for a different input")
+            if pages is not None or payload is not None:
+                self._assert_existing_extraction(job_id, existing, pages, payload)
             self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
             return int(existing[0])
 
@@ -965,11 +1243,17 @@ class JobStore:
             from_state = before.state.value
             n = count + 1
 
+        pages_sha256 = self._pages_sha256(pages)
+        payload_sha256 = payload.payload_sha256 if payload is not None else None
         hashes = {"idem": idem, "request": request, "lastc": head, "intent": intent}
         if reason is not None:
             hashes["rsn"] = _reason_hash(reason)
-        if input_record is not None:
+        if include_input_hash and input_record is not None:
             hashes["inp"] = _commitment(input_record)
+        if pages_sha256 is not None:
+            hashes["pages"] = pages_sha256
+        if payload_sha256 is not None:
+            hashes["payload"] = payload_sha256
         entry = self._audit.append(
             {
                 "actor": actor,
@@ -1002,10 +1286,104 @@ class JobStore:
             entry,
             now,
             stage,
+            pages_sha256,
+            payload_sha256,
         )
+        if pages is not None:
+            self._insert_pages(job_id, pages)
+            if payload is not None:
+                self._insert_payload(job_id, payload, now)
         self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
         self._fault("before_commit")
         return n
+
+    @staticmethod
+    def _pages_sha256(pages: tuple[PageCommit, ...] | None) -> str | None:
+        if pages is None:
+            return None
+        body = [
+            {
+                "page": page.page,
+                "decision": page.decision,
+                "reason_code": page.reason_code,
+                "page_width": page.page_width,
+                "page_height": page.page_height,
+                "rotation": page.rotation,
+            }
+            for page in pages
+        ]
+        return hashlib.sha256(canonical_bytes({"pages": body})).hexdigest()
+
+    def _validate_extraction_pages(
+        self,
+        pages: tuple[PageCommit, ...] | None,
+        payload: PayloadCommit | None,
+        input_view: InputView | None,
+    ) -> None:
+        if pages is None:
+            if payload is not None:
+                raise InvalidJobRequest("a payload requires a complete page set")
+            return
+        if input_view is None:
+            raise InvalidJobRequest("an extraction commit requires a recorded input")
+        if len(pages) != input_view.page_count:
+            raise InvalidJobRequest("page set does not cover the input page count")
+        if [page.page for page in pages] != list(range(1, input_view.page_count + 1)):
+            raise InvalidJobRequest("page numbers must be 1..input page count without gaps")
+        if payload is None:
+            if any(page.decision != "UNUSABLE" for page in pages):
+                raise InvalidJobRequest("a failed extraction may only contain UNUSABLE pages")
+            return
+        if any(page.decision == "UNUSABLE" for page in pages):
+            raise InvalidJobRequest("a successful extraction may not contain an UNUSABLE page")
+        if payload.input_sha256 != input_view.input_sha256:
+            raise InvalidJobRequest("payload input hash does not match the job input")
+        if payload.page_count != input_view.page_count:
+            raise InvalidJobRequest("payload page count does not match the job input")
+        self._validate_payload_matches_pages(payload, pages)
+
+    @staticmethod
+    def _validate_payload_matches_pages(
+        payload: PayloadCommit, pages: tuple[PageCommit, ...]
+    ) -> None:
+        try:
+            data = json.loads(payload.payload)
+            payload_pages = data["pages"]
+        except (TypeError, ValueError, KeyError) as exc:
+            raise InvalidJobRequest("payload is not a valid extraction document") from exc
+        if not isinstance(payload_pages, list) or len(payload_pages) != len(pages):
+            raise InvalidJobRequest("payload page count does not match the page set")
+        for expected, actual in zip(pages, payload_pages, strict=True):
+            if not isinstance(actual, dict):
+                raise InvalidJobRequest("payload page is not an object")
+            if actual.get("page_number") != expected.page:
+                raise InvalidJobRequest("payload page number does not match the page set")
+            if actual.get("decision") != expected.decision:
+                raise InvalidJobRequest("payload page decision does not match the page set")
+            if actual.get("reason_code") != expected.reason_code:
+                raise InvalidJobRequest("payload page reason does not match the page set")
+            if float(actual.get("page_width", 0)) != float(expected.page_width):
+                raise InvalidJobRequest("payload page width does not match the page set")
+            if float(actual.get("page_height", 0)) != float(expected.page_height):
+                raise InvalidJobRequest("payload page height does not match the page set")
+            if int(actual.get("rotation", -1)) != expected.rotation:
+                raise InvalidJobRequest("payload page rotation does not match the page set")
+
+    def _assert_existing_extraction(
+        self,
+        job_id: str,
+        existing: tuple[object, ...],
+        pages: tuple[PageCommit, ...] | None,
+        payload: PayloadCommit | None,
+    ) -> None:
+        existing_pages = existing[4]
+        existing_payload = existing[5]
+        if pages is None and payload is None:
+            return
+        if pages is not None and existing_pages != self._pages_sha256(pages):
+            raise IdempotencyConflict("idempotency key already used for different pages")
+        if payload is not None and existing_payload != payload.payload_sha256:
+            raise IdempotencyConflict("idempotency key already used for a different payload")
 
     @staticmethod
     def _check_reason_shape(before: JobState, target: JobState, reason: JobReason | None) -> None:
@@ -1081,10 +1459,12 @@ class JobStore:
         entry: AuditEntry,
         now: str,
         stage: str | None,
+        pages_sha256: str | None,
+        payload_sha256: str | None,
     ) -> None:
         self._conn.execute(
             f"INSERT INTO job_transitions ({_ROW_COLUMNS}, committed_at)"  # noqa: S608
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
             (
                 job_id,
                 n,
@@ -1098,6 +1478,8 @@ class JobStore:
                 intent,
                 entry.seq,
                 entry.entry_hash,
+                pages_sha256,
+                payload_sha256,
                 now,
             ),
         )
@@ -1107,6 +1489,38 @@ class JobStore:
                 " VALUES (?, ?, ?, ?)",
                 (job_id, n, stage, now),
             )
+
+    def _insert_pages(self, job_id: str, pages: tuple[PageCommit, ...]) -> None:
+        for page in pages:
+            self._conn.execute(
+                "INSERT INTO job_pages"
+                " (job_id, page, decision, reason_code, page_width, page_height, rotation)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    page.page,
+                    page.decision,
+                    page.reason_code,
+                    page.page_width,
+                    page.page_height,
+                    page.rotation,
+                ),
+            )
+
+    def _insert_payload(self, job_id: str, payload: PayloadCommit, now: str) -> None:
+        self._conn.execute(
+            "INSERT INTO job_payloads"
+            " (job_id, input_sha256, page_count, payload_sha256, payload, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                job_id,
+                payload.input_sha256,
+                payload.page_count,
+                payload.payload_sha256,
+                payload.payload,
+                now,
+            ),
+        )
 
     # ------------------------------------------------------------------ phase 3: confirmation
 
@@ -1359,6 +1773,91 @@ class JobStore:
         if stored != expected_checkpoints:
             raise JobStoreCorruptError("checkpoints do not match the transition history")
 
+    def _validate_extraction_rows(self, job_id: str) -> None:
+        """Verify that a non-failed job has a complete, hash-consistent extraction.
+
+        This is called from ``reconcile`` for every committed row; it is a pure
+        read/raise check and never mutates the store.
+        """
+        input_row = self._conn.execute(
+            f"SELECT {_INPUT_COLUMNS} FROM job_inputs WHERE job_id = ?",  # noqa: S608
+            (job_id,),
+        ).fetchone()
+        if input_row is None:
+            raise JobStoreCorruptError("an extraction has no input row")
+        record, _ = _checked_input(input_row)
+        job = self._conn.execute("SELECT state FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if job is None:
+            raise JobStoreCorruptError("an extraction has no job row")
+        state = JobState(str(job[0]))
+        if state in (S.CREATED, S.INGESTED):
+            raise JobStoreCorruptError("a job before extraction has page or payload rows")
+        page_rows = self._conn.execute(
+            "SELECT page, decision, reason_code, page_width, page_height, rotation"
+            " FROM job_pages WHERE job_id = ? ORDER BY page",
+            (job_id,),
+        ).fetchall()
+        payload_row = self._conn.execute(
+            "SELECT input_sha256, page_count, payload_sha256, payload"
+            " FROM job_payloads WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if state is S.FAILED:
+            if payload_row is not None:
+                raise JobStoreCorruptError("a failed job has a payload")
+            if page_rows:
+                if [int(row[0]) for row in page_rows] != list(range(1, record.page_count + 1)):
+                    raise JobStoreCorruptError("a failed job page set is incomplete")
+                if any(str(row[1]) != "UNUSABLE" for row in page_rows):
+                    raise JobStoreCorruptError(
+                        "a failed job has a classified page without a payload"
+                    )
+            return
+        last = self._conn.execute(
+            "SELECT pages_sha256, payload_sha256 FROM job_transitions"
+            " WHERE job_id = ? ORDER BY n DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        if state is S.EXTRACTED and last is not None and last[0] is None and last[1] is None:
+            # T-006A stage transition with no extraction payload; it is not a T-009 commit.
+            return
+        if payload_row is None:
+            raise JobStoreCorruptError("an extracted job has no payload")
+        if len(page_rows) != record.page_count or [int(row[0]) for row in page_rows] != list(
+            range(1, record.page_count + 1)
+        ):
+            raise JobStoreCorruptError("page rows do not cover the input")
+        if any(str(row[1]) == "UNUSABLE" for row in page_rows):
+            raise JobStoreCorruptError("a consumable extraction has an UNUSABLE page")
+        if str(payload_row[0]) != record.input_sha256 or int(payload_row[1]) != record.page_count:
+            raise JobStoreCorruptError("payload metadata does not match the input")
+        payload = bytes(payload_row[3])
+        if hashlib.sha256(payload).hexdigest() != str(payload_row[2]):
+            raise JobStoreCorruptError("payload hash does not match stored bytes")
+        try:
+            payload_commit = PayloadCommit(
+                str(payload_row[0]),
+                int(payload_row[1]),
+                str(payload_row[2]),
+                payload,
+            )
+        except (InvalidJobRequest, TypeError, ValueError) as exc:
+            raise JobStoreCorruptError("a payload row is invalid") from exc
+        self._validate_payload_matches_pages(
+            payload_commit,
+            tuple(
+                PageCommit(
+                    int(row[0]),
+                    str(row[1]),
+                    str(row[2]),
+                    float(row[3]),
+                    float(row[4]),
+                    int(row[5]),
+                )
+                for row in page_rows
+            ),
+        )
+
     def _reconcile_plan(self, snapshot: AuditSnapshot, rows: list[_Row]) -> _Plan:
         self._validate_all_jobs(rows)
         by_seq = {e.seq: e for e in snapshot.entries}
@@ -1416,8 +1915,15 @@ class JobStore:
                 keys = set(hashes)
                 if e.action == "job.transition.ingested":
                     keys.discard("inp")  # optional, only on ingest; rows prove its value
+                allowed = {"idem", "request", "lastc", "intent"}
+                if "rsn" in keys:
+                    allowed.add("rsn")
+                if "pages" in keys:
+                    allowed.add("pages")
+                if "payload" in keys:
+                    allowed.add("payload")
                 if (
-                    keys not in ({"idem", "request", "lastc", "intent"}, _EVENT_KEYS_WITH_REASON)
+                    not keys <= allowed
                     or e.actor not in ACTORS
                     or e.outcome != "ok"
                     or e.job_id is None
@@ -1453,6 +1959,11 @@ class JobStore:
             str(p[0]): str(p[1])
             for p in self._conn.execute("SELECT intent, base FROM pending_ops").fetchall()
         }
+        pending_intents = set(pending)
+        audit_intents = {
+            str(e.object_hashes["intent"]) for e in events if "intent" in e.object_hashes
+        }
+        stale_pending = tuple(sorted(pending_intents - audit_intents))
         unmatched: list[AuditEntry] = []
         resolved: list[str] = [r.intent for r in rows]
         for e in events:
@@ -1470,4 +1981,4 @@ class JobStore:
                 raise DatabaseBehindAudit("no positive evidence that the event never committed")
             unmatched.append(e)
             resolved.append(intent)
-        return _Plan(tuple(unmatched), tuple(resolved))
+        return _Plan(tuple(unmatched), tuple(resolved), stale_pending)

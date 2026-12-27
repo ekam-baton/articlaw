@@ -1,0 +1,637 @@
+"""T-009 atomic extraction commit and supervisor tests.
+
+The commit tests use synthetic PDFs and in-memory results only. They cover the audit-first
+single-transaction contract, crash recovery at each commit point, idempotent replay, and the
+supervisor's typed failure/resume paths. No client data or real document text is used.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
+from typing import Literal
+
+import pytest
+
+from core.audit import AuditLog
+from core.ingest.service import ingest_pdf
+from core.job_store import (
+    ExtractionNotFound,
+    IdempotencyConflict,
+    InputView,
+    InvalidJobRequest,
+    JobReason,
+    JobStore,
+    JobView,
+    PageCommit,
+    PayloadCommit,
+    ReconcileResult,
+)
+from core.pdf.limits import ExtractionLimits
+from core.pdf.models import ExtractionResult, PageExtraction
+from core.pdf.payload import dump_extraction, load_extraction
+from core.pdf.supervisor import PdfExtractionSupervisor
+from core.state_machine import JobState
+from tests.support import ingest_fixtures as fx
+from tests.support.job_fixtures import SimulatedCrash, crash_at
+
+S = JobState
+AUDIT_HASH_KEYS = {"idem", "request", "lastc", "intent", "rsn", "inp", "pages", "payload"}
+
+
+def _setup(
+    root: Path,
+    *,
+    data: bytes | None = None,
+    fault_hook: Callable[[str], None] | None = None,
+) -> tuple[JobStore, AuditLog, str, InputView]:
+    store, audit, config = fx.workspace(root, fault_hook=fault_hook)
+    job_id = fx.new_job(store)
+    view = ingest_pdf(store, job_id, io.BytesIO(data or fx.pdf(2)), config=config)
+    return store, audit, job_id, view
+
+
+def _input_path(root: Path, job_id: str, view: InputView) -> Path:
+    return root / "jobs" / job_id / "input" / f"{view.input_sha256}.pdf"
+
+
+def _pages(
+    page_count: int = 2,
+    decision: Literal["NATIVE", "OCR", "UNUSABLE"] = "NATIVE",
+    reason: str = "pdfminer_text_layer",
+) -> tuple[PageCommit, ...]:
+    return tuple(
+        PageCommit(page, decision, reason, 612.0, 792.0, 0) for page in range(1, page_count + 1)
+    )
+
+
+def _unusable(page_count: int, reason: str) -> tuple[PageCommit, ...]:
+    return tuple(
+        PageCommit(page, "UNUSABLE", reason, 1.0, 1.0, 0) for page in range(1, page_count + 1)
+    )
+
+
+def _result(
+    view: InputView,
+    *,
+    page_count: int = 2,
+    decision: Literal["NATIVE", "OCR", "UNUSABLE"] = "NATIVE",
+    reason: str = "pdfminer_text_layer",
+    extractor: str = "pdfminer.six",
+    version: str = "20260107",
+    text: str = "",
+) -> ExtractionResult:
+    sha = view.input_sha256
+    return ExtractionResult(
+        sha,
+        page_count,
+        extractor,
+        version,
+        tuple(
+            PageExtraction(
+                page,
+                612.0,
+                792.0,
+                0,
+                (),
+                text,
+                decision,
+                reason,
+                extractor,
+                version,
+            )
+            for page in range(1, page_count + 1)
+        ),
+    )
+
+
+def _payload(view: InputView, result: ExtractionResult) -> PayloadCommit:
+    sha = view.input_sha256
+    blob, payload_sha256 = dump_extraction(result)
+    return PayloadCommit(sha, result.page_count, payload_sha256, blob)
+
+
+def _commit(
+    store: JobStore,
+    job_id: str,
+    view: InputView,
+    *,
+    key: str = "extract-1",
+    extractor: str = "pdfminer.six",
+    version: str = "20260107",
+    text: str = "",
+) -> tuple[JobView, tuple[PageCommit, ...], ExtractionResult, PayloadCommit]:
+    pages = _pages()
+    result = _result(view, extractor=extractor, version=version, text=text)
+    payload = _payload(view, result)
+    out = store.commit_extraction(
+        job_id,
+        key=key,
+        actor="worker",
+        pages=pages,
+        payload=payload,
+    )
+    return out, pages, result, payload
+
+
+def _rows(store: JobStore, table: str) -> int:
+    queries = {
+        "job_pages": "SELECT count(*) FROM job_pages",
+        "job_payloads": "SELECT count(*) FROM job_payloads",
+        "pending_ops": "SELECT count(*) FROM pending_ops",
+    }
+    return int(store._conn.execute(queries[table]).fetchone()[0])
+
+
+def _require_pdfminer() -> None:
+    pytest.importorskip("pdfminer")
+
+
+def _armed_crash_hook(state: dict[str, bool], point: str) -> Callable[[str], None]:
+    def hook(current: str) -> None:
+        if state["armed"] and current == point:
+            crash_at(point)(point)
+
+    return hook
+
+
+def test_commit_extraction_persists_pages_payload_and_transition(tmp_path: Path) -> None:
+    store, audit, job_id, view = _setup(tmp_path)
+    out, pages, result, payload = _commit(store, job_id, view)
+
+    assert out.state is S.EXTRACTED
+    assert len(store.transitions(job_id)) == 3
+    assert all(t.confirmed for t in store.transitions(job_id))
+    view_out = store.get_extraction(job_id)
+    assert view_out.input_sha256 == view.input_sha256
+    assert view_out.payload_sha256 == payload.payload_sha256
+    loaded = load_extraction(view_out.payload, expected_sha256=view_out.payload_sha256)
+    assert [p.page_number for p in loaded.pages] == [1, 2]
+    assert all(p.decision == "NATIVE" for p in loaded.pages)
+    assert all(p.page_width == 612.0 and p.page_height == 792.0 for p in loaded.pages)
+    assert _rows(store, "job_pages") == 2
+    assert _rows(store, "job_payloads") == 1
+    assert store.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+    events = [e for e in audit.iter_entries().entries if e.action == "job.transition.extracted"]
+    assert len(events) == 1
+    hashes = events[0].object_hashes
+    assert set(hashes) <= AUDIT_HASH_KEYS
+    assert len(hashes) <= 16
+    assert all(len(value) == 64 for value in hashes.values())
+
+
+def test_failed_extraction_commits_no_payload_and_reconciles_clean(tmp_path: Path) -> None:
+    store, audit, job_id, view = _setup(tmp_path)
+    out = store.commit_extraction(
+        job_id,
+        key="extract-fail",
+        actor="worker",
+        pages=_unusable(2, "worker_crashed"),
+        reason=JobReason.WORKER_INTERRUPTED,
+    )
+
+    assert out.state is S.FAILED
+    assert store.get_job(job_id).state is S.FAILED
+    assert _rows(store, "job_pages") == 2
+    assert _rows(store, "job_payloads") == 0
+    assert store._conn.execute(
+        "SELECT decision, reason_code FROM job_pages ORDER BY page"
+    ).fetchall() == [("UNUSABLE", "worker_crashed"), ("UNUSABLE", "worker_crashed")]
+    with pytest.raises(ExtractionNotFound):
+        store.get_extraction(job_id)
+    assert store.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+    events = [e for e in audit.iter_entries().entries if e.action == "job.transition.failed"]
+    assert len(events) == 1
+    assert set(events[0].object_hashes) <= AUDIT_HASH_KEYS
+    assert all(len(value) == 64 for value in events[0].object_hashes.values())
+
+
+def test_same_key_with_different_payload_is_rejected(tmp_path: Path) -> None:
+    store, audit, job_id, view = _setup(tmp_path)
+    _, _, _, payload_a = _commit(store, job_id, view, key="extract-1")
+    result_b = _result(view, extractor="other-extractor", version="2")
+    payload_b = _payload(view, result_b)
+
+    with pytest.raises(IdempotencyConflict):
+        store.commit_extraction(
+            job_id,
+            key="extract-1",
+            actor="worker",
+            pages=_pages(),
+            payload=payload_b,
+        )
+
+    assert store.get_job(job_id).state is S.EXTRACTED
+    assert len(store.transitions(job_id)) == 3
+    assert store.get_extraction(job_id).payload_sha256 == payload_a.payload_sha256
+
+
+def test_page_count_mismatch_leaves_no_partial_rows(tmp_path: Path) -> None:
+    store, audit, job_id, view = _setup(tmp_path)
+    pages = _pages(1)
+    result = _result(view, page_count=1)
+    payload = _payload(view, result)
+
+    with pytest.raises(InvalidJobRequest):
+        store.commit_extraction(
+            job_id,
+            key="extract-bad",
+            actor="worker",
+            pages=pages,
+            payload=payload,
+        )
+
+    assert store.get_job(job_id).state is S.INGESTED
+    assert _rows(store, "job_pages") == 0
+    assert _rows(store, "job_payloads") == 0
+    assert store.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_failure_commit_rejects_unsupported_reason(tmp_path: Path) -> None:
+    store, audit, job_id, view = _setup(tmp_path)
+    with pytest.raises(InvalidJobRequest):
+        store.commit_extraction(
+            job_id,
+            key="extract-bad-reason",
+            actor="worker",
+            pages=_unusable(2, "worker_crashed"),
+            reason=JobReason.CANCELLED_BY_OWNER,
+        )
+    assert store.get_job(job_id).state is S.INGESTED
+    assert _rows(store, "job_pages") == 0
+    assert _rows(store, "job_payloads") == 0
+
+
+def test_before_commit_crash_leaves_no_partial_rows_and_reruns(tmp_path: Path) -> None:
+    state = {"armed": False}
+    store, audit, job_id, view = _setup(
+        tmp_path, fault_hook=_armed_crash_hook(state, "before_commit")
+    )
+    payload = _payload(view, _result(view))
+    state["armed"] = True
+    with pytest.raises(SimulatedCrash):
+        store.commit_extraction(
+            job_id,
+            key="extract-1",
+            actor="worker",
+            pages=_pages(),
+            payload=payload,
+        )
+    state["armed"] = False
+    store.close()
+
+    store2, _, _ = fx.workspace(tmp_path)
+    assert store2.get_job(job_id).state is S.INGESTED
+    assert _rows(store2, "job_pages") == 0
+    assert _rows(store2, "job_payloads") == 0
+    assert store2.reconcile().aborted in (0, 1)
+    assert _rows(store2, "pending_ops") == 0
+
+    out = store2.commit_extraction(
+        job_id,
+        key="extract-1",
+        actor="worker",
+        pages=_pages(),
+        payload=payload,
+    )
+    assert out.state is S.EXTRACTED
+    assert len(store2.transitions(job_id)) == 3
+    assert all(t.confirmed for t in store2.transitions(job_id))
+    assert store2.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_after_commit_crash_reconciles_without_duplicate(tmp_path: Path) -> None:
+    state = {"armed": False}
+    store, audit, job_id, view = _setup(
+        tmp_path, fault_hook=_armed_crash_hook(state, "after_commit")
+    )
+    payload = _payload(view, _result(view))
+    state["armed"] = True
+    with pytest.raises(SimulatedCrash):
+        store.commit_extraction(
+            job_id,
+            key="extract-1",
+            actor="worker",
+            pages=_pages(),
+            payload=payload,
+        )
+    state["armed"] = False
+    store.close()
+
+    store2, _, _ = fx.workspace(tmp_path)
+    assert store2.get_job(job_id).state is S.EXTRACTED
+    assert _rows(store2, "job_pages") == 2
+    assert _rows(store2, "job_payloads") == 1
+    assert store2.transitions(job_id)[-1].confirmed is False
+    assert store2.reconcile() == ReconcileResult(aborted=0, confirmed=1, pending_removed=0)
+    assert all(t.confirmed for t in store2.transitions(job_id))
+
+    out = store2.commit_extraction(
+        job_id,
+        key="extract-1",
+        actor="worker",
+        pages=_pages(),
+        payload=payload,
+    )
+    assert out.state is S.EXTRACTED
+    assert len(store2.transitions(job_id)) == 3
+    assert store2.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_confirmation_pending_is_resolved_by_same_key(tmp_path: Path) -> None:
+    state = {"armed": False}
+    store, audit, job_id, view = _setup(
+        tmp_path, fault_hook=_armed_crash_hook(state, "after_confirm_append")
+    )
+    payload = _payload(view, _result(view))
+    state["armed"] = True
+    with pytest.raises(SimulatedCrash):
+        store.commit_extraction(
+            job_id,
+            key="extract-1",
+            actor="worker",
+            pages=_pages(),
+            payload=payload,
+        )
+    state["armed"] = False
+    store.close()
+
+    store2, _, _ = fx.workspace(tmp_path)
+    assert store2.get_job(job_id).state is S.EXTRACTED
+    assert store2.transitions(job_id)[-1].confirmed is False
+    out = store2.commit_extraction(
+        job_id,
+        key="extract-1",
+        actor="worker",
+        pages=_pages(),
+        payload=payload,
+    )
+    assert out.state is S.EXTRACTED
+    assert all(t.confirmed for t in store2.transitions(job_id))
+    assert len(store2.transitions(job_id)) == 3
+    assert store2.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_audit_log_never_contains_page_text(tmp_path: Path) -> None:
+    marker = "UNIQUE_AUDIT_MARKER_7f3a91"
+    store, audit, job_id, view = _setup(tmp_path)
+    _, _, _, _ = _commit(store, job_id, view, key="extract-1", text=marker)
+
+    assert marker.encode() not in audit.path.read_bytes()
+    view_out = store.get_extraction(job_id)
+    loaded = load_extraction(view_out.payload, expected_sha256=view_out.payload_sha256)
+    assert marker in loaded.pages[0].text
+    assert _rows(store, "job_pages") == 2
+    assert _rows(store, "job_payloads") == 1
+
+
+@pytest.mark.parametrize(
+    "name,script,expected_reason,expected_page_reason",
+    [
+        ("crash", "import sys\nsys.exit(3)\n", JobReason.WORKER_INTERRUPTED, "worker_crashed"),
+        (
+            "limit",
+            'import json\nprint(json.dumps({"status":"error","reason":"output_limit_exceeded",'
+            '"type":"OutputLimitExceeded","limit_name":"words_per_page","actual":999999,'
+            '"maximum":200000}), flush=True)\nraise SystemExit(1)\n',
+            JobReason.STAGE_ERROR,
+            "output_limit_exceeded",
+        ),
+        (
+            "pages",
+            'import json\nprint(json.dumps({"status":"error","reason":"page_count_mismatch",'
+            '"type":"PageCountMismatch"}), flush=True)\nraise SystemExit(1)\n',
+            JobReason.STAGE_ERROR,
+            "page_count_mismatch",
+        ),
+        ("silent", "raise SystemExit(0)\n", JobReason.WORKER_INTERRUPTED, "worker_crashed"),
+    ],
+)
+def test_supervisor_worker_failures_commit_failed_without_payload(
+    tmp_path: Path,
+    name: str,
+    script: str,
+    expected_reason: JobReason,
+    expected_page_reason: str,
+) -> None:
+    store, audit, job_id, view = _setup(tmp_path)
+    script_path = tmp_path / "worker.py"
+    script_path.write_text(script)
+    supervisor = PdfExtractionSupervisor(
+        store,
+        timeout=5,
+        worker_command=(sys.executable, str(script_path)),
+    )
+
+    out = supervisor.run(
+        job_id,
+        _input_path(tmp_path, job_id, view),
+        key=f"extract-{name}",
+    )
+
+    assert out.job.state is S.FAILED
+    assert store.transitions(job_id)[-1].reason is expected_reason
+    rows = store._conn.execute(
+        "SELECT decision, reason_code FROM job_pages ORDER BY page"
+    ).fetchall()
+    assert len(rows) == 2
+    assert all(
+        decision == "UNUSABLE" and reason == expected_page_reason for decision, reason in rows
+    )
+    assert _rows(store, "job_payloads") == 0
+    with pytest.raises(ExtractionNotFound):
+        store.get_extraction(job_id)
+    assert store.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_supervisor_timeout_kills_worker_and_commits_failure(tmp_path: Path) -> None:
+    store, audit, job_id, view = _setup(tmp_path)
+    script_path = tmp_path / "slow.py"
+    script_path.write_text("import time\ntime.sleep(30)\n")
+    supervisor = PdfExtractionSupervisor(
+        store,
+        timeout=0.5,
+        worker_command=(sys.executable, str(script_path)),
+    )
+
+    out = supervisor.run(
+        job_id,
+        _input_path(tmp_path, job_id, view),
+        key="extract-timeout",
+    )
+
+    assert out.job.state is S.FAILED
+    assert store.transitions(job_id)[-1].reason is JobReason.WORKER_INTERRUPTED
+    rows = store._conn.execute(
+        "SELECT decision, reason_code FROM job_pages ORDER BY page"
+    ).fetchall()
+    assert len(rows) == 2
+    assert all(reason == "timeout" for _, reason in rows)
+    assert _rows(store, "job_payloads") == 0
+    with pytest.raises(ExtractionNotFound):
+        store.get_extraction(job_id)
+    assert store.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_supervisor_success_commits_native_pages_and_payload(tmp_path: Path) -> None:
+    _require_pdfminer()
+    pytest.importorskip("reportlab.pdfgen")
+    from reportlab.pdfgen import canvas  # type: ignore[import-untyped]
+
+    raw = tmp_path / "raw.pdf"
+    pdf = canvas.Canvas(str(raw), pagesize=(595, 842))
+    pdf.drawString(72, 720, "SUPERVISOR DIGITAL ALPHA")
+    pdf.showPage()
+    pdf.drawString(72, 720, "SUPERVISOR DIGITAL BETA")
+    pdf.save()
+    data = raw.read_bytes()
+
+    store, audit, job_id, view = _setup(tmp_path, data=data)
+    supervisor = PdfExtractionSupervisor(store, timeout=30)
+    out = supervisor.run(
+        job_id,
+        _input_path(tmp_path, job_id, view),
+        key="extract-digital",
+    )
+
+    assert out.result is not None
+    assert out.job.state is S.EXTRACTED
+    view_out = store.get_extraction(job_id)
+    loaded = load_extraction(view_out.payload, expected_sha256=view_out.payload_sha256)
+    assert len(loaded.pages) == 2
+    assert all(page.decision == "NATIVE" for page in loaded.pages)
+    assert all(len(page.words) > 0 for page in loaded.pages)
+    assert _rows(store, "job_pages") == 2
+    assert _rows(store, "job_payloads") == 1
+    assert store.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_supervisor_resumes_after_before_commit_crash(tmp_path: Path) -> None:
+    _require_pdfminer()
+    state = {"armed": False}
+    store, audit, job_id, view = _setup(
+        tmp_path, fault_hook=_armed_crash_hook(state, "before_commit")
+    )
+    supervisor = PdfExtractionSupervisor(store, timeout=10)
+    state["armed"] = True
+    with pytest.raises(SimulatedCrash):
+        supervisor.run(
+            job_id,
+            _input_path(tmp_path, job_id, view),
+            key="extract-resume",
+        )
+    state["armed"] = False
+    store.close()
+
+    store2, _, _ = fx.workspace(tmp_path)
+    assert store2.get_job(job_id).state is S.INGESTED
+    assert _rows(store2, "job_pages") == 0
+    assert _rows(store2, "job_payloads") == 0
+    assert store2.reconcile().aborted == 1
+    supervisor2 = PdfExtractionSupervisor(store2, timeout=10)
+    out = supervisor2.run(
+        job_id,
+        _input_path(tmp_path, job_id, view),
+        key="extract-resume",
+    )
+    assert out.job.state is S.EXTRACTED
+    assert _rows(store2, "job_pages") == 2
+    assert _rows(store2, "job_payloads") == 1
+    assert store2.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_supervisor_resumes_after_confirmation_pending(tmp_path: Path) -> None:
+    _require_pdfminer()
+    state = {"armed": False}
+    store, audit, job_id, view = _setup(
+        tmp_path, fault_hook=_armed_crash_hook(state, "after_confirm_append")
+    )
+    supervisor = PdfExtractionSupervisor(store, timeout=10)
+    state["armed"] = True
+    with pytest.raises(SimulatedCrash):
+        supervisor.run(
+            job_id,
+            _input_path(tmp_path, job_id, view),
+            key="extract-confirm",
+        )
+    state["armed"] = False
+    store.close()
+
+    store2, _, _ = fx.workspace(tmp_path)
+    assert store2.get_job(job_id).state is S.EXTRACTED
+    assert store2.transitions(job_id)[-1].confirmed is False
+    supervisor2 = PdfExtractionSupervisor(store2, timeout=10)
+    out = supervisor2.run(
+        job_id,
+        _input_path(tmp_path, job_id, view),
+        key="extract-confirm",
+    )
+    assert out.job.state is S.EXTRACTED
+    assert store2.transitions(job_id)[-1].confirmed is True
+    assert len(store2.transitions(job_id)) == 3
+    assert store2.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_supervisor_rejects_different_key_on_extracted_job(tmp_path: Path) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    _commit(store, job_id, view, key="extract-1")
+    before = store.get_extraction(job_id).payload_sha256
+    supervisor = PdfExtractionSupervisor(store, timeout=10)
+
+    with pytest.raises(IdempotencyConflict):
+        supervisor.run(
+            job_id,
+            _input_path(tmp_path, job_id, view),
+            key="extract-other",
+        )
+
+    assert store.get_job(job_id).state is S.EXTRACTED
+    assert len(store.transitions(job_id)) == 3
+    assert store.get_extraction(job_id).payload_sha256 == before
+
+
+def test_worker_cli_json_contract(tmp_path: Path) -> None:
+    _require_pdfminer()
+    data = fx.pdf(2)
+    path = tmp_path / "input.pdf"
+    path.write_bytes(data)
+    sha = hashlib.sha256(data).hexdigest()
+    limits = json.dumps(asdict(ExtractionLimits()))
+    base = [
+        sys.executable,
+        "-m",
+        "core.pdf.worker",
+        "--input",
+        str(path),
+        "--sha256",
+        sha,
+        "--size",
+        str(len(data)),
+        "--pages",
+        "2",
+        "--limits-json",
+        limits,
+    ]
+
+    ok = subprocess.run(base, capture_output=True, text=True)  # noqa: S603
+    assert ok.returncode == 0
+    payload = json.loads(ok.stdout)
+    assert payload["status"] == "ok"
+    assert payload["result"]["page_count"] == 2
+
+    bad = list(base)
+    bad[bad.index("--sha256") + 1] = "0" * 64
+    failed = subprocess.run(bad, capture_output=True, text=True)  # noqa: S603
+    assert failed.returncode == 1
+    error = json.loads(failed.stdout)
+    assert error["status"] == "error"
+    assert error["reason"] == "input_unavailable"
