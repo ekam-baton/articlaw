@@ -55,6 +55,24 @@ def test_bbox_scale_is_serialized_and_roundtrips() -> None:
     assert BBox.from_dict(data) == bbox
 
 
+def test_word_optional_font_size_roundtrips_and_defaults_to_none() -> None:
+    plain = _word("plain", BBox(100_000, 100_000, 300_000, 200_000))
+    assert plain.font_name is None
+    assert plain.font_size is None
+
+    bold = Word(
+        text="bold",
+        bbox=BBox(100_000, 100_000, 300_000, 200_000),
+        source=plain.source,
+        font_name="Helvetica-Bold",
+        font_size=12.0,
+    )
+    data = bold.to_dict()
+    assert data["font_name"] == "Helvetica-Bold"
+    assert data["font_size"] == 12.0
+    assert Word.from_dict(data) == bold
+
+
 def test_bbox_rejects_non_positive_scale() -> None:
     with pytest.raises(ValueError, match="scale"):
         BBox(0, 0, 1, 2, scale=0)

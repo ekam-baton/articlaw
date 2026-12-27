@@ -148,6 +148,8 @@ class Word:
     text: str
     bbox: BBox
     source: SourceRef
+    font_name: str | None = None
+    font_size: float | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty(self.text, "word.text")
@@ -155,12 +157,24 @@ class Word:
             raise ValueError("Word.bbox must be a BBox")
         if not isinstance(self.source, SourceRef):
             raise ValueError("Word.source must be a SourceRef")
+        if self.font_name is not None:
+            if not isinstance(self.font_name, str):
+                raise ValueError("Word.font_name must be a string or None")
+            if not self.font_name.strip():
+                raise ValueError("Word.font_name must not be empty when provided")
+        if self.font_size is not None:
+            if not isinstance(self.font_size, (int, float)):
+                raise ValueError("Word.font_size must be a number or None")
+            if self.font_size <= 0:
+                raise ValueError("Word.font_size must be > 0 when provided")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "text": self.text,
             "bbox": self.bbox.to_dict(),
             "source": self.source.to_dict(),
+            "font_name": self.font_name,
+            "font_size": self.font_size,
         }
 
     @classmethod
@@ -169,6 +183,8 @@ class Word:
             text=str(data["text"]),
             bbox=BBox.from_dict(data["bbox"]),
             source=SourceRef.from_dict(data["source"]),
+            font_name=data.get("font_name"),
+            font_size=data.get("font_size"),
         )
 
 

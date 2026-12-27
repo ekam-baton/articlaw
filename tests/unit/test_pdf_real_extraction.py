@@ -33,6 +33,8 @@ def test_real_pdfminer_extracts_digital_fixture() -> None:
     assert any(page.decision == "NATIVE" for page in result.pages)
     assert any(page.words for page in result.pages)
     assert "SYNTHETIC" in result.pages[0].text.upper()
+    words = [word for page in result.pages for word in page.words]
+    assert any(word.font_name is not None and word.font_size is not None for word in words)
 
 
 def test_real_pdfminer_routes_scanned_fixture_to_ocr_pending() -> None:

@@ -151,6 +151,7 @@ class PdfminerExtractor:
                 return
             text = "".join(self._char_text(char) for char in current)
             if text.strip():
+                font_name, font_size = self._font_style(current)
                 words.append(
                     Word(
                         text=text,
@@ -162,6 +163,8 @@ class PdfminerExtractor:
                             engine="pdfminer.six",
                             engine_version=engine_version,
                         ),
+                        font_name=font_name,
+                        font_size=font_size,
                     )
                 )
             current.clear()
@@ -227,3 +230,21 @@ class PdfminerExtractor:
             units="points",
             origin="pdf",
         )
+
+    @staticmethod
+    def _font_style(chars: list[Any]) -> tuple[str | None, float | None]:
+        """Read optional PDFMiner font name/size from the first character in a word."""
+        first = chars[0]
+        font_name = getattr(first, "fontname", None)
+        if not isinstance(font_name, str) or not font_name.strip():
+            font_name = None
+        font_size = getattr(first, "size", None)
+        if font_size is None:
+            return font_name, None
+        try:
+            size = float(font_size)
+        except (TypeError, ValueError):
+            return font_name, None
+        if size <= 0:
+            return font_name, None
+        return font_name, size
