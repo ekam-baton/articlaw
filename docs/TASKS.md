@@ -36,7 +36,7 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-006A | Job store, audit-first writer and synchronous dummy pipeline | MERGED | TESTED (independent R3 review: PASS on `2bc5c7a`, owner-reported; Linux only) | R3 | T-003, T-004, T-005 | Claude / task/T-006A-job-store (PR #23, merge `3771994`; stacked PRs #19, #20 reached `main` through it) |
 | T-006B | Worker, single-worker file lock, maintenance mode and bounded shutdown | BACKLOG | PLANNED | R3 | T-006A | — |
 | T-007 | Synthetic bank statement fixture generator | MERGED | TESTED (Linux only) | R2 | T-002 | Claude / task/T-007-synthetic-bank-fixtures (PR #21, merge `07fff9b`; PR #22, merge `daa8474`) |
-| T-008 | Document ingestion and workspace safety | CLAIMED | PLANNED | R3 | T-004, T-006A | Claude / `task/T-008-ingestion` (implementer); independent R3 reviewer Codex (ChatGPT) |
+| T-008 | Document ingestion and workspace safety | IN_REVIEW | TESTED (Linux, branch only; R3 review pending) | R3 | T-004, T-006A | Claude / `task/T-008-ingestion` (implementer); independent R3 reviewer Codex (ChatGPT) |
 | T-009 | Native PDF text extraction and page routing | BACKLOG | PLANNED | R2 | T-008, T-007 | — |
 | T-010 | OCR abstraction layer | BACKLOG | PLANNED | R2 | T-009 | — |
 | T-011 | OCRia-nano-1.5 / LiteParse adapter (OPTIONAL) | BACKLOG | PLANNED | R2 | T-010 | — |
