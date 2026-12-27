@@ -335,6 +335,7 @@ def test_report_stops_at_the_byte_budget_without_classifying_unhashed_files(
         ingest_pdf(store, fx.new_job(store), io.BytesIO(late_data), config=config)
     (inbox_dir / f"{late}.upload").write_bytes(late_data)
     (inbox_dir / f"{partial}.part").write_bytes(b"partial")
+    age(tmp_path, f"{partial}.part", config.inbox.partial_after_s + 1)
     if late_state == "abandoned":
         age(tmp_path, f"{late}.upload", config.inbox.abandoned_after_s + 1)
 
