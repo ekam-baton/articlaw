@@ -1,6 +1,14 @@
-# Hash lock for the runtime dependencies only (T-008). Wheels only; see docs/MODELS.md.
+# Hash lock for the runtime dependencies only (T-008 and T-009). Wheels only; see docs/MODELS.md.
 # Covered: CPython 3.11 and 3.13 on Linux x86_64 (glibc >= 2.34) and Windows x64.
 # Install: pip install --require-hashes --only-binary=:all: -r requirements/runtime.lock
+pdfminer.six==20260107 \
+    --hash=sha256:366585ba97e80dffa8f00cebe303d2f381884d8637af4ce422f1df3ef38111a9
+charset-normalizer==3.5.3 \
+    --hash=sha256:2a6f937e0b70133d1f826d0a253331b6fe1a4c874808cc12e16f2fb8177042f4 \
+    --hash=sha256:656b9744bac4493561d28b56d7d646afd7a8471254ef7004d849aa8368020037 \
+    --hash=sha256:96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132 \
+    --hash=sha256:cd5422fd4f8a7859846c9289e310dd95c0d1890c31819667942753e510f88f69 \
+    --hash=sha256:cb18428af7399e0a6f7e3b45f110d57a1a47cf07fd4b3ce50e2366d99a38959a
 cffi==2.1.1 ; platform_python_implementation != "PyPy" \
     --hash=sha256:34e261f78cb6ceaaa36f42f2613f4380d94d9c759a9c73c769ee6e0247364632 \
     --hash=sha256:a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2 \
@@ -8,7 +16,8 @@ cffi==2.1.1 ; platform_python_implementation != "PyPy" \
     --hash=sha256:1aa5645c30469b09530c4ebca77ebf8f17618293c58f8549cb1a543a50236e7d
 cryptography==51.0.1 \
     --hash=sha256:17805e0fa1d90997b0841d4091e7f96b333af9ad5807f6dfee3ea2e630f5ed54 \
-    --hash=sha256:4cff43c6fde29acf0466adca952a9be5832e08fc4486d2e2bc500578b15c4854
+    --hash=sha256:4cff43c6fde29acf0466adca952a9be5832e08fc4486d2e2bc500578b15c4854 \
+    --hash=sha256:aed7bd2c5880af4e8dca50e56433c2f796a024fd6320f6eec904e228fccecae9
 pycparser==3.12 ; implementation_name != "PyPy" \
     --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
 pypdf==7.4.2 \

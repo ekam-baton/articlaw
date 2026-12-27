@@ -1,7 +1,7 @@
 """Strict PDF dependency gate.
 
-T-009 remains unadopted until the owner separately approves pyproject.toml. This gate makes
-that state explicit: extraction fails closed unless the exact candidate versions are installed.
+T-009's dependency adoption is approved (D-046): the gate enforces the approved exact pins
+and extraction fails closed unless they are installed.
 """
 
 from __future__ import annotations
