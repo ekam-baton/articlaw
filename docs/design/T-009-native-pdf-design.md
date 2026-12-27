@@ -1,8 +1,10 @@
 # T-009 design record: native PDF text extraction and page routing (Owner Decision Pack)
 
-**Status: docs-only design record for owner review. Nothing here is implemented, accepted, adopted, or approved.**
+**Status: docs-only design record for owner review. Nothing here is implemented or authorized for implementation. T-009 remains `BACKLOG` and is not claimed or `READY`; candidate dependencies remain unadopted.**
 
-This record changes no task status. T-009 remains `BACKLOG` and is not `READY`; it is not claimed. It edits no `pyproject.toml`, no implementation code, no `docs/TASKS.md` claim/ready/status fields, and no shared decision ledger. The candidate dependencies below remain unadopted. This is a proposal for the owner and an independent reviewer; every numeric limit and every implementation choice marked “candidate” or “provisional” is not fixed until measured and approved.
+This record changes no task status. It edits no `pyproject.toml`, no implementation code, no `docs/TASKS.md` claim/ready/status fields, and no shared decision ledger.
+
+**Decision status.** Several directions were already approved by the owner for documentation review only: the candidate dependency choice/records; the supervised-worker direction and stated limits; the `INGESTED -> EXTRACTED` mapping with OCR-pending pages (with the `EXTRACTED` definition below); the audit-first, single-SQLite-transaction approach in principle; the extraction API/payload boundary; T-012’s consumption gate; purge scope; the provisional payload limits; and the T-010 terminal-failure rule. Those approvals do not adopt dependencies or authorize implementation. Final schema, the JobStore commit hook/API, numeric limits, memory-cap values, platform/deployment details, purge/secure-erasure policy, and classifier thresholds remain proposals or unresolved questions. Every figure marked “candidate” or “provisional” is not fixed until measured and approved.
 
 **Baseline:** `main` at `a2dfd6c4d8040dfa65a521a7851a1eb6c9f86513` (27 Dec 2026). T-008 PR #30 is reported merged by the owner and recorded in the T-008 handoff; T-007 is merged. T-009 remains `BACKLOG` in `docs/TASKS.md`. This record does not change that status. Spec references are `MS §7.2`, `§7.3`, `§7.4`, `§7.5`, `§13`, and T-009/T-010/T-012 entries in `docs/IMPLEMENTATION_TASK_GUIDE.md`.
 
@@ -87,7 +89,7 @@ PyPI total file counts: `pdfminer.six` 2, `charset-normalizer` 172, `cryptograph
 
 ## 2. Worker limits and honest platform limits
 
-Approved design direction: a supervisor and a separate worker; supervisor wall-clock timeout; worker page/output caps; explicit typed failures; no partial commits.
+Owner-approved design direction for documentation review: a supervisor and a separate worker; supervisor wall-clock timeout; worker page/output caps; explicit typed failures; no partial commits.
 
 The supervisor owns job state, audit, and commits. The worker performs PDF extraction in a separate process. The supervisor does not parse PDFs. The worker receives the staged input path/SHA-256, page cap, output caps, and deadline. It never executes document content.
 
@@ -124,18 +126,20 @@ Provisional limits — candidates only, to be measured on T-007 fixtures and a l
 
 | Limit | Candidate |
 |---|---:|
-| Input size/page count (T-008 bounds) | 250 MiB / 1,000 pages |
+| Input size/page count (T-008 hard ceilings; honor effective per-job limits) | 250 MiB / 1,000 pages |
 | Per-page payload | 4 MiB |
 | Words per page | 200,000 |
 | Total words | 2,000,000 |
 | Total characters | 40,000,000 |
 | Total extraction payload | 128 MiB |
 
+The T-008 values are hard ceilings, not necessarily the configured limit for a job. T-009 must enforce the effective limits for each job and never exceed the T-008 hard ceilings.
+
 Exceeding any limit is `OutputLimitExceeded` → job `FAILED`; no truncation and no incomplete payload published. T-010 will need separate OCR payload limits later; they are not part of T-009. The payload includes words, boxes, text, and provenance; measure JSON/MessagePack sizes and choose one after measurement.
 
 ## 4. Audit-first commit and atomic behavior
 
-The audit-first, single-SQLite-transaction approach is accepted in principle. The narrow JobStore change requires independent R3 review.
+The owner accepted the audit-first, single-SQLite-transaction approach as a design direction for documentation review. The narrow JobStore change requires independent R3 review.
 
 T-009 must not do three separate steps: audit first, insert pages, then transition. The existing job store is audit-first with a separate audit file and no shared transaction. T-009 needs a narrow commit hook or new store method that puts T-009 rows and the job transition in one SQLite transaction. If that cannot be atomic, T-009 must fail closed and not claim a commit.
 
