@@ -1,22 +1,26 @@
 # T-009 design record: native PDF text extraction and page routing (Owner Decision Pack)
 
-**Status: design record for the original T-009 scope. Phase 0 is merged (PR #33, `8d92936`) and its phase 0 review is closed; T-009 is `READY` but not `CLAIMED` and remains incomplete (worker/supervisor and atomic JobStore design remain). Candidate dependencies remain unadopted; D-046 is OPEN.**
+**Status: design record for the original T-009 scope. Phase 0 is merged (PR #33, `8d92936`) and its review is closed; T-009 is `CLAIMED` by Hermes on `task/T-009-dependency-adoption` (this PR), with D-046 ACCEPTED and both PDF pins adopted. The worker/supervisor and atomic JobStore design remain. Candidate evidence remains historical.**
 
-This record changes no task status. It edits no `pyproject.toml`, no implementation code, no `docs/TASKS.md` claim/ready/status fields, and no shared decision ledger. The 27 Dec 2026 status update below supersedes only the phase status; it does not edit the ledger or decision ledgers, which are updated separately.
+This design record is historical for the original scope; it contains no implementation code or schema. The 27 Dec 2026 updates supersede its phase status. The dependency adoption and `pyproject.toml` change are recorded in this PR and the ledger, not as edits to this design record.
 
 **Decision status.** Several directions were already approved by the owner for documentation review only: the candidate dependency choice/records; the supervised-worker direction and stated limits; the `INGESTED -> EXTRACTED` mapping with OCR-pending pages (with the `EXTRACTED` definition below); the audit-first, single-SQLite-transaction approach in principle; the extraction API/payload boundary; T-012’s consumption gate; purge scope; the provisional payload limits; and the T-010 terminal-failure rule. Those approvals do not adopt dependencies or authorize implementation. Final schema, the JobStore commit hook/API, numeric limits, memory-cap values, platform/deployment details, purge/secure-erasure policy, and classifier thresholds remain proposals or unresolved questions. Every figure marked “candidate” or “provisional” is not fixed until measured and approved.
 
-**Baseline (original):** `main` at `a2dfd6c4d8040dfa65a521a7851a1eb6c9f86513` (27 Dec 2026); T-007 is merged. T-008 is `MERGED` (PR #30 at `a2dfd6c`). T-009 is `READY` / `PARTIAL` in `docs/TASKS.md`; phase 0 is merged at `8d92936`. This update supersedes only the phase status. Spec references are `MS §7.2`, `§7.3`, `§7.4`, `§7.5`, `§13`, and T-009/T-010/T-012 entries in `docs/IMPLEMENTATION_TASK_GUIDE.md`.
+**Baseline (original):** `main` at `a2dfd6c4d8040dfa65a521a7851a1eb6c9f86513` (27 Dec 2026); T-007 is merged. T-008 is `MERGED` (PR #30 at `a2dfd6c`). T-009 is `CLAIMED` by Hermes on `task/T-009-dependency-adoption` (this PR); phase 0 is merged at `8d92936`, and D-046 is ACCEPTED with both PDF pins adopted in this PR. This update supersedes only the phase status. Spec references are `MS §7.2`, `§7.3`, `§7.4`, `§7.5`, `§13`, and T-009/T-010/T-012 entries in `docs/IMPLEMENTATION_TASK_GUIDE.md`.
 
-**Not in scope:** OCR implementation (T-010), OCRia/LiteParse (T-011), bank parsing (T-012), verification (T-013), review/export (T-014), retention/purge implementation (later task), or any dependency adoption.
+**Not in scope:** OCR implementation (T-010), OCRia/LiteParse (T-011), bank parsing (T-012), verification (T-013), review/export (T-014), retention/purge implementation (later task), or any dependency adoption at the original scope; the owner separately approved D-046 for T-009 phase 1.
 
 ### Phase 0 merge (27 Dec 2026)
 
-PR #33 merged at `8d92936`: the dependency gate, extraction API, canonical payload, union-coverage classification, limit enforcement, pipeline, plan and tests are implemented. The phase 0 review is closed. T-009 remains incomplete: the worker/supervisor and atomic JobStore design remain, while T-010/T-012 stay separate. The ledger row is `READY` / `PARTIAL: phase 0 TESTED; worker/supervisor and atomic JobStore design PLANNED`; it is not `CLAIMED` because no implementer has been assigned, while the T-008 dependency is `MERGED` (MS §15.3). D-046 is `OPEN`; no PDF dependency is adopted. The original design's candidate evidence and scope remain historical and unchanged.
+PR #33 merged at `8d92936`: the dependency gate, extraction API, canonical payload, union-coverage classification, limit enforcement, pipeline, plan and tests are implemented. The phase 0 review is closed. T-009 remains incomplete: the worker/supervisor and atomic JobStore design remain, while T-010/T-012 stay separate. The ledger row is `CLAIMED` by Hermes on `task/T-009-dependency-adoption` (this PR); D-046 is ACCEPTED with both PDF pins adopted in this PR. At phase 0, D-046 was OPEN and no PDF dependency was adopted; the original design's candidate evidence and scope remain historical and unchanged.
 
-## 1. Candidate dependencies — unadopted evidence
+### Phase 1 dependency adoption (27 Dec 2026)
 
-The owner approved the candidate choice and records for documentation review only. The candidate is `pdfminer.six==20260107`, with `charset-normalizer==3.5.3`, reusing the existing core pins `cryptography==51.0.1`, `cffi==2.1.1`, and `pycparser==3.12`. None is adopted by this record. `pyproject.toml` is untouched.
+Owner approved D-046: adopt `pdfminer.six==20260107` and `charset-normalizer==3.5.3`, both exact pins, with `charset-normalizer` explicitly pinned for reproducible installs. This PR adds both to the core dependencies, updates `requirements/runtime.lock`, adds a pyproject pin test, and lets the existing dependency gate and real pdfminer extraction tests run in CI. T-009 is `CLAIMED` by Hermes on `task/T-009-dependency-adoption`; the worker/supervisor and atomic JobStore design remains. This is the only dependency adoption in scope for T-009; OCR and worker work come after.
+
+## 1. Candidate dependencies — historical evidence
+
+The owner approved the candidate choice and records for documentation review only. The candidate is `pdfminer.six==20260107`, with `charset-normalizer==3.5.3`, reusing the existing core pins `cryptography==51.0.1`, `cffi==2.1.1`, and `pycparser==3.12`. None is adopted by this historical subsection; the owner later approved D-046 (see Phase 1). `pyproject.toml` is updated by the dependency adoption PR.
 
 `pdfminer.six` release files — both downloaded and SHA-256 verified:
 
@@ -236,4 +240,4 @@ Purge must delete these and verify absence/counts where practical. It must not c
 
 ## 10. Approval requested
 
-Please review this docs-only design record. It does not adopt dependencies or implement T-009. T-009 is already `READY` (phase 0 merged at `8d92936`); this record covers the remaining worker/supervisor and atomic JobStore design. The next step, after your review/merge decision, is implementation from current `main` only after D-046 owner approval and an explicit implementer claim; the JobStore change will be sent for independent R3 review.
+This PR applies the approved dependency adoption and the T-009 claim. D-046 is ACCEPTED and both pins are adopted; no further dependency approval is needed for that step. The remaining request is the worker/supervisor and atomic JobStore design, to be sent for independent R3 review; it is implementation work, not another dependency approval.

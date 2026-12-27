@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.metadata
+import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -41,3 +43,10 @@ def test_gate_fails_closed_on_wrong_version(
     monkeypatch.setattr(importlib.metadata, "version", fake_version)
     with pytest.raises(PdfDependencyUnavailable, match="pdfminer.six"):
         check_pdf_dependencies()
+
+
+def test_pyproject_declares_approved_pdf_pins() -> None:
+    pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    dependencies = pyproject["project"]["dependencies"]
+    assert "pdfminer.six==20260107" in dependencies
+    assert "charset-normalizer==3.5.3" in dependencies
