@@ -6,7 +6,7 @@ AI-assisted automation harness for Chartered Accountant (CA) firms in India. Loc
 
 ## Status
 
-**Early foundation (23 Dec 2026). No workflow is implemented yet.** Nothing in this repository is professionally validated, and outputs are never professionally approved automatically. Maturity labels: PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED. PROJECT_STATUS.md is the authority on what exists; nothing is claimed as implemented until it says so.
+**Early foundation (27 Dec 2026). No workflow is implemented yet.** Nothing in this repository is professionally validated, and outputs are never professionally approved automatically. Maturity labels: PLANNED, IMPLEMENTED, TESTED, WINDOWS-VALIDATED, PRODUCTION-VALIDATED. PROJECT_STATUS.md is the authority on what exists; nothing is claimed as implemented until it says so.
 
 | Implemented and tested | Notes |
 |---|---|
@@ -16,7 +16,7 @@ AI-assisted automation harness for Chartered Accountant (CA) firms in India. Loc
 | Audit log with hash chain (T-004) | Unit-tested; source review CONDITIONAL PASS (owner-reported); external head export and Windows validation outstanding. |
 | Sensitivity classes and policy gate (T-005) | Unit-tested; source review PASS with documented limitations (owner-reported), including in-memory approval tracking. |
 | Job store core (T-006A): SQLite store, migrations, audit-first writer, reconciliation, synchronous dummy pipeline | Tested on Linux; independent R3 source review PASS (owner-reported). The dummy pipeline moves synthetic jobs through the states and stops at review; there is no production approval path and nothing reads a real document. Worker, file lock and maintenance mode (T-006B) are not built. Not WINDOWS-VALIDATED, not PRODUCTION-VALIDATED. |
-| Safe PDF ingestion library `core/ingest/` (T-008) | Tested on Linux; independent R3 review pending. Validates and stages a PDF for an existing job; no user interface or text extraction. The probe is not a sandbox. Not WINDOWS-VALIDATED, not PRODUCTION-VALIDATED. |
+| Safe PDF ingestion library `core/ingest/` (T-008) | Not yet merged (PR #30). Tested on Linux; independent R3 review recorded; awaiting the owner's merge. Validates and stages a PDF for an existing job; no user interface or text extraction. The probe is not a sandbox. Not WINDOWS-VALIDATED, not PRODUCTION-VALIDATED. |
 | Synthetic bank statement fixture generator (T-007) | Tested on Linux. Produces fictional statements (digital, scanned and password-protected PDFs with ground truth) for later parser tests; evaluation-only dependencies in the optional `eval` extra. |
 
 This is tested infrastructure only. No user-facing CA workflow (document upload, extraction, verification, review screen or export) exists, and none is production-ready.
