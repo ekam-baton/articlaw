@@ -8,6 +8,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -170,7 +171,7 @@ def test_open_never_returns_a_partial_upload(tmp_path: Path) -> None:
 def test_non_plain_entries_are_never_opened_or_removed(tmp_path: Path, kind: str) -> None:
     root = tmp_path / "ws"
     root.mkdir()
-    _, audit, config = fx.workspace(root)
+    store, audit, config = fx.workspace(root)
     victim = tmp_path / "victim"
     victim.write_bytes(b"keep")
     (root / "inbox").mkdir()
@@ -188,8 +189,10 @@ def test_non_plain_entries_are_never_opened_or_removed(tmp_path: Path, kind: str
         inbox_discard(config, InboxId("d" * 32), audit)
     assert len(names(root)) == 2 and victim.read_bytes() == b"keep"
     listing = inbox_list(config)
-    assert listing.unrecognised_entries == 1
+    report = inbox_report(config, store)
+    assert listing.unrecognised_entries == report.unrecognised_entries == 1
     assert [e.state for e in listing.entries] == ["pending"]  # only the .part
+    assert [e.state for e in report.entries] == ["pending"]
     assert actions(audit) == []
 
 
@@ -200,6 +203,7 @@ def test_audit_failure_removes_the_upload(tmp_path: Path, monkeypatch: pytest.Mo
         save(config, audit)
     assert not isinstance(caught.value, InboxSaveUnrecorded)
     assert names(tmp_path) == []
+    assert actions(audit) == []
 
 
 def test_unrecordable_and_unremovable_upload_returns_a_hidden_recovery_id(
@@ -220,9 +224,14 @@ def test_unrecordable_and_unremovable_upload_returns_a_hidden_recovery_id(
     monkeypatch.undo()
     error = caught.value
     assert isinstance(error, IngestStorageError)
+    other = InboxSaveUnrecorded(InboxId("f" * 32))
+    assert str(error) == str(other)
+    assert repr(error) == repr(other)
+    assert error.args == other.args
     assert names(tmp_path) == [f"{error.recovery_id}.upload"]
     for text in (str(error), repr(error), repr(error.args), repr(error.__cause__)):
         assert error.recovery_id not in text and str(tmp_path) not in text
+        assert re.search(r"[0-9a-f]{32}", text) is None
     with pytest.raises(AttributeError):
         error.recovery_id = UNKNOWN  # type: ignore[misc]
     with inbox_open(config, error.recovery_id) as handle:
@@ -238,6 +247,9 @@ def test_unrecordable_and_unremovable_upload_returns_a_hidden_recovery_id(
             save(fx.make_config(tmp_path, **limit), audit)
     assert names(tmp_path) == [f"{error.recovery_id}.upload"]
     assert inbox_discard(config, error.recovery_id, audit)
+    assert actions(audit) == ["inbox.discarded"]
+    assert inbox_discard(config, error.recovery_id, audit) is False
+    assert actions(audit) == ["inbox.discarded"]
     assert save(fx.make_config(tmp_path, max_pending=1, max_total_bytes=4), audit)
 
 
@@ -250,6 +262,8 @@ def test_discard_reports_an_audit_failure_after_removing(
     with pytest.raises(IngestStorageError):
         inbox_discard(config, inbox_id, audit)
     assert names(tmp_path) == []
+    assert inbox_discard(config, inbox_id, audit) is False
+    assert actions(audit) == ["inbox.saved"]
 
 
 @pytest.mark.parametrize("point", ["write", "rename", "audit"])
@@ -299,24 +313,58 @@ def test_report_classifies_and_never_deletes(tmp_path: Path) -> None:
     assert names(tmp_path) == before and actions(audit) == events
 
 
-def test_report_stops_at_the_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store, audit, config = fx.workspace(tmp_path)
-    for _ in range(3):
-        save(config, audit, b"x" * 10)
+@pytest.mark.parametrize("late_state", ["abandoned", "redundant"])
+def test_report_stops_at_the_byte_budget_without_classifying_unhashed_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_state: str
+) -> None:
+    store, _, config = fx.workspace(tmp_path)
+    inbox_dir = tmp_path / "inbox"
+    inbox_dir.mkdir()
+    first, second, late, partial = (
+        InboxId("0" * 32),
+        InboxId("1" * 32),
+        InboxId("f" * 32),
+        InboxId("e" * 32),
+    )
+    (inbox_dir / f"{first}.upload").write_bytes(b"x" * 10)
+    (inbox_dir / f"{second}.upload").write_bytes(b"y" * 10)
+    if late_state == "abandoned":
+        late_data = b"z" * 10
+    else:
+        late_data = fx.pdf()
+        ingest_pdf(store, fx.new_job(store), io.BytesIO(late_data), config=config)
+    (inbox_dir / f"{late}.upload").write_bytes(late_data)
+    (inbox_dir / f"{partial}.part").write_bytes(b"partial")
+    if late_state == "abandoned":
+        age(tmp_path, f"{late}.upload", config.inbox.abandoned_after_s + 1)
+
     monkeypatch.setattr(inbox, "INBOX_REPORT_MAX_BYTES", 25)
-    read: list[int] = []
+    bytes_read: list[int] = []
+    opened: list[str] = []
     real = inbox.GuardedDir.open_read
 
     def counting(self: inbox.GuardedDir, name: str):
+        opened.append(name)
         handle = real(self, name)
         original = handle.read
-        handle.read = lambda size=-1: read.append(size) or original(size)  # type: ignore[method-assign]
+
+        def read(size: int = -1) -> bytes:
+            chunk = original(size)
+            bytes_read.append(len(chunk))
+            return chunk
+
+        handle.read = read  # type: ignore[method-assign]
         return handle
 
     monkeypatch.setattr(inbox.GuardedDir, "open_read", counting)
     report = inbox_report(config, store)
-    assert (len(report.entries), report.unclassified, report.truncation) == (2, 1, ("byte_budget",))
-    assert report.truncated and sum(read) <= 25
+    assert report.truncated and report.truncation == ("byte_budget",)
+    assert report.unclassified == 1
+    assert late not in {entry.inbox_id for entry in report.entries}
+    assert [entry.inbox_id for entry in report.entries] == [first, second, partial]
+    assert report.entries[-1].state == "partial"
+    assert opened == [f"{first}.upload", f"{second}.upload"]
+    assert sum(bytes_read) <= 25
 
 
 @pytest.mark.parametrize("extra", [-1, 0, 1])
@@ -337,6 +385,51 @@ def test_scan_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra:
     else:
         inbox_id = InboxId("f" * 32)
         assert inbox_discard(config, inbox_id, audit) is False
+
+
+def test_scan_bound_recovers_after_discarding_visible_uploads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, audit, config = fx.workspace(tmp_path)
+    monkeypatch.setattr(inbox, "INBOX_SCAN_ENTRY_LIMIT", 2)
+    inbox_dir = tmp_path / "inbox"
+    inbox_dir.mkdir()
+    ids = [InboxId(char * 32) for char in "abc"]
+    for inbox_id in ids:
+        (inbox_dir / f"{inbox_id}.upload").write_bytes(b"x")
+    listing = inbox_list(config)
+    assert listing.truncated and len(listing.entries) == 2
+    assert [entry.inbox_id for entry in listing.entries] == sorted(
+        entry.inbox_id for entry in listing.entries
+    )
+    discarded = listing.entries[0].inbox_id
+    assert inbox_discard(config, discarded, audit)
+    complete = inbox_list(config)
+    assert not complete.truncated and len(complete.entries) == 2
+    assert [entry.inbox_id for entry in complete.entries] == sorted(set(ids) - {discarded})
+
+
+def test_foreign_entry_host_cleanup_restores_scan_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, audit, config = fx.workspace(tmp_path)
+    monkeypatch.setattr(inbox, "INBOX_SCAN_ENTRY_LIMIT", 2)
+    inbox_dir = tmp_path / "inbox"
+    inbox_dir.mkdir()
+    foreign = [inbox_dir / f"foreign-{i}" for i in range(3)]
+    for path in foreign:
+        path.write_bytes(b"hostile")
+    listing = inbox_list(config)
+    report = inbox_report(config, store)
+    assert listing.truncated and listing.unrecognised_entries == 2
+    assert report.truncated and report.unrecognised_entries == 2
+    with pytest.raises(InboxFull, match="scan bound"):
+        save(config, audit)
+    for path in foreign:
+        path.unlink()  # host-side administrator cleanup
+    assert not inbox_list(config).truncated
+    assert inbox_list(config).unrecognised_entries == 0
+    assert save(config, audit)
 
 
 @pytest.mark.parametrize(
@@ -494,3 +587,50 @@ def test_crash_before_the_post_write_scan_overshoots_until_discarded(
     assert inbox_discard(config, part.inbox_id, audit)
     assert save(config, audit, b"z" * 4)
     assert len(names(tmp_path)) == 2
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("partial", "partial"),
+        ("pending", "pending"),
+        ("abandoned", "abandoned"),
+        ("redundant", "redundant"),
+    ],
+)
+def test_crash_leftovers_are_classified_without_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, expected: str
+) -> None:
+    root = tmp_path / mode
+    root.mkdir()
+    store, audit, config = fx.workspace(root)
+    data = fx.pdf() if mode == "redundant" else b"data"
+
+    def die(*args: object, **kwargs: object) -> None:
+        raise SimulatedCrash
+
+    monkeypatch.setattr(inbox.GuardedDir, "unlink", lambda self, name: None)
+    if mode == "partial":
+        monkeypatch.setattr(os, "fsync", die)
+    else:
+        monkeypatch.setattr(audit, "append", die)
+    with pytest.raises(SimulatedCrash):
+        save(config, audit, data)
+    monkeypatch.undo()
+
+    (name,) = names(root)
+    if mode in ("partial", "abandoned"):
+        threshold = (
+            config.inbox.partial_after_s if mode == "partial" else config.inbox.abandoned_after_s
+        )
+        age(root, name, threshold + 1)
+    if mode == "redundant":
+        ingest_pdf(store, fx.new_job(store), io.BytesIO(data), config=config)
+
+    before = names(root)
+    listing = inbox_list(config)
+    report = inbox_report(config, store)
+    assert len(listing.entries) == len(report.entries) == 1
+    assert listing.entries[0].state in ("pending", "partial")
+    assert report.entries[0].state == expected
+    assert names(root) == before
