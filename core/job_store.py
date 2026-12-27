@@ -833,6 +833,15 @@ class JobStore:
             payload = bytes(payload_row[3])
             if hashlib.sha256(payload).hexdigest() != str(payload_row[2]):
                 raise JobStoreCorruptError("payload hash does not match stored bytes")
+            expected_pages, expected_payload = self._extraction_digests(job_id)
+            if expected_pages is None or expected_payload is None:
+                raise JobStoreCorruptError(
+                    "an extraction has no complete audited page/payload digest"
+                )
+            if expected_pages != self._pages_sha256(pages):
+                raise JobStoreCorruptError("page rows do not match the audited extraction pages")
+            if str(payload_row[2]) != expected_payload:
+                raise JobStoreCorruptError("payload digest does not match the audited extraction")
             return ExtractionView(
                 job_id,
                 record.input_sha256,
@@ -841,6 +850,21 @@ class JobStore:
                 payload,
                 str(payload_row[2]),
             )
+
+    def _extraction_digests(self, job_id: str) -> tuple[str | None, str | None]:
+        """Return the audited page/payload digests for the latest extraction transition."""
+        row = self._conn.execute(
+            "SELECT pages_sha256, payload_sha256 FROM job_transitions"
+            " WHERE job_id = ? AND (pages_sha256 IS NOT NULL OR payload_sha256 IS NOT NULL)"
+            " ORDER BY n DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            return None, None
+        return (
+            None if row[0] is None else str(row[0]),
+            None if row[1] is None else str(row[1]),
+        )
 
     def extraction_idempotency(self, job_id: str, key: str) -> str | None:
         """Return the idempotency hash if this key is the stored EXTRACTED transition.
@@ -1348,8 +1372,17 @@ class JobStore:
     ) -> None:
         try:
             data = json.loads(payload.payload)
+        except (TypeError, ValueError) as exc:
+            raise InvalidJobRequest("payload is not a valid extraction document") from exc
+        if not isinstance(data, dict):
+            raise InvalidJobRequest("payload is not a valid extraction document")
+        if data.get("input_sha256") != payload.input_sha256:
+            raise InvalidJobRequest("payload body input hash does not match the payload metadata")
+        if data.get("page_count") != payload.page_count:
+            raise InvalidJobRequest("payload body page count does not match the payload metadata")
+        try:
             payload_pages = data["pages"]
-        except (TypeError, ValueError, KeyError) as exc:
+        except KeyError as exc:
             raise InvalidJobRequest("payload is not a valid extraction document") from exc
         if not isinstance(payload_pages, list) or len(payload_pages) != len(pages):
             raise InvalidJobRequest("payload page count does not match the page set")
@@ -1626,7 +1659,12 @@ class JobStore:
             for row in rows:
                 if row.conf_state == 0 and self._confirm_in_txn(row.job_id, row.n):
                     confirmed += 1
-            removed = self._conn.execute(
+            removed = 0
+            for intent in plan.stale_pending:
+                removed += self._conn.execute(
+                    "DELETE FROM pending_ops WHERE intent = ?", (intent,)
+                ).rowcount
+            removed += self._conn.execute(
                 "DELETE FROM pending_ops WHERE base != ?", (self.head(),)
             ).rowcount
             for intent in plan.resolved_intents:

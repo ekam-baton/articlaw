@@ -28,14 +28,16 @@ from core.job_store import (
     InvalidJobRequest,
     JobReason,
     JobStore,
+    JobStoreCorruptError,
     JobView,
     PageCommit,
     PayloadCommit,
     ReconcileResult,
 )
+from core.pdf import worker as worker_module
 from core.pdf.limits import ExtractionLimits
 from core.pdf.models import ExtractionResult, PageExtraction
-from core.pdf.payload import dump_extraction, load_extraction
+from core.pdf.payload import canonical_json_bytes, dump_extraction, load_extraction
 from core.pdf.supervisor import PdfExtractionSupervisor
 from core.state_machine import JobState
 from tests.support import ingest_fixtures as fx
@@ -597,6 +599,129 @@ def test_supervisor_rejects_different_key_on_extracted_job(tmp_path: Path) -> No
     assert store.get_job(job_id).state is S.EXTRACTED
     assert len(store.transitions(job_id)) == 3
     assert store.get_extraction(job_id).payload_sha256 == before
+
+
+def _tampered_payload_body(
+    view: InputView,
+    result: ExtractionResult,
+    mutate: Callable[[dict[str, object]], None],
+) -> PayloadCommit:
+    blob, _ = dump_extraction(result)
+    data = json.loads(blob)
+    mutate(data)
+    body = canonical_json_bytes(data)
+    return PayloadCommit(
+        view.input_sha256, result.page_count, hashlib.sha256(body).hexdigest(), body
+    )
+
+
+def test_commit_extraction_rejects_payload_body_provenance_mismatch(tmp_path: Path) -> None:
+    store, _, job_id, view = _setup(tmp_path)
+    result = _result(view)
+    pages = _pages()
+    for field, value in (
+        ("input_sha256", "0" * 64),
+        ("page_count", result.page_count + 1),
+    ):
+        payload = _tampered_payload_body(
+            view,
+            result,
+            lambda data, field=field, value=value: data.__setitem__(field, value),
+        )
+        with pytest.raises(InvalidJobRequest):
+            store.commit_extraction(
+                job_id,
+                key=f"extract-{field}",
+                actor="worker",
+                pages=pages,
+                payload=payload,
+            )
+    assert store.get_job(job_id).state is S.INGESTED
+    assert _rows(store, "job_pages") == 0
+    assert _rows(store, "job_payloads") == 0
+
+
+def test_get_extraction_rejects_tampered_page_rows_and_payload(tmp_path: Path) -> None:
+    store, _, job_id, view = _setup(tmp_path)
+    _commit(store, job_id, view)
+    store._conn.execute(
+        "UPDATE job_pages SET decision = 'OCR' WHERE job_id = ? AND page = 1",
+        (job_id,),
+    )
+    with pytest.raises(JobStoreCorruptError):
+        store.get_extraction(job_id)
+
+    store._conn.execute(
+        "UPDATE job_pages SET decision = 'NATIVE' WHERE job_id = ? AND page = 1",
+        (job_id,),
+    )
+    tampered = b"tampered payload"
+    store._conn.execute(
+        "UPDATE job_payloads SET payload = ?, payload_sha256 = ? WHERE job_id = ?",
+        (tampered, hashlib.sha256(tampered).hexdigest(), job_id),
+    )
+    with pytest.raises(JobStoreCorruptError):
+        store.get_extraction(job_id)
+
+
+def test_after_phase1_crash_reconcile_removes_stale_pending(tmp_path: Path) -> None:
+    state = {"armed": False}
+    store, _, job_id, view = _setup(tmp_path, fault_hook=_armed_crash_hook(state, "after_phase1"))
+    payload = _payload(view, _result(view))
+    state["armed"] = True
+    with pytest.raises(SimulatedCrash):
+        store.commit_extraction(
+            job_id,
+            key="extract-1",
+            actor="worker",
+            pages=_pages(),
+            payload=payload,
+        )
+    state["armed"] = False
+    store.close()
+
+    store2, _, _ = fx.workspace(tmp_path)
+    assert store2.get_job(job_id).state is S.INGESTED
+    assert _rows(store2, "job_pages") == 0
+    assert _rows(store2, "job_payloads") == 0
+    assert _rows(store2, "pending_ops") == 1
+    assert store2.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=1)
+    assert _rows(store2, "pending_ops") == 0
+
+    out = store2.commit_extraction(
+        job_id,
+        key="extract-1",
+        actor="worker",
+        pages=_pages(),
+        payload=payload,
+    )
+    assert out.state is S.EXTRACTED
+    assert store2.reconcile() == ReconcileResult(aborted=0, confirmed=0, pending_removed=0)
+
+
+def test_worker_uses_private_copy_when_input_is_replaced(tmp_path: Path, monkeypatch) -> None:
+    _require_pdfminer()
+    original = fx.pdf(2)
+    replacement = fx.pdf(3)
+    path = tmp_path / "input.pdf"
+    path.write_bytes(original)
+    sha = hashlib.sha256(original).hexdigest()
+    real_extract = worker_module.extract_pages
+
+    def racing(pdf_path: Path, **kwargs: object) -> ExtractionResult:
+        assert hashlib.sha256(pdf_path.read_bytes()).hexdigest() == sha
+        path.write_bytes(replacement)
+        return real_extract(pdf_path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(worker_module, "extract_pages", racing)
+    result = worker_module.run_extraction_worker(
+        path,
+        input_sha256=sha,
+        input_size=len(original),
+        expected_page_count=2,
+        limits=ExtractionLimits(),
+    )
+    assert result.page_count == 2
 
 
 def test_worker_cli_json_contract(tmp_path: Path) -> None:

@@ -10,8 +10,11 @@ or CPU, so this is not a sandbox and no memory/network isolation is claimed.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -37,23 +40,29 @@ class WorkerFailure(PdfError):
         super().__init__(reason_code)
 
 
-def _sha256_file(path: Path) -> tuple[str, int]:
-    digest = hashlib.sha256()
-    size = 0
-    with path.open("rb") as handle:
-        while chunk := handle.read(_CHUNK):
-            size += len(chunk)
-            digest.update(chunk)
-    return digest.hexdigest(), size
+@contextlib.contextmanager
+def _verified_input_copy(path: Path, expected_sha256: str, expected_size: int) -> Iterator[Path]:
+    """Yield a private verified copy of the staged input.
 
-
-def _verify_input_file(path: Path, expected_sha256: str, expected_size: int) -> None:
-    try:
-        actual_sha256, actual_size = _sha256_file(path)
-    except OSError:
-        raise WorkerFailure("input_unavailable") from None
-    if actual_sha256 != expected_sha256 or actual_size != expected_size:
-        raise WorkerFailure("input_unavailable")
+    The copy is written and hashed from one source handle, then parsed from that private
+    copy. Replacing the original path after verification cannot change what the parser
+    reads; the temporary directory is removed on every exit path.
+    """
+    with tempfile.TemporaryDirectory(prefix="t009-worker-") as directory:
+        copy = Path(directory) / "input.pdf"
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with path.open("rb") as source, copy.open("xb") as target:
+                while chunk := source.read(_CHUNK):
+                    target.write(chunk)
+                    size += len(chunk)
+                    digest.update(chunk)
+        except OSError:
+            raise WorkerFailure("input_unavailable") from None
+        if digest.hexdigest() != expected_sha256 or size != expected_size:
+            raise WorkerFailure("input_unavailable")
+        yield copy
 
 
 def run_extraction_worker(
@@ -65,16 +74,16 @@ def run_extraction_worker(
     limits: ExtractionLimits,
 ) -> ExtractionResult:
     """Extract, classify and validate one staged PDF, returning a complete result."""
-    _verify_input_file(pdf_path, input_sha256, input_size)
-    result = extract_pages(
-        pdf_path,
-        input_sha256=input_sha256,
-        expected_page_count=expected_page_count,
-        input_size=input_size,
-        limits=limits,
-    )
-    validate_extraction_limits(result, input_size, limits)
-    return result
+    with _verified_input_copy(pdf_path, input_sha256, input_size) as verified_path:
+        result = extract_pages(
+            verified_path,
+            input_sha256=input_sha256,
+            expected_page_count=expected_page_count,
+            input_size=input_size,
+            limits=limits,
+        )
+        validate_extraction_limits(result, input_size, limits)
+        return result
 
 
 def _emit_error(reason: str, error_type: str, **details: object) -> None:
