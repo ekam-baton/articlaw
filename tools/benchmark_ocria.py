@@ -18,6 +18,7 @@ separate. On POSIX the ru_maxrss peak is used; on Windows a psapi poller is used
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import json
 import os
@@ -180,6 +181,129 @@ class _MemoryMonitor:
         return counters.WorkingSetSize / (1024 * 1024)
 
 
+class _WorkerMemoryMonitor:
+    """Peak working set of the OCR worker child process (or fallback parent)."""
+
+    def __init__(self) -> None:
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._peak_mb = 0.0
+        self._observed = False
+
+    def start(self) -> None:
+        if sys.platform == "win32":
+            self._thread = threading.Thread(target=self._poll, daemon=True)
+            self._thread.start()
+        else:
+            self._peak_mb = self._child_peak_mb()
+            self._observed = self._peak_mb > 0.0
+
+    def stop(self) -> None:
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=2.0)
+            self._peak_mb = max(self._peak_mb, self._child_peak_mb())
+            self._observed = self._observed or self._peak_mb > 0.0
+        else:
+            self._peak_mb = max(self._peak_mb, self._child_peak_mb())
+            self._observed = self._observed or self._peak_mb > 0.0
+
+    def peak_mb(self) -> float:
+        return self._peak_mb
+
+    def observed(self) -> bool:
+        return self._observed
+
+    def _poll(self) -> None:
+        while not self._stop.wait(0.05):
+            self._peak_mb = max(self._peak_mb, self._child_peak_mb())
+            self._observed = self._observed or self._peak_mb > 0.0
+
+    def _child_peak_mb(self) -> float:
+        if sys.platform == "win32":
+            return self._windows_child_peak_mb()
+        return self._posix_child_peak_mb()
+
+    def _posix_child_peak_mb(self) -> float:
+        peak = 0.0
+        proc = Path("/proc")
+        try:
+            entries = list(proc.iterdir())
+        except OSError:
+            return 0.0
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                status = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if f"PPid:\t{os.getpid()}" not in status:
+                continue
+            for line in status.splitlines():
+                if line.startswith("VmHWM:"):
+                    with contextlib.suppress(IndexError, ValueError):
+                        peak = max(peak, int(line.split()[1]) / 1024)
+                    break
+        return peak
+
+    def _windows_child_peak_mb(self) -> float:
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_ulong),
+                ("cntUsage", ctypes.c_ulong),
+                ("th32ProcessID", ctypes.c_ulong),
+                ("th32DefaultHeapID", ctypes.c_ulong),
+                ("th32ModuleID", ctypes.c_ulong),
+                ("cntThreads", ctypes.c_ulong),
+                ("th32ParentProcessID", ctypes.c_ulong),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_ulong),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        class _COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if snapshot == -1:
+            return 0.0
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            if not psapi.Process32FirstW(snapshot, ctypes.byref(entry)):  # type: ignore[attr-defined]
+                return 0.0
+            peak = 0.0
+            while True:
+                if entry.th32ParentProcessID == os.getpid():
+                    counters = _COUNTERS()
+                    counters.cb = ctypes.sizeof(_COUNTERS)
+                    if psapi.GetProcessMemoryInfo(  # type: ignore[attr-defined]
+                        kernel32.OpenProcess(0x0010 | 0x0400, False, entry.th32ProcessID),
+                        ctypes.byref(counters),
+                        ctypes.c_ulong(counters.cb),
+                    ):
+                        peak = max(peak, counters.WorkingSetSize / (1024 * 1024))
+                if not psapi.Process32NextW(snapshot, ctypes.byref(entry)):  # type: ignore[attr-defined]
+                    break
+            return peak
+        finally:
+            kernel32.CloseHandle(snapshot)  # type: ignore[attr-defined]
+
+
 def _engine_for(args: argparse.Namespace) -> LiteParseOcrEngine:
     return LiteParseOcrEngine(
         use_worker=not args.in_process,
@@ -212,7 +336,9 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             "run the explicit install command and pull ocria-nano first."
         )
 
-    monitor = _MemoryMonitor()
+    monitor: _MemoryMonitor | _WorkerMemoryMonitor = (
+        _MemoryMonitor() if args.in_process else _WorkerMemoryMonitor()
+    )
     timings: list[float] = []
     try:
         monitor.start()
@@ -268,12 +394,16 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         "memory_scope": (
             "in-process engine/OCR process (current process)"
             if args.in_process
-            else "benchmark parent process; worker child memory not measured"
+            else (
+                "OCR worker child process (peak working set)"
+                if getattr(monitor, "observed", lambda: False)()
+                else "benchmark parent process; worker child not observed"
+            )
         ),
         "measurement_method": (
             "ru_maxrss (POSIX) / psapi working-set poll (Windows)"
             if args.in_process
-            else "benchmark parent process; worker child not measured"
+            else "POSIX /proc/VmHWM or Windows Toolhelp/GetProcessMemoryInfo worker-child peak"
         ),
     }
 
