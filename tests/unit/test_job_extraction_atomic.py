@@ -14,6 +14,8 @@ import os
 import stat
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
@@ -41,7 +43,11 @@ from core.pdf import worker as worker_module
 from core.pdf.limits import ExtractionLimits
 from core.pdf.models import ExtractionResult, PageExtraction
 from core.pdf.payload import canonical_json_bytes, dump_extraction, load_extraction
-from core.pdf.supervisor import PdfExtractionSupervisor, reconcile_job_scratch
+from core.pdf.supervisor import (
+    PdfExtractionSupervisor,
+    ScratchReconciliationResult,
+    reconcile_job_scratch,
+)
 from core.state_machine import JobState
 from tests.support import ingest_fixtures as fx
 from tests.support.job_fixtures import SimulatedCrash, crash_at
@@ -638,15 +644,95 @@ def test_supervisor_cleanup_failure_is_visible_and_reconcilable(
     assert out.cleanup_error.work_root == leftovers[0]
 
     # The first reconciliation also reports the injected failure; the next one recovers.
-    failed = reconcile_job_scratch(store, job_id)
+    failed = reconcile_job_scratch(store, job_id, active_work_roots=())
     assert failed.removed == ()
     assert len(failed.errors) == 1
     assert failed.errors[0].work_root == leftovers[0]
 
-    recovered = reconcile_job_scratch(store, job_id)
+    recovered = reconcile_job_scratch(store, job_id, active_work_roots=())
     assert [p.name for p in recovered.removed] == [leftovers[0].name]
     assert recovered.errors == ()
     assert list(scratch.glob("t009-worker-*")) == []
+
+
+@pytest.mark.parametrize("bad_job_id", ["../outside", "a/b", ""])
+def test_reconcile_rejects_invalid_job_id(tmp_path: Path, bad_job_id: str) -> None:
+    store, audit, job_id, view = _setup(tmp_path)
+    outside_scratch = tmp_path / "outside" / "scratch"
+    outside_scratch.mkdir(parents=True)
+    outside_root = outside_scratch / ("t009-worker-" + "a" * 32)
+    outside_root.mkdir()
+    with pytest.raises(InvalidJobRequest):
+        reconcile_job_scratch(store, bad_job_id, active_work_roots=())
+    assert outside_root.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation requires privileges")
+def test_reconcile_rejects_scratch_symlink_escape(tmp_path: Path) -> None:
+    store, audit, job_id, view = _setup(tmp_path)
+    scratch = tmp_path / "jobs" / job_id / "scratch"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_root = outside / ("t009-worker-" + "b" * 32)
+    outside_root.mkdir()
+    if scratch.exists():
+        scratch.rmdir()
+    os.symlink(outside, scratch, target_is_directory=True)
+    result = reconcile_job_scratch(store, job_id, active_work_roots=())
+    assert result.removed == ()
+    assert len(result.errors) == 1
+    assert outside_root.exists()
+
+
+def test_reconcile_leaves_live_worker_root_alone(tmp_path: Path, monkeypatch) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    scratch = tmp_path / "jobs" / job_id / "scratch"
+    observed = tmp_path / "observed.json"
+    monkeypatch.setenv("ARTICLAW_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
+    monkeypatch.setenv("T009_OBSERVED", str(observed))
+    script_path = tmp_path / "slow_copy_worker.py"
+    script_path.write_text(_SLOW_COPY_WORKER)
+    supervisor = PdfExtractionSupervisor(
+        store,
+        timeout=3,
+        worker_command=(sys.executable, str(script_path)),
+    )
+    result_holder: dict[str, ScratchReconciliationResult] = {}
+    live_root_holder: dict[str, Path] = {}
+    live_exists_holder: dict[str, bool] = {}
+    reconcile_errors: list[BaseException] = []
+
+    def reconcile_worker() -> None:
+        try:
+            deadline = time.monotonic() + 10
+            while not observed.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert observed.exists(), "live worker did not start"
+            live_root = Path(json.loads(observed.read_text())["work_root"])
+            assert live_root.parent == scratch
+            result = supervisor.reconcile_scratch(job_id)
+            assert result.removed == ()
+            assert result.skipped == (live_root,)
+            assert result.errors == ()
+            assert live_root.exists()
+            live_root_holder["root"] = live_root
+            live_exists_holder["exists"] = True
+            result_holder["result"] = result
+        except BaseException as exc:  # noqa: BLE001 - test diagnostics
+            reconcile_errors.append(exc)
+
+    reconcile_thread = threading.Thread(target=reconcile_worker, daemon=True)
+    reconcile_thread.start()
+    out = supervisor.run(job_id, _input_path(tmp_path, job_id, view), key="extract-live")
+    reconcile_thread.join(timeout=10)
+    assert not reconcile_thread.is_alive()
+    assert reconcile_errors == []
+    assert "result" in result_holder
+    assert "root" in live_root_holder
+    assert live_exists_holder["exists"] is True
+    assert out.cleanup_error is None
+    assert not live_root_holder["root"].exists()
 
 
 def test_supervisor_success_commits_native_pages_and_payload(tmp_path: Path) -> None:

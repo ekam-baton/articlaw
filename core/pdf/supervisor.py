@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ from core.job_store import (
     JobView,
     PageCommit,
     PayloadCommit,
+    _check_job_id,
 )
 from core.pdf.errors import OutputLimitExceeded, PageCountMismatch
 from core.pdf.limits import ExtractionLimits, validate_extraction_limits
@@ -85,11 +87,34 @@ class ScratchReconciliationResult:
 
     removed: tuple[Path, ...] = ()
     errors: tuple[WorkerCleanupError, ...] = ()
+    skipped: tuple[Path, ...] = ()
 
 
-def reconcile_job_scratch(store: JobStore, job_id: str) -> ScratchReconciliationResult:
-    """Remove leftover worker work roots for one job, reporting failures explicitly."""
-    scratch = store.workspace / "jobs" / job_id / "scratch"
+def reconcile_job_scratch(
+    store: JobStore,
+    job_id: str,
+    *,
+    active_work_roots: Iterable[Path],
+) -> ScratchReconciliationResult:
+    """Remove abandoned worker work roots for one job, skipping active roots.
+
+    The job ID is validated with JobStore's rules, the resolved scratch path must stay
+    under the workspace jobs directory, and roots in ``active_work_roots`` are skipped
+    rather than deleted.
+    """
+    job_id = _check_job_id(job_id)
+    jobs_root = store.workspace / "jobs"
+    scratch = jobs_root / job_id / "scratch"
+    try:
+        jobs_root_resolved = jobs_root.resolve(strict=False)
+        scratch_resolved = scratch.resolve(strict=False)
+    except OSError as exc:
+        return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
+    if not scratch_resolved.is_relative_to(jobs_root_resolved):
+        return ScratchReconciliationResult(
+            errors=(WorkerCleanupError(scratch, OSError("scratch path escapes jobs directory")),)
+        )
+    active = {Path(root).resolve() for root in active_work_roots}
     try:
         children = list(scratch.iterdir())
     except FileNotFoundError:
@@ -97,16 +122,25 @@ def reconcile_job_scratch(store: JobStore, job_id: str) -> ScratchReconciliation
     except OSError as exc:
         return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
     removed: list[Path] = []
+    skipped: list[Path] = []
     errors: list[WorkerCleanupError] = []
     for child in children:
         if not (child.is_dir() and _WORKER_ROOT_RE.fullmatch(child.name)):
+            continue
+        try:
+            child_resolved = child.resolve(strict=False)
+        except OSError as exc:
+            errors.append(WorkerCleanupError(child, exc))
+            continue
+        if child_resolved in active:
+            skipped.append(child)
             continue
         error = _remove_work_root(child)
         if error is None:
             removed.append(child)
         else:
             errors.append(error)
-    return ScratchReconciliationResult(tuple(removed), tuple(errors))
+    return ScratchReconciliationResult(tuple(removed), tuple(errors), tuple(skipped))
 
 
 def _failure_from_error(error: object) -> WorkerFailure:
@@ -195,6 +229,7 @@ class PdfExtractionSupervisor:
         self._timeout = float(timeout)
         self._limits = limits or ExtractionLimits()
         self._worker_command = tuple(worker_command) if worker_command is not None else None
+        self._active_work_roots: set[Path] = set()
 
     def run(
         self,
@@ -210,6 +245,7 @@ class PdfExtractionSupervisor:
             raise IllegalTransition("extraction requires an INGESTED or unconfirmed EXTRACTED job")
 
         work_root = self._new_worker_root(job_id)
+        self._active_work_roots.add(work_root)
         proc: subprocess.Popen[str] | None = None
         result: ExtractionResult | None = None
         failure: WorkerFailure | None = None
@@ -239,6 +275,7 @@ class PdfExtractionSupervisor:
                 with suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=5)
             cleanup_error = _remove_work_root(work_root)
+            self._active_work_roots.discard(work_root)
 
         if failure is not None:
             if state.state is not JobState.INGESTED:
@@ -307,6 +344,14 @@ class PdfExtractionSupervisor:
         )
         return ExtractionOutcome(
             job_id, result, self._store.get_job(job_id), cleanup_error=cleanup_error
+        )
+
+    def reconcile_scratch(self, job_id: str) -> ScratchReconciliationResult:
+        """Remove abandoned worker roots for one job, skipping roots this supervisor has active."""
+        return reconcile_job_scratch(
+            self._store,
+            job_id,
+            active_work_roots=self._active_work_roots,
         )
 
     def _new_worker_root(self, job_id: str) -> Path:
