@@ -147,10 +147,12 @@ def _reconcile_job_scratch_locked(
 ) -> ScratchReconciliationResult:
     """Remove abandoned worker work roots while holding both locks.
 
-    The worker lock is held by a worker for its lifetime; the job lock is held by the
-    supervisor. Both must be free before a root can be removed. ``hold_seconds`` is a
-    test-only delay after acquiring both locks before cleanup; the public entry point
-    uses zero so production cleanup starts immediately.
+    The job lock is held by the supervisor and the worker lock by the worker. The
+    job lock is acquired first so a live supervisor (including one whose worker is
+    still starting) always wins and no root is removed while it is running. Both
+    must be free before a root can be removed. ``hold_seconds`` is a test-only
+    delay after acquiring both locks before cleanup; the public entry point uses
+    zero so production cleanup starts immediately.
     """
     job_id = _check_job_id(job_id)
     jobs_root = store.workspace / "jobs"
@@ -169,14 +171,14 @@ def _reconcile_job_scratch_locked(
         active.update(Path(root).resolve() for root in _ACTIVE_JOB_ROOTS.get(job_id, ()))
 
     job_dir = jobs_root / job_id
-    worker_lock = JobLock(job_dir / "worker.lock")
-    if not worker_lock.acquire():
-        # A worker is still alive even if its supervisor died; delete nothing.
+    job_lock = JobLock(job_dir / "active.lock")
+    if not job_lock.acquire():
+        # A supervisor is still running; delete nothing.
         return _skipped_worker_roots(scratch)
     try:
-        job_lock = JobLock(job_dir / "active.lock")
-        if not job_lock.acquire():
-            # A supervisor is still running; delete nothing.
+        worker_lock = JobLock(job_dir / "worker.lock")
+        if not worker_lock.acquire():
+            # A worker is still alive even if its supervisor died; delete nothing.
             return _skipped_worker_roots(scratch)
         try:
             if hold_seconds > 0:
@@ -208,9 +210,9 @@ def _reconcile_job_scratch_locked(
                     errors.append(error)
             return ScratchReconciliationResult(tuple(removed), tuple(errors), tuple(skipped))
         finally:
-            job_lock.release()
+            worker_lock.release()
     finally:
-        worker_lock.release()
+        job_lock.release()
 
 
 def reconcile_job_scratch(
