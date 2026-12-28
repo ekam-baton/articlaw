@@ -17,6 +17,7 @@ jobs:
   quality:
     name: lint, types, tests, secret scan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -44,6 +45,7 @@ jobs:
   core-without-optional-deps:
     name: core-without-optional-deps
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
