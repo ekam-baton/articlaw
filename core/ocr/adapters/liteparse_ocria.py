@@ -171,8 +171,7 @@ def _parse_page_json(
             page_number=page.page_number,
             engine_id=engine_id,
             install_hint=(
-                "The effective LiteParse backend is not OCRia; "
-                "refusing to return OCR text."
+                "The effective LiteParse backend is not OCRia; refusing to return OCR text."
             ),
         )
 

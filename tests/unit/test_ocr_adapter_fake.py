@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from core.ocr.adapters.liteparse_ocria import LiteParseOcrEngine
+from core.ocr.adapters.registry import build_engine
 from core.ocr.models import (
     OcrFailure,
     OcrLine,
@@ -113,7 +113,7 @@ def test_fake_liteparse_success_and_provenance(tmp_path: Path, monkeypatch) -> N
     result = _result()
     _install_fake_liteparse(monkeypatch, _data(result))
 
-    engine = LiteParseOcrEngine()
+    engine = build_engine()
     assert engine.availability() == "INSTALLED"
     output = engine.recognise(page, OcrOptions())
     assert output.text == "OCRIA-OK"
@@ -127,7 +127,7 @@ def test_backend_mismatch_raises_without_fallback(tmp_path: Path, monkeypatch) -
     page = _page(tmp_path)
     _install_fake_liteparse(monkeypatch, _data(_result(), backend="tesseract"))
 
-    engine = LiteParseOcrEngine()
+    engine = build_engine()
     with pytest.raises(OcrFailure) as exc:
         engine.recognise(page, OcrOptions())
     assert exc.value.reason_code == "UNSUPPORTED"
@@ -138,7 +138,7 @@ def test_malformed_json_raises_typed_failure(tmp_path: Path, monkeypatch) -> Non
     page = _page(tmp_path)
     _install_fake_liteparse(monkeypatch, {})
 
-    engine = LiteParseOcrEngine()
+    engine = build_engine()
     with pytest.raises(OcrFailure) as exc:
         engine.recognise(page, OcrOptions())
     assert exc.value.reason_code == "MALFORMED"
@@ -152,7 +152,7 @@ def test_empty_result_raises_typed_failure(tmp_path: Path, monkeypatch) -> None:
     empty["lines"] = []
     _install_fake_liteparse(monkeypatch, empty)
 
-    engine = LiteParseOcrEngine()
+    engine = build_engine()
     with pytest.raises(OcrFailure) as exc:
         engine.recognise(page, OcrOptions())
     assert exc.value.reason_code == "EMPTY"
@@ -161,7 +161,7 @@ def test_empty_result_raises_typed_failure(tmp_path: Path, monkeypatch) -> None:
 def test_not_installed_and_model_missing(tmp_path: Path, monkeypatch) -> None:
     page = _page(tmp_path)
     monkeypatch.setitem(sys.modules, "liteparse", None)
-    engine = LiteParseOcrEngine()
+    engine = build_engine()
     assert engine.availability() == "NOT_INSTALLED"
     with pytest.raises(OcrFailure) as exc:
         engine.recognise(page, OcrOptions())
