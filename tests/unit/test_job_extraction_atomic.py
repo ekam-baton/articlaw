@@ -735,6 +735,88 @@ def test_reconcile_leaves_live_worker_root_alone(tmp_path: Path, monkeypatch) ->
     assert not live_root_holder["root"].exists()
 
 
+def test_second_process_reconcile_leaves_live_worker_root_alone(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    observed = tmp_path / "observed.json"
+    monkeypatch.setenv("ARTICLAW_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
+    monkeypatch.setenv("T009_OBSERVED", str(observed))
+    script_path = tmp_path / "slow_copy_worker.py"
+    script_path.write_text(_SLOW_COPY_WORKER)
+    supervisor = PdfExtractionSupervisor(
+        store,
+        timeout=3,
+        worker_command=(sys.executable, str(script_path)),
+    )
+    child_script = tmp_path / "reconcile_child.py"
+    child_script.write_text(
+        """import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from core.pdf.supervisor import reconcile_job_scratch
+
+workspace = Path(sys.argv[1])
+job_id = sys.argv[2]
+observed = Path(sys.argv[3])
+deadline = time.monotonic() + 10
+while not observed.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+assert observed.exists(), "live worker did not start"
+root = Path(json.loads(observed.read_text())["work_root"])
+result = reconcile_job_scratch(
+    SimpleNamespace(workspace=workspace), job_id, active_work_roots=()
+)
+print(
+    json.dumps(
+        {
+            "root": str(root),
+            "live_exists": root.exists(),
+            "removed": [str(path) for path in result.removed],
+            "skipped": [str(path) for path in result.skipped],
+            "errors": [str(error) for error in result.errors],
+        }
+    )
+)
+"""
+    )
+    env = {
+        **os.environ,
+        "ARTICLAW_REPO_ROOT": str(Path(__file__).resolve().parents[2]),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2])
+        + os.pathsep
+        + os.environ.get("PYTHONPATH", ""),
+    }
+    child = subprocess.Popen(  # noqa: S603 - test-controlled child script and paths
+        [
+            sys.executable,
+            str(child_script),
+            str(store.workspace),
+            job_id,
+            str(observed),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    out = supervisor.run(job_id, _input_path(tmp_path, job_id, view), key="extract-live-child")
+    stdout, stderr = child.communicate(timeout=10)
+    assert child.returncode == 0, stderr
+    data = json.loads(stdout)
+    live_root = Path(data["root"])
+    assert data["live_exists"] is True
+    assert data["removed"] == []
+    assert str(live_root) in data["skipped"]
+    assert data["errors"] == []
+    assert out.cleanup_error is None
+    assert not live_root.exists()
+
+
 def test_supervisor_success_commits_native_pages_and_payload(tmp_path: Path) -> None:
     _require_pdfminer()
     pytest.importorskip("reportlab.pdfgen")

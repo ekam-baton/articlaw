@@ -17,6 +17,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -58,6 +60,135 @@ class WorkerCleanupError(Exception):
 
 
 _WORKER_ROOT_RE = re.compile(r"^t009-worker-[0-9a-f]{32}$")
+
+
+_ACTIVE_JOB_ROOTS: dict[str, set[Path]] = {}
+_ACTIVE_REGISTRY_LOCK = threading.Lock()
+
+
+def _register_active_root(job_id: str, work_root: Path) -> None:
+    with _ACTIVE_REGISTRY_LOCK:
+        _ACTIVE_JOB_ROOTS.setdefault(job_id, set()).add(work_root)
+
+
+def _unregister_active_root(job_id: str, work_root: Path) -> None:
+    with _ACTIVE_REGISTRY_LOCK:
+        roots = _ACTIVE_JOB_ROOTS.get(job_id)
+        if roots is None:
+            return
+        roots.discard(work_root)
+        if not roots:
+            _ACTIVE_JOB_ROOTS.pop(job_id, None)
+
+
+_LEASE_TTL = 30.0
+_LEASE_HEARTBEAT = 10.0
+
+
+def _read_lease(path: Path) -> dict[str, object] | None:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    expires_at = data.get("expires_at")
+    if not isinstance(expires_at, (int, float)):
+        return None
+    if float(expires_at) <= time.time():
+        return None
+    return data
+
+
+def _write_lease(path: Path, token: str, expires_at: float) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {"token": token, "pid": os.getpid(), "expires_at": expires_at},
+        separators=(",", ":"),
+    )
+    temp = path.with_name(f"{path.name}.{token}.tmp")
+    temp.write_text(payload, encoding="utf-8")
+    os.replace(temp, path)
+
+
+def _acquire_job_lease(path: Path, ttl: float = _LEASE_TTL) -> str | None:
+    for _ in range(20):
+        if _read_lease(path) is not None:
+            return None
+        token = secrets.token_hex(16)
+        try:
+            _write_lease(path, token, time.time() + ttl)
+        except OSError:
+            continue
+        current = _read_lease(path)
+        if current is not None and current.get("token") == token:
+            return token
+        return None
+    return None
+
+
+def _release_job_lease(path: Path, token: str) -> None:
+    current = _read_lease(path)
+    if current is None or current.get("token") != token:
+        return
+    with suppress(OSError):
+        path.unlink()
+
+
+def _cleanup_work_root(
+    root: Path | None,
+    job_id: str,
+    active_roots: set[Path],
+) -> WorkerCleanupError | None:
+    if root is None:
+        return None
+    error = _remove_work_root(root)
+    active_roots.discard(root)
+    _unregister_active_root(job_id, root)
+    return error
+
+
+class _JobLeaseHandle:
+    """Lease held for the duration of a worker run, renewed by a heartbeat."""
+
+    def __init__(self, path: Path, ttl: float = _LEASE_TTL) -> None:
+        self._path = path
+        self._ttl = ttl
+        self._token: str | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def acquire(self) -> bool:
+        token = _acquire_job_lease(self._path, self._ttl)
+        if token is None:
+            return False
+        self._token = token
+        self._thread = threading.Thread(target=self._heartbeat, daemon=True)
+        self._thread.start()
+        return True
+
+    def _heartbeat(self) -> None:
+        while not self._stop.wait(_LEASE_HEARTBEAT):
+            token = self._token
+            if token is None:
+                return
+            try:
+                _write_lease(self._path, token, time.time() + self._ttl)
+            except OSError:
+                return
+
+    def release(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=_LEASE_HEARTBEAT * 2)
+        token = self._token
+        self._token = None
+        if token is not None:
+            _release_job_lease(self._path, token)
 
 
 def _remove_work_root(work_root: Path) -> WorkerCleanupError | None:
@@ -115,32 +246,53 @@ def reconcile_job_scratch(
             errors=(WorkerCleanupError(scratch, OSError("scratch path escapes jobs directory")),)
         )
     active = {Path(root).resolve() for root in active_work_roots}
-    try:
-        children = list(scratch.iterdir())
-    except FileNotFoundError:
-        return ScratchReconciliationResult()
-    except OSError as exc:
-        return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
-    removed: list[Path] = []
-    skipped: list[Path] = []
-    errors: list[WorkerCleanupError] = []
-    for child in children:
-        if not (child.is_dir() and _WORKER_ROOT_RE.fullmatch(child.name)):
-            continue
+    with _ACTIVE_REGISTRY_LOCK:
+        active.update(Path(root).resolve() for root in _ACTIVE_JOB_ROOTS.get(job_id, ()))
+
+    job_dir = jobs_root / job_id
+    lease_path = job_dir / "active.lock"
+    token = _acquire_job_lease(lease_path)
+    if token is None:
+        # Another supervisor holds the job lease for a live run; delete nothing.
         try:
-            child_resolved = child.resolve(strict=False)
+            children = list(scratch.iterdir())
+        except FileNotFoundError:
+            return ScratchReconciliationResult()
         except OSError as exc:
-            errors.append(WorkerCleanupError(child, exc))
-            continue
-        if child_resolved in active:
-            skipped.append(child)
-            continue
-        error = _remove_work_root(child)
-        if error is None:
-            removed.append(child)
-        else:
-            errors.append(error)
-    return ScratchReconciliationResult(tuple(removed), tuple(errors), tuple(skipped))
+            return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
+        skipped_roots = tuple(
+            child for child in children if child.is_dir() and _WORKER_ROOT_RE.fullmatch(child.name)
+        )
+        return ScratchReconciliationResult((), (), skipped_roots)
+    try:
+        try:
+            children = list(scratch.iterdir())
+        except FileNotFoundError:
+            return ScratchReconciliationResult()
+        except OSError as exc:
+            return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
+        removed: list[Path] = []
+        skipped: list[Path] = []
+        errors: list[WorkerCleanupError] = []
+        for child in children:
+            if not (child.is_dir() and _WORKER_ROOT_RE.fullmatch(child.name)):
+                continue
+            try:
+                child_resolved = child.resolve(strict=False)
+            except OSError as exc:
+                errors.append(WorkerCleanupError(child, exc))
+                continue
+            if child_resolved in active:
+                skipped.append(child)
+                continue
+            error = _remove_work_root(child)
+            if error is None:
+                removed.append(child)
+            else:
+                errors.append(error)
+        return ScratchReconciliationResult(tuple(removed), tuple(errors), tuple(skipped))
+    finally:
+        _release_job_lease(lease_path, token)
 
 
 def _failure_from_error(error: object) -> WorkerFailure:
@@ -244,38 +396,52 @@ class PdfExtractionSupervisor:
         if state.state not in (JobState.INGESTED, JobState.EXTRACTED):
             raise IllegalTransition("extraction requires an INGESTED or unconfirmed EXTRACTED job")
 
-        work_root = self._new_worker_root(job_id)
-        self._active_work_roots.add(work_root)
+        lease = _JobLeaseHandle(self._job_lock_path(job_id))
+        if not lease.acquire():
+            raise IllegalTransition("job lease is held by another supervisor")
+        root_path: Path | None = None
+        cleanup_done = False
         proc: subprocess.Popen[str] | None = None
         result: ExtractionResult | None = None
         failure: WorkerFailure | None = None
         cleanup_error: WorkerCleanupError | None = None
         try:
-            proc = self._spawn(view, input_path, work_root)
+            root_path = self._new_worker_root_path(job_id)
+            _register_active_root(job_id, root_path)
+            self._create_worker_root(root_path)
+            self._active_work_roots.add(root_path)
             try:
-                stdout, _ = proc.communicate(timeout=self._timeout)
-            except subprocess.TimeoutExpired:
-                self._kill(proc)
-                failure = WorkerFailure("timeout", JobReason.WORKER_INTERRUPTED)
-            else:
-                payload = _parse_worker_result(stdout)
-                if proc.returncode != 0:
-                    if payload is not None and _error_payload(payload) is not None:
-                        failure = _failure_from_error(_error_payload(payload))
-                    else:
-                        failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
-                elif payload is None:
-                    failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
-                else:
-                    result, failure = _result_from_payload(payload, view, self._limits)
-        finally:
-            if proc is not None:
-                if proc.poll() is None:
+                proc = self._spawn(view, input_path, root_path)
+                try:
+                    stdout, _ = proc.communicate(timeout=self._timeout)
+                except subprocess.TimeoutExpired:
                     self._kill(proc)
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=5)
-            cleanup_error = _remove_work_root(work_root)
-            self._active_work_roots.discard(work_root)
+                    failure = WorkerFailure("timeout", JobReason.WORKER_INTERRUPTED)
+                else:
+                    payload = _parse_worker_result(stdout)
+                    if proc.returncode != 0:
+                        if payload is not None and _error_payload(payload) is not None:
+                            failure = _failure_from_error(_error_payload(payload))
+                        else:
+                            failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+                    elif payload is None:
+                        failure = WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
+                    else:
+                        result, failure = _result_from_payload(payload, view, self._limits)
+            finally:
+                if proc is not None:
+                    if proc.poll() is None:
+                        self._kill(proc)
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=5)
+                cleanup_error = _cleanup_work_root(root_path, job_id, self._active_work_roots)
+                cleanup_done = True
+        finally:
+            if not cleanup_done and root_path is not None:
+                cleanup_error = (
+                    _cleanup_work_root(root_path, job_id, self._active_work_roots) or cleanup_error
+                )
+            lease.release()
 
         if failure is not None:
             if state.state is not JobState.INGESTED:
@@ -354,17 +520,22 @@ class PdfExtractionSupervisor:
             active_work_roots=self._active_work_roots,
         )
 
-    def _new_worker_root(self, job_id: str) -> Path:
-        """Create a private per-job work root below the workspace job scratch."""
+    def _job_lock_path(self, job_id: str) -> Path:
+        return self._store.workspace / "jobs" / job_id / "active.lock"
+
+    def _new_worker_root_path(self, job_id: str) -> Path:
+        """Return a unique per-job work-root path without creating it yet."""
         scratch = self._store.workspace / "jobs" / job_id / "scratch"
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         if os.name == "posix":
             os.chmod(scratch, 0o700)
-        work_root = scratch / f"t009-worker-{secrets.token_hex(16)}"
+        return scratch / f"t009-worker-{secrets.token_hex(16)}"
+
+    def _create_worker_root(self, work_root: Path) -> None:
+        """Create the worker work root after it is registered as active."""
         work_root.mkdir(mode=0o700)
         if os.name == "posix":
             os.chmod(work_root, 0o700)
-        return work_root
 
     def _spawn(
         self,
