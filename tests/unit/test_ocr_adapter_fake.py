@@ -11,14 +11,16 @@ from pathlib import Path
 
 import pytest
 
-from core.ocr.adapters.registry import build_engine
 from core.ocr.models import (
+    OcrEngine,
     OcrFailure,
     OcrLine,
     OcrOptions,
     OcrPageRef,
     OcrPageResult,
 )
+from core.ocr.ocria_registry import register
+from core.ocr.registry import DEFAULT_REGISTRY
 from core.pdf.models import BBox
 
 WORKER = r"""
@@ -28,6 +30,13 @@ from core.ocr.adapters.liteparse_ocria import _worker_main
 
 raise SystemExit(_worker_main())
 """
+
+
+register(DEFAULT_REGISTRY)
+
+
+def _engine() -> OcrEngine:
+    return DEFAULT_REGISTRY.get("liteparse-ocria")
 
 
 def _page(tmp_path: Path) -> OcrPageRef:
@@ -113,7 +122,7 @@ def test_fake_liteparse_success_and_provenance(tmp_path: Path, monkeypatch) -> N
     result = _result()
     _install_fake_liteparse(monkeypatch, _data(result))
 
-    engine = build_engine()
+    engine = _engine()
     assert engine.availability() == "INSTALLED"
     output = engine.recognise(page, OcrOptions())
     assert output.text == "OCRIA-OK"
@@ -127,7 +136,7 @@ def test_backend_mismatch_raises_without_fallback(tmp_path: Path, monkeypatch) -
     page = _page(tmp_path)
     _install_fake_liteparse(monkeypatch, _data(_result(), backend="tesseract"))
 
-    engine = build_engine()
+    engine = _engine()
     with pytest.raises(OcrFailure) as exc:
         engine.recognise(page, OcrOptions())
     assert exc.value.reason_code == "UNSUPPORTED"
@@ -138,7 +147,7 @@ def test_malformed_json_raises_typed_failure(tmp_path: Path, monkeypatch) -> Non
     page = _page(tmp_path)
     _install_fake_liteparse(monkeypatch, {})
 
-    engine = build_engine()
+    engine = _engine()
     with pytest.raises(OcrFailure) as exc:
         engine.recognise(page, OcrOptions())
     assert exc.value.reason_code == "MALFORMED"
@@ -152,7 +161,7 @@ def test_empty_result_raises_typed_failure(tmp_path: Path, monkeypatch) -> None:
     empty["lines"] = []
     _install_fake_liteparse(monkeypatch, empty)
 
-    engine = build_engine()
+    engine = _engine()
     with pytest.raises(OcrFailure) as exc:
         engine.recognise(page, OcrOptions())
     assert exc.value.reason_code == "EMPTY"
@@ -161,7 +170,7 @@ def test_empty_result_raises_typed_failure(tmp_path: Path, monkeypatch) -> None:
 def test_not_installed_and_model_missing(tmp_path: Path, monkeypatch) -> None:
     page = _page(tmp_path)
     monkeypatch.setitem(sys.modules, "liteparse", None)
-    engine = build_engine()
+    engine = _engine()
     assert engine.availability() == "NOT_INSTALLED"
     with pytest.raises(OcrFailure) as exc:
         engine.recognise(page, OcrOptions())

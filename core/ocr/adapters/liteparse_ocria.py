@@ -89,6 +89,13 @@ class LiteParseJsonClient:
         return data
 
 
+def _installed_engine_version() -> str:
+    try:
+        return importlib.metadata.version("liteparse")
+    except importlib.metadata.PackageNotFoundError:
+        return "uninstalled"
+
+
 class LiteParseOcrEngine:
     """OcrEngine implementation that delegates to LiteParse through a client."""
 
@@ -96,13 +103,7 @@ class LiteParseOcrEngine:
 
     def __init__(self, client: LiteParseClient | None = None) -> None:
         self._client = client
-
-    @property
-    def engine_version(self) -> str:
-        try:
-            return importlib.metadata.version("liteparse")
-        except importlib.metadata.PackageNotFoundError:
-            return "uninstalled"
+        self.engine_version = _installed_engine_version()
 
     def availability(self) -> EngineAvailability:
         if self._client is not None:
