@@ -26,9 +26,10 @@ def extract_pages(
     The result is classified, not trusted: a page with no usable text layer is OCR-pending,
     not silently treated as text. Input size and expected page count are checked before
     parsing, and per-page/cumulative output caps are enforced as pages are produced. These
-    counters do not bound parser memory or CPU; the worker/supervisor is not implemented,
-    so this parser is not resource-contained. Any limit violation raises
-    ``OutputLimitExceeded``.
+    counters do not bound parser memory or CPU. The T-009 supervisor runs this in a
+    separate worker process and kills it on a wall-clock deadline; that gives crash
+    isolation and a timeout boundary, not a memory or network sandbox. Any limit
+    violation raises ``OutputLimitExceeded``.
     """
     if limits is None:
         limits = ExtractionLimits()

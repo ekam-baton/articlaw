@@ -60,8 +60,10 @@ class PdfminerExtractor:
 
         Input size and expected page count are checked before parsing. Per-page word,
         per-page payload, and cumulative word/character/payload counters are checked as
-        each page is produced. These counters do not bound parser memory or CPU; the
-        worker/supervisor is not implemented, so this parser is not resource-contained.
+        each page is produced. These counters do not bound parser memory or CPU. The T-009
+        supervisor runs the parser in a separate worker process and kills it on a wall-clock
+        deadline; that gives crash isolation and a timeout boundary, but no memory cap or
+        network isolation, so the parser is not a sandbox.
         """
         versions = check_pdf_dependencies()
         validate_extraction_budget(input_size, expected_page_count, limits)

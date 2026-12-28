@@ -139,16 +139,43 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
         name="job_inputs",
         statements=(
             f"""CREATE TABLE job_inputs (
-                job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
-                input_sha256 TEXT NOT NULL CHECK ({_hash_check("input_sha256")}),
-                size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 262144000),
-                page_count INTEGER NOT NULL CHECK (page_count BETWEEN 1 AND 1000),
-                encrypted INTEGER NOT NULL CHECK (encrypted IN (0, 1)),
-                encryption TEXT NOT NULL CHECK (encryption IN ({_in(_ENCRYPTIONS)})),
-                sensitivity TEXT NOT NULL CHECK (sensitivity = 'client_confidential'),
-                layout_version INTEGER NOT NULL CHECK (layout_version = 1),
-                commitment TEXT NOT NULL CHECK ({_hash_check("commitment")})
-            )""",
+                    job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
+                    input_sha256 TEXT NOT NULL CHECK ({_hash_check("input_sha256")}),
+                    size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 262144000),
+                    page_count INTEGER NOT NULL CHECK (page_count BETWEEN 1 AND 1000),
+                    encrypted INTEGER NOT NULL CHECK (encrypted IN (0, 1)),
+                    encryption TEXT NOT NULL CHECK (encryption IN ({_in(_ENCRYPTIONS)})),
+                    sensitivity TEXT NOT NULL CHECK (sensitivity = 'client_confidential'),
+                    layout_version INTEGER NOT NULL CHECK (layout_version = 1),
+                    commitment TEXT NOT NULL CHECK ({_hash_check("commitment")})
+                )""",
+        ),
+    ),
+    Migration(
+        version=3,
+        name="t009_extraction_pages_payload",
+        statements=(
+            "ALTER TABLE job_transitions ADD COLUMN pages_sha256 TEXT",
+            "ALTER TABLE job_transitions ADD COLUMN payload_sha256 TEXT",
+            """CREATE TABLE job_pages (
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                    page INTEGER NOT NULL CHECK (page BETWEEN 1 AND 1000),
+                    decision TEXT NOT NULL CHECK (decision IN ('NATIVE', 'OCR', 'UNUSABLE')),
+                    reason_code TEXT NOT NULL CHECK (length(reason_code) BETWEEN 1 AND 128),
+                    page_width REAL NOT NULL CHECK (page_width > 0),
+                    page_height REAL NOT NULL CHECK (page_height > 0),
+                    rotation INTEGER NOT NULL CHECK (rotation IN (0, 90, 180, 270)),
+                    PRIMARY KEY (job_id, page),
+                    FOREIGN KEY (job_id) REFERENCES jobs(job_id)
+                )""",
+            f"""CREATE TABLE job_payloads (
+                    job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
+                    input_sha256 TEXT NOT NULL CHECK ({_hash_check("input_sha256")}),
+                    page_count INTEGER NOT NULL CHECK (page_count BETWEEN 1 AND 1000),
+                    payload_sha256 TEXT NOT NULL CHECK ({_hash_check("payload_sha256")}),
+                    payload BLOB NOT NULL CHECK (length(payload) > 0),
+                    created_at TEXT NOT NULL
+                )""",
         ),
     ),
 )
