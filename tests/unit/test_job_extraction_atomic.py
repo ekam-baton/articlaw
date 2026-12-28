@@ -817,6 +817,96 @@ print(
     assert not live_root.exists()
 
 
+def test_two_concurrent_reconcile_claimants_exactly_one_wins(tmp_path: Path, monkeypatch) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    monkeypatch.setenv("ARTICLAW_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
+    scratch = tmp_path / "jobs" / job_id / "scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    live_root = scratch / f"t009-worker-{'a' * 32}"
+    live_root.mkdir(mode=0o700)
+    (live_root / "payload.bin").write_bytes(b"fixture")
+    child_script = tmp_path / "claim_child.py"
+    child_script.write_text(
+        """import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from core.pdf.supervisor import _reconcile_job_scratch_locked
+
+workspace = Path(sys.argv[1])
+job_id = sys.argv[2]
+output = Path(sys.argv[3])
+hold = float(sys.argv[4])
+go = Path(sys.argv[5])
+while not go.exists():
+    time.sleep(0.01)
+result = _reconcile_job_scratch_locked(
+    SimpleNamespace(workspace=workspace),
+    job_id,
+    active_work_roots=(),
+    hold_seconds=hold,
+)
+output.write_text(
+    json.dumps(
+        {
+            "removed": [str(path) for path in result.removed],
+            "skipped": [str(path) for path in result.skipped],
+            "errors": [str(error) for error in result.errors],
+        }
+    )
+)
+"""
+    )
+    env = {
+        **os.environ,
+        "ARTICLAW_REPO_ROOT": str(Path(__file__).resolve().parents[2]),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2])
+        + os.pathsep
+        + os.environ.get("PYTHONPATH", ""),
+    }
+    go = tmp_path / "claim-go"
+    outputs = [tmp_path / "claim-first.json", tmp_path / "claim-second.json"]
+    children = [
+        subprocess.Popen(  # noqa: S603 - test-controlled child script and paths
+            [
+                sys.executable,
+                str(child_script),
+                str(store.workspace),
+                job_id,
+                str(output),
+                "3.0",
+                str(go),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        for output in outputs
+    ]
+    go.write_text("start")
+    for child, _output in zip(children, outputs, strict=True):
+        _, stderr = child.communicate(timeout=15)
+        assert child.returncode == 0, stderr
+    results = [json.loads(output.read_text()) for output in outputs]
+    winners = [
+        result for result in results if live_root in {Path(path) for path in result["removed"]}
+    ]
+    losers = [
+        result for result in results if live_root in {Path(path) for path in result["skipped"]}
+    ]
+    assert len(winners) == 1
+    assert len(losers) == 1
+    assert winners[0]["removed"] == [str(live_root)]
+    assert losers[0]["removed"] == []
+    assert losers[0]["skipped"] == [str(live_root)]
+    assert all(result["errors"] == [] for result in results)
+    assert not live_root.exists()
+
+
 def test_supervisor_success_commits_native_pages_and_payload(tmp_path: Path) -> None:
     _require_pdfminer()
     pytest.importorskip("reportlab.pdfgen")

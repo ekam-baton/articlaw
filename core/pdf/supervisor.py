@@ -9,6 +9,7 @@ containment, not a sandbox: no memory cap, network isolation or Windows Job Obje
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -24,6 +25,11 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from core.job_store import (
     InputView,
@@ -81,62 +87,62 @@ def _unregister_active_root(job_id: str, work_root: Path) -> None:
             _ACTIVE_JOB_ROOTS.pop(job_id, None)
 
 
-_LEASE_TTL = 30.0
-_LEASE_HEARTBEAT = 10.0
+_JOB_LOCK_BUSY_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLK})
 
 
-def _read_lease(path: Path) -> dict[str, object] | None:
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    expires_at = data.get("expires_at")
-    if not isinstance(expires_at, (int, float)):
-        return None
-    if float(expires_at) <= time.time():
-        return None
-    return data
+class _JobLock:
+    """Non-blocking cross-process advisory lock for a job's active scratch directory.
 
+    The lock is held until release and the OS releases it if the process exits, so a
+    crashed supervisor cannot leave a stale time-based lease behind. flock/LockFileEx
+    semantics make the acquisition and release atomic across processes and threads;
+    there is no check-then-write window and no heartbeat.
+    """
 
-def _write_lease(path: Path, token: str, expires_at: float) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        {"token": token, "pid": os.getpid(), "expires_at": expires_at},
-        separators=(",", ":"),
-    )
-    temp = path.with_name(f"{path.name}.{token}.tmp")
-    temp.write_text(payload, encoding="utf-8")
-    os.replace(temp, path)
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._fd: int | None = None
 
-
-def _acquire_job_lease(path: Path, ttl: float = _LEASE_TTL) -> str | None:
-    for _ in range(20):
-        if _read_lease(path) is not None:
-            return None
-        token = secrets.token_hex(16)
+    def acquire(self) -> bool:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o666)
         try:
-            _write_lease(path, token, time.time() + ttl)
-        except OSError:
-            continue
-        current = _read_lease(path)
-        if current is not None and current.get("token") == token:
-            return token
-        return None
-    return None
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            if sys.platform == "win32":
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError as exc:
+                    if exc.errno in _JOB_LOCK_BUSY_ERRNOS:
+                        os.close(fd)
+                        return False
+                    raise
+            else:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(fd)
+                    return False
+            self._fd = fd
+            return True
+        except BaseException:
+            os.close(fd)
+            raise
 
-
-def _release_job_lease(path: Path, token: str) -> None:
-    current = _read_lease(path)
-    if current is None or current.get("token") != token:
-        return
-    with suppress(OSError):
-        path.unlink()
+    def release(self) -> None:
+        fd = self._fd
+        if fd is None:
+            return
+        self._fd = None
+        try:
+            if sys.platform == "win32":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _cleanup_work_root(
@@ -150,45 +156,6 @@ def _cleanup_work_root(
     active_roots.discard(root)
     _unregister_active_root(job_id, root)
     return error
-
-
-class _JobLeaseHandle:
-    """Lease held for the duration of a worker run, renewed by a heartbeat."""
-
-    def __init__(self, path: Path, ttl: float = _LEASE_TTL) -> None:
-        self._path = path
-        self._ttl = ttl
-        self._token: str | None = None
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def acquire(self) -> bool:
-        token = _acquire_job_lease(self._path, self._ttl)
-        if token is None:
-            return False
-        self._token = token
-        self._thread = threading.Thread(target=self._heartbeat, daemon=True)
-        self._thread.start()
-        return True
-
-    def _heartbeat(self) -> None:
-        while not self._stop.wait(_LEASE_HEARTBEAT):
-            token = self._token
-            if token is None:
-                return
-            try:
-                _write_lease(self._path, token, time.time() + self._ttl)
-            except OSError:
-                return
-
-    def release(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=_LEASE_HEARTBEAT * 2)
-        token = self._token
-        self._token = None
-        if token is not None:
-            _release_job_lease(self._path, token)
 
 
 def _remove_work_root(work_root: Path) -> WorkerCleanupError | None:
@@ -221,17 +188,17 @@ class ScratchReconciliationResult:
     skipped: tuple[Path, ...] = ()
 
 
-def reconcile_job_scratch(
+def _reconcile_job_scratch_locked(
     store: JobStore,
     job_id: str,
     *,
     active_work_roots: Iterable[Path],
+    hold_seconds: float = 0.0,
 ) -> ScratchReconciliationResult:
-    """Remove abandoned worker work roots for one job, skipping active roots.
+    """Remove abandoned worker work roots while holding the job lock.
 
-    The job ID is validated with JobStore's rules, the resolved scratch path must stay
-    under the workspace jobs directory, and roots in ``active_work_roots`` are skipped
-    rather than deleted.
+    ``hold_seconds`` is a test-only delay after acquiring the lock before cleanup; the
+    public entry point uses zero so production cleanup starts immediately.
     """
     job_id = _check_job_id(job_id)
     jobs_root = store.workspace / "jobs"
@@ -250,10 +217,9 @@ def reconcile_job_scratch(
         active.update(Path(root).resolve() for root in _ACTIVE_JOB_ROOTS.get(job_id, ()))
 
     job_dir = jobs_root / job_id
-    lease_path = job_dir / "active.lock"
-    token = _acquire_job_lease(lease_path)
-    if token is None:
-        # Another supervisor holds the job lease for a live run; delete nothing.
+    lock = _JobLock(job_dir / "active.lock")
+    if not lock.acquire():
+        # Another supervisor holds the job lock for a live run; delete nothing.
         try:
             children = list(scratch.iterdir())
         except FileNotFoundError:
@@ -265,6 +231,8 @@ def reconcile_job_scratch(
         )
         return ScratchReconciliationResult((), (), skipped_roots)
     try:
+        if hold_seconds > 0:
+            time.sleep(hold_seconds)
         try:
             children = list(scratch.iterdir())
         except FileNotFoundError:
@@ -292,7 +260,26 @@ def reconcile_job_scratch(
                 errors.append(error)
         return ScratchReconciliationResult(tuple(removed), tuple(errors), tuple(skipped))
     finally:
-        _release_job_lease(lease_path, token)
+        lock.release()
+
+
+def reconcile_job_scratch(
+    store: JobStore,
+    job_id: str,
+    *,
+    active_work_roots: Iterable[Path],
+) -> ScratchReconciliationResult:
+    """Remove abandoned worker work roots for one job, skipping active roots.
+
+    The job ID is validated with JobStore's rules, the resolved scratch path must stay
+    under the workspace jobs directory, and a job held by a live supervisor is skipped
+    rather than cleaned. Roots in ``active_work_roots`` are skipped rather than deleted.
+    """
+    return _reconcile_job_scratch_locked(
+        store,
+        job_id,
+        active_work_roots=active_work_roots,
+    )
 
 
 def _failure_from_error(error: object) -> WorkerFailure:
@@ -396,9 +383,9 @@ class PdfExtractionSupervisor:
         if state.state not in (JobState.INGESTED, JobState.EXTRACTED):
             raise IllegalTransition("extraction requires an INGESTED or unconfirmed EXTRACTED job")
 
-        lease = _JobLeaseHandle(self._job_lock_path(job_id))
-        if not lease.acquire():
-            raise IllegalTransition("job lease is held by another supervisor")
+        lock = _JobLock(self._job_lock_path(job_id))
+        if not lock.acquire():
+            raise IllegalTransition("job lock is held by another supervisor")
         root_path: Path | None = None
         cleanup_done = False
         proc: subprocess.Popen[str] | None = None
@@ -441,7 +428,7 @@ class PdfExtractionSupervisor:
                 cleanup_error = (
                     _cleanup_work_root(root_path, job_id, self._active_work_roots) or cleanup_error
                 )
-            lease.release()
+            lock.release()
 
         if failure is not None:
             if state.state is not JobState.INGESTED:
