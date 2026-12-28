@@ -5,10 +5,14 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
 from pypdf import PdfReader, PdfWriter
-from reportlab.pdfgen import canvas as rl_canvas
 
-from core.pdf.pipeline import extract_pages
+pytest.importorskip("reportlab")
+
+from reportlab.pdfgen import canvas as rl_canvas  # noqa: E402
+
+from core.pdf.pipeline import extract_pages  # noqa: E402
 
 FIXTURES = Path("eval/fixtures/synthetic_bank")
 
