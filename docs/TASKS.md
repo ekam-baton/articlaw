@@ -73,6 +73,15 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-036 | Microsoft Agent Framework consumer validation (proposed) | BACKLOG | PLANNED | R2 | T-034 | — |
 | T-037 | Claude and other compatible client validation (OPTIONAL, proposed) | BACKLOG | PLANNED | R2 | T-034 | — |
 
+## Follow-ups (not implemented)
+
+Recorded by the TASK 2 CI timeout PR. These are future work only; no implementation or task claim is made by this PR.
+
+- Before real client data: memory, network and filesystem containment for the PDF parser.
+- After the export step exists: an end-to-end test from upload to reviewed export.
+- When a model is added: input, tool and output checkpoints, context compaction, model graders and skill ablation tests.
+- Role-based permissions stay out of version 1, per the Master Specification.
+
 ## Headline acceptance criteria
 
 ### Phase 0 - Safe start
