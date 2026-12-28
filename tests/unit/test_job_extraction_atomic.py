@@ -36,11 +36,12 @@ from core.job_store import (
     PayloadCommit,
     ReconcileResult,
 )
+from core.pdf import supervisor as supervisor_module
 from core.pdf import worker as worker_module
 from core.pdf.limits import ExtractionLimits
 from core.pdf.models import ExtractionResult, PageExtraction
 from core.pdf.payload import canonical_json_bytes, dump_extraction, load_extraction
-from core.pdf.supervisor import PdfExtractionSupervisor
+from core.pdf.supervisor import PdfExtractionSupervisor, reconcile_job_scratch
 from core.state_machine import JobState
 from tests.support import ingest_fixtures as fx
 from tests.support.job_fixtures import SimulatedCrash, crash_at
@@ -556,6 +557,96 @@ def test_supervisor_timeout_hard_kill_removes_job_scoped_copy(tmp_path: Path, mo
     assert copy_path.parent.name.startswith("copy-")
     assert not work_root.exists()
     assert list(scratch.iterdir()) == []
+
+
+_SUCCESS_WORKER = """
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.environ["ARTICLAW_REPO_ROOT"])
+from core.pdf.limits import ExtractionLimits
+from core.pdf.worker import run_extraction_worker
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--size", required=True, type=int)
+    parser.add_argument("--pages", required=True, type=int)
+    parser.add_argument("--limits-json", required=True)
+    parser.add_argument("--work-root", required=True)
+    args = parser.parse_args()
+    result = run_extraction_worker(
+        Path(args.input),
+        input_sha256=args.sha256,
+        input_size=args.size,
+        expected_page_count=args.pages,
+        limits=ExtractionLimits(**json.loads(args.limits_json)),
+        work_root=Path(args.work_root),
+    )
+    print(
+        json.dumps({"status": "ok", "result": result.to_dict()}, separators=(",", ":")),
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_supervisor_cleanup_failure_is_visible_and_reconcilable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    scratch = tmp_path / "jobs" / job_id / "scratch"
+    monkeypatch.setenv("ARTICLAW_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
+    script_path = tmp_path / "success_worker.py"
+    script_path.write_text(_SUCCESS_WORKER)
+    supervisor = PdfExtractionSupervisor(
+        store,
+        timeout=10,
+        worker_command=(sys.executable, str(script_path)),
+    )
+
+    real_rmtree = supervisor_module.shutil.rmtree
+    calls = 0
+
+    def flaky_rmtree(path: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise PermissionError("injected cleanup failure")
+        real_rmtree(path)
+
+    monkeypatch.setattr(supervisor_module.shutil, "rmtree", flaky_rmtree)
+
+    out = supervisor.run(
+        job_id,
+        _input_path(tmp_path, job_id, view),
+        key="extract-cleanup-failure",
+    )
+    assert out.job.state is S.EXTRACTED
+    assert out.cleanup_error is not None
+    leftovers = [p for p in scratch.iterdir() if p.name.startswith("t009-worker-")]
+    assert len(leftovers) == 1
+    assert out.cleanup_error.work_root == leftovers[0]
+
+    # The first reconciliation also reports the injected failure; the next one recovers.
+    failed = reconcile_job_scratch(store, job_id)
+    assert failed.removed == ()
+    assert len(failed.errors) == 1
+    assert failed.errors[0].work_root == leftovers[0]
+
+    recovered = reconcile_job_scratch(store, job_id)
+    assert [p.name for p in recovered.removed] == [leftovers[0].name]
+    assert recovered.errors == ()
+    assert list(scratch.glob("t009-worker-*")) == []
 
 
 def test_supervisor_success_commits_native_pages_and_payload(tmp_path: Path) -> None:

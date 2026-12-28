@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -45,6 +46,29 @@ class WorkerFailure(Exception):
         super().__init__(reason_code)
 
 
+class WorkerCleanupError(Exception):
+    """A job work root could not be removed; inspect ``work_root`` for the location."""
+
+    def __init__(self, work_root: Path, reason: OSError) -> None:
+        self.work_root = work_root
+        self.reason = reason
+        super().__init__("worker scratch cleanup failed")
+
+
+_WORKER_ROOT_RE = re.compile(r"^t009-worker-[0-9a-f]{32}$")
+
+
+def _remove_work_root(work_root: Path) -> WorkerCleanupError | None:
+    """Remove a worker work root, returning a typed error instead of ignoring failures."""
+    try:
+        shutil.rmtree(work_root)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return WorkerCleanupError(work_root, exc)
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class ExtractionOutcome:
     """The outcome of one extraction attempt, including a committed failure."""
@@ -52,6 +76,37 @@ class ExtractionOutcome:
     job_id: str
     result: ExtractionResult | None
     job: JobView
+    cleanup_error: WorkerCleanupError | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ScratchReconciliationResult:
+    """Result of removing leftover per-job worker work roots."""
+
+    removed: tuple[Path, ...] = ()
+    errors: tuple[WorkerCleanupError, ...] = ()
+
+
+def reconcile_job_scratch(store: JobStore, job_id: str) -> ScratchReconciliationResult:
+    """Remove leftover worker work roots for one job, reporting failures explicitly."""
+    scratch = store.workspace / "jobs" / job_id / "scratch"
+    try:
+        children = list(scratch.iterdir())
+    except FileNotFoundError:
+        return ScratchReconciliationResult()
+    except OSError as exc:
+        return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
+    removed: list[Path] = []
+    errors: list[WorkerCleanupError] = []
+    for child in children:
+        if not (child.is_dir() and _WORKER_ROOT_RE.fullmatch(child.name)):
+            continue
+        error = _remove_work_root(child)
+        if error is None:
+            removed.append(child)
+        else:
+            errors.append(error)
+    return ScratchReconciliationResult(tuple(removed), tuple(errors))
 
 
 def _failure_from_error(error: object) -> WorkerFailure:
@@ -158,6 +213,7 @@ class PdfExtractionSupervisor:
         proc: subprocess.Popen[str] | None = None
         result: ExtractionResult | None = None
         failure: WorkerFailure | None = None
+        cleanup_error: WorkerCleanupError | None = None
         try:
             proc = self._spawn(view, input_path, work_root)
             try:
@@ -182,7 +238,7 @@ class PdfExtractionSupervisor:
                     self._kill(proc)
                 with suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=5)
-            shutil.rmtree(work_root, ignore_errors=True)
+            cleanup_error = _remove_work_root(work_root)
 
         if failure is not None:
             if state.state is not JobState.INGESTED:
@@ -198,7 +254,9 @@ class PdfExtractionSupervisor:
                 pages=pages,
                 reason=failure.job_reason,
             )
-            return ExtractionOutcome(job_id, None, self._store.get_job(job_id))
+            return ExtractionOutcome(
+                job_id, None, self._store.get_job(job_id), cleanup_error=cleanup_error
+            )
 
         if result is None:
             raise RuntimeError("supervisor internal error: missing result")
@@ -232,7 +290,9 @@ class PdfExtractionSupervisor:
                     payload_bytes,
                 ),
             )
-            return ExtractionOutcome(job_id, result, self._store.get_job(job_id))
+            return ExtractionOutcome(
+                job_id, result, self._store.get_job(job_id), cleanup_error=cleanup_error
+            )
         self._store.commit_extraction(
             job_id,
             key=key,
@@ -245,7 +305,9 @@ class PdfExtractionSupervisor:
                 payload_bytes,
             ),
         )
-        return ExtractionOutcome(job_id, result, self._store.get_job(job_id))
+        return ExtractionOutcome(
+            job_id, result, self._store.get_job(job_id), cleanup_error=cleanup_error
+        )
 
     def _new_worker_root(self, job_id: str) -> Path:
         """Create a private per-job work root below the workspace job scratch."""
