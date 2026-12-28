@@ -20,6 +20,14 @@ class ExtractionLimits:
     total_words_max: int = 2_000_000
     total_chars_max: int = 40_000_000
     total_payload_bytes_max: int = 128 * 1024 * 1024
+    # Classifier routing thresholds. Exact-boundary semantics: a value equal to a
+    # maximum/minimum is not below/above it, so it takes the non-OCR branch unless
+    # another condition applies.
+    min_page_coverage: float = 0.002
+    min_words: int = 3
+    max_symbol_ratio: float = 0.20
+    min_image_area_ratio: float = 0.50
+    max_image_text_coverage: float = 0.05
 
 
 def _check_limit(name: str, actual: int, maximum: int) -> None:

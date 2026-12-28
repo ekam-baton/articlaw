@@ -95,6 +95,7 @@ def run_extraction_worker(
     expected_page_count: int,
     limits: ExtractionLimits,
     work_root: Path,
+    password: str | None = None,
 ) -> ExtractionResult:
     """Extract, classify and validate one staged PDF, returning a complete result.
 
@@ -108,6 +109,7 @@ def run_extraction_worker(
             expected_page_count=expected_page_count,
             input_size=input_size,
             limits=limits,
+            password=password,
         )
         validate_extraction_limits(result, input_size, limits)
         return result
@@ -232,11 +234,19 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--worker-lock", type=Path)
     parser.add_argument("--worker-deadline", type=float)
     parser.add_argument("--work-root", required=True, type=Path)
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="read the PDF password from stdin (never argv/environment/files)",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    password: str | None = None
+    if args.password_stdin:
+        password = sys.stdin.read().rstrip(chr(10) + chr(13))
     delay = _test_float_env("ARTICLAW_TEST_WORKER_LOCK_DELAY_SECONDS")
     if delay > 0:
         time.sleep(delay)
@@ -278,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_page_count=args.pages,
                 limits=limits,
                 work_root=args.work_root,
+                password=password,
             )
         except WorkerFailure as exc:
             _emit_error(exc.reason_code, "WorkerFailure")

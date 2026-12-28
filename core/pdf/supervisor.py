@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from core.ingest.secret import PdfPassword
 from core.job_store import (
     InputView,
     JobReason,
@@ -331,6 +332,7 @@ class PdfExtractionSupervisor:
         *,
         key: str,
         actor: str = "worker",
+        password: PdfPassword | None = None,
     ) -> ExtractionOutcome:
         view = self._store.get_input(job_id)
         state = self._store.get_job(job_id)
@@ -355,12 +357,17 @@ class PdfExtractionSupervisor:
             _register_active_root(job_id, root_path)
             self._create_worker_root(root_path, job_id)
             self._active_work_roots.add(root_path)
+            password_text = (
+                password.reveal().decode("utf-8") + chr(10) if password is not None else None
+            )
             try:
-                proc = self._spawn(view, input_path, root_path, job_id)
+                proc = self._spawn(view, input_path, root_path, job_id, password=password)
                 try:
-                    stdout, _ = proc.communicate(timeout=self._timeout)
+                    stdout, _ = proc.communicate(input=password_text, timeout=self._timeout)
                 except subprocess.TimeoutExpired:
                     self._kill(proc)
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.communicate(timeout=5)
                     failure = WorkerFailure("timeout", JobReason.WORKER_INTERRUPTED)
                 else:
                     payload = _parse_worker_result(stdout)
@@ -501,6 +508,7 @@ class PdfExtractionSupervisor:
         input_path: Path,
         work_root: Path,
         job_id: str,
+        password: PdfPassword | None = None,
     ) -> subprocess.Popen[str]:
         command = (
             list(self._worker_command)
@@ -531,25 +539,32 @@ class PdfExtractionSupervisor:
                 str(self._timeout + 0.5),
             ]
         )
+        if password is not None:
+            command.append("--password-stdin")
+        stdin = subprocess.PIPE if password is not None else subprocess.DEVNULL
         if os.name == "nt":
-            return subprocess.Popen(  # noqa: S603
+            proc = subprocess.Popen(  # noqa: S603
                 command,
-                stdin=subprocess.DEVNULL,
+                stdin=stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200),
             )
-        return subprocess.Popen(  # noqa: S603
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
+        else:
+            proc = subprocess.Popen(  # noqa: S603
+                command,
+                stdin=stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+        # The password is handed to the child through communicate(input=...); it is never
+        # written to stdin here or exposed in argv, the environment, a file, or logs.
+        return proc
 
     def _kill(self, proc: subprocess.Popen[str]) -> None:
         if proc.poll() is not None:

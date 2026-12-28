@@ -30,6 +30,7 @@ def make_page(
     word_box: tuple[float, float, float, float] = (50_000.0, 50_000.0, 250_000.0, 150_000.0),
     word_boxes: tuple[tuple[float, float, float, float], ...] | None = None,
     page_units: str = "points",
+    image_area_ratio: float = 0.0,
 ) -> PageExtraction:
     if text is None:
         text = " ".join(f"word{i}" for i in range(1, words + 1))
@@ -65,6 +66,7 @@ def make_page(
         engine="fake",
         engine_version="1.0",
         page_units=page_units,  # type: ignore[arg-type]
+        image_area_ratio=image_area_ratio,
     )
 
 

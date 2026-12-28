@@ -1,23 +1,24 @@
 """Deterministic per-page routing for T-009.
 
-This classifier sees page geometry and word boxes from native extraction. It never claims
-that a page is usable for T-012; it decides NATIVE or OCR-pending. The job owner/store
-maps T-009 failure to UNUSABLE for a failed job.
+This classifier sees page geometry, text, and image coverage from extraction. It never
+claims that a page is usable for T-012; it decides NATIVE or OCR-pending. The job
+owner/store maps T-009 failure to UNUSABLE for a failed job.
 """
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_left
 from dataclasses import dataclass
 from typing import Literal
 
+from core.pdf.limits import ExtractionLimits
 from core.pdf.models import PageExtraction
 
 PageDecision = Literal["NATIVE", "OCR", "UNUSABLE"]
 
-# Provisional: below this fraction of the page rectangle covered by word boxes, a page
-# is treated as sparse/hidden-text and routed to OCR. Measure before fixing.
-MIN_PAGE_COVERAGE = 0.002
+_CID_RE = re.compile(r"\(cid:\d+\)")
+_REPLACEMENT = "\ufffd"
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,21 +103,60 @@ def _page_coverage(page: PageExtraction) -> float:
     return min(1.0, _union_area(rects) / page_area)
 
 
-def classify_page(page: PageExtraction) -> PageDecisionValue:
-    """Classify one extracted page from its text, words, and page geometry.
+def _has_cid(text: str) -> bool:
+    return _CID_RE.search(text) is not None
 
-    A page with no text layer, too few words, or very little page coverage is OCR-pending,
-    not NATIVE. Coverage uses text boxes clipped to the page rectangle instead of a
-    text-whitespace ratio, so sparse hidden text on a large scanned-looking page is caught.
+
+def _has_replacement(text: str) -> bool:
+    return _REPLACEMENT in text
+
+
+def _has_private_use(text: str) -> bool:
+    """BMP private use plus the two private-use planes."""
+    for char in text:
+        code = ord(char)
+        if 0xE000 <= code <= 0xF8FF:
+            return True
+        if 0xF0000 <= code <= 0xFFFFD:
+            return True
+        if 0x100000 <= code <= 0x10FFFD:
+            return True
+    return False
+
+
+def classify_page(
+    page: PageExtraction,
+    limits: ExtractionLimits | None = None,
+) -> PageDecisionValue:
+    """Classify one extracted page from its text, words, page geometry, and image area.
+
+    A page with no text layer, too few words, too little page coverage, a CID/replacement/
+    private-use encoding failure, or a mostly-image page with only a little text is
+    OCR-pending, not NATIVE. Coverage and image area use clipped rectangles, so sparse
+    hidden text on a large scanned-looking page is caught. Thresholds come from
+    ``limits``; a value equal to a boundary takes the non-OCR branch unless another
+    condition applies.
     """
+    limits = limits or ExtractionLimits()
     if not page.text.strip() or not page.words:
         return PageDecisionValue("OCR", "no_text_layer")
-    if len(page.words) < 3:
+    coverage = _page_coverage(page)
+    if (
+        page.image_area_ratio >= limits.min_image_area_ratio
+        and coverage < limits.max_image_text_coverage
+    ):
+        return PageDecisionValue("OCR", "mostly_image_little_text")
+    if len(page.words) < limits.min_words:
         return PageDecisionValue("OCR", "sparse_text_layer")
-    if _page_coverage(page) < MIN_PAGE_COVERAGE:
+    if coverage < limits.min_page_coverage:
         return PageDecisionValue("OCR", "low_text_coverage")
-
+    if _has_cid(page.text):
+        return PageDecisionValue("OCR", "cid_text_layer")
+    if _has_replacement(page.text):
+        return PageDecisionValue("OCR", "replacement_character")
+    if _has_private_use(page.text):
+        return PageDecisionValue("OCR", "private_use_character")
     symbols = sum(1 for char in page.text if char in "%#@")
-    if symbols / len(page.text) > 0.20:
+    if symbols / len(page.text) > limits.max_symbol_ratio:
         return PageDecisionValue("OCR", "garbled_text_layer")
     return PageDecisionValue("NATIVE", "native_text_layer")

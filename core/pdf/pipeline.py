@@ -20,6 +20,7 @@ def extract_pages(
     input_size: int,
     limits: ExtractionLimits | None = None,
     extractor: PdfExtractor | None = None,
+    password: str | None = None,
 ) -> ExtractionResult:
     """Extract a PDF, classify every page, and apply provisional limits.
 
@@ -41,6 +42,7 @@ def extract_pages(
         expected_page_count=expected_page_count,
         input_size=input_size,
         limits=limits,
+        password=password,
     )
     if result.page_count != expected_page_count:
         raise PageCountMismatch(
@@ -48,7 +50,7 @@ def extract_pages(
         )
     pages = []
     for page in result.pages:
-        decision = classify_page(page)
+        decision = classify_page(page, limits)
         pages.append(
             replace(
                 page,

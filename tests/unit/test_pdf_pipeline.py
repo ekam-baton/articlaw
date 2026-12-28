@@ -22,6 +22,7 @@ class FakeExtractor:
         expected_page_count: int,
         input_size: int,
         limits: ExtractionLimits,
+        password: str | None = None,
     ) -> ExtractionResult:
         return self.result
 
@@ -43,6 +44,22 @@ def test_pipeline_classifies_native_and_ocr_pending_pages() -> None:
     assert result.pages[0].decision == "NATIVE"
     assert result.pages[1].decision == "OCR"
     assert result.pages[1].reason_code == "no_text_layer"
+
+
+def test_pipeline_passes_classification_limits_to_classifier() -> None:
+    # 4 words is NATIVE under the default min_words=3 but OCR under the injected limit.
+    # If pipeline.py stops forwarding limits, this test falls back to NATIVE and fails.
+    fake = FakeExtractor(make_result(make_page(words=4, text="Invoice No 12345 total 999.00")))
+    result = extract_pages(
+        "fake.pdf",  # type: ignore[arg-type]
+        input_sha256="0" * 64,
+        expected_page_count=1,
+        input_size=1_000,
+        limits=ExtractionLimits(min_words=100),
+        extractor=fake,
+    )
+    assert result.pages[0].decision == "OCR"
+    assert result.pages[0].reason_code == "sparse_text_layer"
 
 
 def test_pipeline_rejects_page_count_mismatch() -> None:
