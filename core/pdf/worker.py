@@ -27,6 +27,7 @@ from core.pdf.errors import (
     PdfExtractionError,
 )
 from core.pdf.limits import ExtractionLimits, validate_extraction_limits
+from core.pdf.locks import JobLock
 from core.pdf.models import ExtractionResult
 from core.pdf.pipeline import extract_pages
 
@@ -118,55 +119,66 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--size", required=True, type=int)
     parser.add_argument("--pages", required=True, type=int)
     parser.add_argument("--limits-json", required=True)
+    parser.add_argument("--worker-lock", type=Path)
     parser.add_argument("--work-root", required=True, type=Path)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    worker_lock: JobLock | None = None
+    if args.worker_lock is not None:
+        worker_lock = JobLock(args.worker_lock)
+        if not worker_lock.acquire():
+            _emit_error("configuration_error", "WorkerLockBusy")
+            return 1
     try:
-        limits = ExtractionLimits(**json.loads(args.limits_json))
-    except (TypeError, ValueError):
-        _emit_error("configuration_error", "LimitsJsonError")
-        return 1
-    try:
-        result = run_extraction_worker(
-            args.input,
-            input_sha256=args.sha256,
-            input_size=args.size,
-            expected_page_count=args.pages,
-            limits=limits,
-            work_root=args.work_root,
+        try:
+            limits = ExtractionLimits(**json.loads(args.limits_json))
+        except (TypeError, ValueError):
+            _emit_error("configuration_error", "LimitsJsonError")
+            return 1
+        try:
+            result = run_extraction_worker(
+                args.input,
+                input_sha256=args.sha256,
+                input_size=args.size,
+                expected_page_count=args.pages,
+                limits=limits,
+                work_root=args.work_root,
+            )
+        except WorkerFailure as exc:
+            _emit_error(exc.reason_code, "WorkerFailure")
+            return 1
+        except OutputLimitExceeded as exc:
+            _emit_error(
+                "output_limit_exceeded",
+                "OutputLimitExceeded",
+                limit_name=exc.limit_name,
+                actual=exc.actual,
+                maximum=exc.maximum,
+            )
+            return 1
+        except PageCountMismatch:
+            _emit_error("page_count_mismatch", "PageCountMismatch")
+            return 1
+        except PdfDependencyUnavailable:
+            _emit_error("dependency_unavailable", "PdfDependencyUnavailable")
+            return 1
+        except PdfExtractionError:
+            _emit_error("extraction_failed", "PdfExtractionError")
+            return 1
+        except Exception:  # noqa: BLE001 - the supervisor sees a typed worker_crashed result
+            _emit_error("worker_crashed", "UnexpectedWorkerError")
+            return 1
+        print(
+            json.dumps({"status": "ok", "result": result.to_dict()}, separators=(",", ":")),
+            flush=True,
         )
-    except WorkerFailure as exc:
-        _emit_error(exc.reason_code, "WorkerFailure")
-        return 1
-    except OutputLimitExceeded as exc:
-        _emit_error(
-            "output_limit_exceeded",
-            "OutputLimitExceeded",
-            limit_name=exc.limit_name,
-            actual=exc.actual,
-            maximum=exc.maximum,
-        )
-        return 1
-    except PageCountMismatch:
-        _emit_error("page_count_mismatch", "PageCountMismatch")
-        return 1
-    except PdfDependencyUnavailable:
-        _emit_error("dependency_unavailable", "PdfDependencyUnavailable")
-        return 1
-    except PdfExtractionError:
-        _emit_error("extraction_failed", "PdfExtractionError")
-        return 1
-    except Exception:  # noqa: BLE001 - the supervisor sees a typed worker_crashed result
-        _emit_error("worker_crashed", "UnexpectedWorkerError")
-        return 1
-    print(
-        json.dumps({"status": "ok", "result": result.to_dict()}, separators=(",", ":")),
-        flush=True,
-    )
-    return 0
+        return 0
+    finally:
+        if worker_lock is not None:
+            worker_lock.release()
 
 
 if __name__ == "__main__":

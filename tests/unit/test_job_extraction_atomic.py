@@ -512,6 +512,7 @@ def main() -> None:
     parser.add_argument("--size", required=True, type=int)
     parser.add_argument("--pages", required=True, type=int)
     parser.add_argument("--limits-json", required=True)
+    parser.add_argument("--worker-lock", default=None)
     parser.add_argument("--work-root", required=True)
     args = parser.parse_args()
     with _verified_input_copy(
@@ -584,6 +585,7 @@ def main() -> None:
     parser.add_argument("--size", required=True, type=int)
     parser.add_argument("--pages", required=True, type=int)
     parser.add_argument("--limits-json", required=True)
+    parser.add_argument("--worker-lock", default=None)
     parser.add_argument("--work-root", required=True)
     args = parser.parse_args()
     result = run_extraction_worker(
@@ -905,6 +907,144 @@ output.write_text(
     assert losers[0]["skipped"] == [str(live_root)]
     assert all(result["errors"] == [] for result in results)
     assert not live_root.exists()
+
+
+_CRASH_WORKER = """
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.environ["ARTICLAW_REPO_ROOT"])
+from core.pdf.locks import JobLock
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--size", required=True, type=int)
+    parser.add_argument("--pages", required=True, type=int)
+    parser.add_argument("--limits-json", required=True)
+    parser.add_argument("--worker-lock", required=True)
+    parser.add_argument("--work-root", required=True)
+    args = parser.parse_args()
+    lock = JobLock(Path(args.worker_lock))
+    if not lock.acquire():
+        print(
+            json.dumps(
+                {"status": "error", "reason": "configuration_error", "type": "WorkerLockBusy"}
+            )
+        )
+        sys.exit(1)
+    Path(os.environ["T009_OBSERVED"]).write_text(
+        json.dumps({"work_root": args.work_root, "pid": os.getpid()})
+    )
+    time.sleep(5)
+    lock.release()
+    Path(os.environ["T009_DONE"]).write_text("done")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+_CRASH_SUPERVISOR = """
+import json
+import sys
+from pathlib import Path
+
+from tests.support import ingest_fixtures as fx
+
+from core.pdf.supervisor import PdfExtractionSupervisor
+
+workspace = Path(sys.argv[1])
+job_id = sys.argv[2]
+input_path = Path(sys.argv[3])
+worker_script = Path(sys.argv[4])
+outcome = Path(sys.argv[5])
+store, audit, config = fx.workspace(workspace)
+supervisor = PdfExtractionSupervisor(
+    store,
+    timeout=30,
+    worker_command=(sys.executable, str(worker_script)),
+)
+result = supervisor.run(job_id, input_path, key="crash-test")
+outcome.write_text(
+    json.dumps(
+        {
+            "state": result.job.state.value,
+            "cleanup_error": str(result.cleanup_error) if result.cleanup_error else None,
+        }
+    )
+)
+"""
+
+
+def test_supervisor_crash_while_worker_active_skips_live_root(tmp_path: Path, monkeypatch) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    monkeypatch.setenv("ARTICLAW_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
+    observed = tmp_path / "observed.json"
+    done = tmp_path / "done.json"
+    monkeypatch.setenv("T009_OBSERVED", str(observed))
+    monkeypatch.setenv("T009_DONE", str(done))
+    worker_script = tmp_path / "crash_worker.py"
+    worker_script.write_text(_CRASH_WORKER)
+    supervisor_script = tmp_path / "crash_supervisor.py"
+    supervisor_script.write_text(_CRASH_SUPERVISOR)
+    env = {
+        **os.environ,
+        "ARTICLAW_REPO_ROOT": str(Path(__file__).resolve().parents[2]),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2])
+        + os.pathsep
+        + os.environ.get("PYTHONPATH", ""),
+    }
+    child = subprocess.Popen(  # noqa: S603 - test-controlled child script and paths
+        [
+            sys.executable,
+            str(supervisor_script),
+            str(store.workspace),
+            job_id,
+            str(_input_path(tmp_path, job_id, view)),
+            str(worker_script),
+            str(tmp_path / "outcome.json"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not observed.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert observed.exists(), "worker did not start"
+        live_root = Path(json.loads(observed.read_text())["work_root"])
+        assert live_root.exists()
+        child.kill()
+        child.wait(timeout=5)
+        assert not done.exists(), "worker should still be active after supervisor death"
+        result = reconcile_job_scratch(store, job_id, active_work_roots=())
+        assert live_root in result.skipped
+        assert result.removed == ()
+        assert result.errors == ()
+        assert live_root.exists()
+        deadline = time.monotonic() + 15
+        while not done.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert done.exists(), "worker did not finish after supervisor death"
+        result = reconcile_job_scratch(store, job_id, active_work_roots=())
+        assert live_root in result.removed
+        assert result.skipped == ()
+        assert result.errors == ()
+        assert not live_root.exists()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
 
 
 def test_supervisor_success_commits_native_pages_and_payload(tmp_path: Path) -> None:

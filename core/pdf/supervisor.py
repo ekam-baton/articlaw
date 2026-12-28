@@ -9,7 +9,6 @@ containment, not a sandbox: no memory cap, network isolation or Windows Job Obje
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import re
@@ -26,11 +25,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
 
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
-
 from core.job_store import (
     InputView,
     JobReason,
@@ -42,6 +36,7 @@ from core.job_store import (
 )
 from core.pdf.errors import OutputLimitExceeded, PageCountMismatch
 from core.pdf.limits import ExtractionLimits, validate_extraction_limits
+from core.pdf.locks import JobLock
 from core.pdf.models import ExtractionResult
 from core.pdf.payload import dump_extraction
 from core.state_machine import IdempotencyConflict, IllegalTransition, JobState
@@ -87,64 +82,6 @@ def _unregister_active_root(job_id: str, work_root: Path) -> None:
             _ACTIVE_JOB_ROOTS.pop(job_id, None)
 
 
-_JOB_LOCK_BUSY_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLK})
-
-
-class _JobLock:
-    """Non-blocking cross-process advisory lock for a job's active scratch directory.
-
-    The lock is held until release and the OS releases it if the process exits, so a
-    crashed supervisor cannot leave a stale time-based lease behind. flock/LockFileEx
-    semantics make the acquisition and release atomic across processes and threads;
-    there is no check-then-write window and no heartbeat.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self._path = path
-        self._fd: int | None = None
-
-    def acquire(self) -> bool:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o666)
-        try:
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
-            os.lseek(fd, 0, os.SEEK_SET)
-            if sys.platform == "win32":
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                except OSError as exc:
-                    if exc.errno in _JOB_LOCK_BUSY_ERRNOS:
-                        os.close(fd)
-                        return False
-                    raise
-            else:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    os.close(fd)
-                    return False
-            self._fd = fd
-            return True
-        except BaseException:
-            os.close(fd)
-            raise
-
-    def release(self) -> None:
-        fd = self._fd
-        if fd is None:
-            return
-        self._fd = None
-        try:
-            if sys.platform == "win32":
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-
-
 def _cleanup_work_root(
     root: Path | None,
     job_id: str,
@@ -188,6 +125,19 @@ class ScratchReconciliationResult:
     skipped: tuple[Path, ...] = ()
 
 
+def _skipped_worker_roots(scratch: Path) -> ScratchReconciliationResult:
+    try:
+        children = list(scratch.iterdir())
+    except FileNotFoundError:
+        return ScratchReconciliationResult()
+    except OSError as exc:
+        return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
+    skipped_roots = tuple(
+        child for child in children if child.is_dir() and _WORKER_ROOT_RE.fullmatch(child.name)
+    )
+    return ScratchReconciliationResult((), (), skipped_roots)
+
+
 def _reconcile_job_scratch_locked(
     store: JobStore,
     job_id: str,
@@ -195,10 +145,12 @@ def _reconcile_job_scratch_locked(
     active_work_roots: Iterable[Path],
     hold_seconds: float = 0.0,
 ) -> ScratchReconciliationResult:
-    """Remove abandoned worker work roots while holding the job lock.
+    """Remove abandoned worker work roots while holding both locks.
 
-    ``hold_seconds`` is a test-only delay after acquiring the lock before cleanup; the
-    public entry point uses zero so production cleanup starts immediately.
+    The worker lock is held by a worker for its lifetime; the job lock is held by the
+    supervisor. Both must be free before a root can be removed. ``hold_seconds`` is a
+    test-only delay after acquiring both locks before cleanup; the public entry point
+    uses zero so production cleanup starts immediately.
     """
     job_id = _check_job_id(job_id)
     jobs_root = store.workspace / "jobs"
@@ -217,50 +169,48 @@ def _reconcile_job_scratch_locked(
         active.update(Path(root).resolve() for root in _ACTIVE_JOB_ROOTS.get(job_id, ()))
 
     job_dir = jobs_root / job_id
-    lock = _JobLock(job_dir / "active.lock")
-    if not lock.acquire():
-        # Another supervisor holds the job lock for a live run; delete nothing.
-        try:
-            children = list(scratch.iterdir())
-        except FileNotFoundError:
-            return ScratchReconciliationResult()
-        except OSError as exc:
-            return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
-        skipped_roots = tuple(
-            child for child in children if child.is_dir() and _WORKER_ROOT_RE.fullmatch(child.name)
-        )
-        return ScratchReconciliationResult((), (), skipped_roots)
+    worker_lock = JobLock(job_dir / "worker.lock")
+    if not worker_lock.acquire():
+        # A worker is still alive even if its supervisor died; delete nothing.
+        return _skipped_worker_roots(scratch)
     try:
-        if hold_seconds > 0:
-            time.sleep(hold_seconds)
+        job_lock = JobLock(job_dir / "active.lock")
+        if not job_lock.acquire():
+            # A supervisor is still running; delete nothing.
+            return _skipped_worker_roots(scratch)
         try:
-            children = list(scratch.iterdir())
-        except FileNotFoundError:
-            return ScratchReconciliationResult()
-        except OSError as exc:
-            return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
-        removed: list[Path] = []
-        skipped: list[Path] = []
-        errors: list[WorkerCleanupError] = []
-        for child in children:
-            if not (child.is_dir() and _WORKER_ROOT_RE.fullmatch(child.name)):
-                continue
+            if hold_seconds > 0:
+                time.sleep(hold_seconds)
             try:
-                child_resolved = child.resolve(strict=False)
+                children = list(scratch.iterdir())
+            except FileNotFoundError:
+                return ScratchReconciliationResult()
             except OSError as exc:
-                errors.append(WorkerCleanupError(child, exc))
-                continue
-            if child_resolved in active:
-                skipped.append(child)
-                continue
-            error = _remove_work_root(child)
-            if error is None:
-                removed.append(child)
-            else:
-                errors.append(error)
-        return ScratchReconciliationResult(tuple(removed), tuple(errors), tuple(skipped))
+                return ScratchReconciliationResult(errors=(WorkerCleanupError(scratch, exc),))
+            removed: list[Path] = []
+            skipped: list[Path] = []
+            errors: list[WorkerCleanupError] = []
+            for child in children:
+                if not (child.is_dir() and _WORKER_ROOT_RE.fullmatch(child.name)):
+                    continue
+                try:
+                    child_resolved = child.resolve(strict=False)
+                except OSError as exc:
+                    errors.append(WorkerCleanupError(child, exc))
+                    continue
+                if child_resolved in active:
+                    skipped.append(child)
+                    continue
+                error = _remove_work_root(child)
+                if error is None:
+                    removed.append(child)
+                else:
+                    errors.append(error)
+            return ScratchReconciliationResult(tuple(removed), tuple(errors), tuple(skipped))
+        finally:
+            job_lock.release()
     finally:
-        lock.release()
+        worker_lock.release()
 
 
 def reconcile_job_scratch(
@@ -383,7 +333,7 @@ class PdfExtractionSupervisor:
         if state.state not in (JobState.INGESTED, JobState.EXTRACTED):
             raise IllegalTransition("extraction requires an INGESTED or unconfirmed EXTRACTED job")
 
-        lock = _JobLock(self._job_lock_path(job_id))
+        lock = JobLock(self._job_lock_path(job_id))
         if not lock.acquire():
             raise IllegalTransition("job lock is held by another supervisor")
         root_path: Path | None = None
@@ -393,12 +343,16 @@ class PdfExtractionSupervisor:
         failure: WorkerFailure | None = None
         cleanup_error: WorkerCleanupError | None = None
         try:
+            worker_lock = JobLock(self._job_worker_lock_path(job_id))
+            if not worker_lock.acquire():
+                raise IllegalTransition("job worker is still active")
+            worker_lock.release()
             root_path = self._new_worker_root_path(job_id)
             _register_active_root(job_id, root_path)
             self._create_worker_root(root_path)
             self._active_work_roots.add(root_path)
             try:
-                proc = self._spawn(view, input_path, root_path)
+                proc = self._spawn(view, input_path, root_path, job_id)
                 try:
                     stdout, _ = proc.communicate(timeout=self._timeout)
                 except subprocess.TimeoutExpired:
@@ -510,6 +464,9 @@ class PdfExtractionSupervisor:
     def _job_lock_path(self, job_id: str) -> Path:
         return self._store.workspace / "jobs" / job_id / "active.lock"
 
+    def _job_worker_lock_path(self, job_id: str) -> Path:
+        return self._store.workspace / "jobs" / job_id / "worker.lock"
+
     def _new_worker_root_path(self, job_id: str) -> Path:
         """Return a unique per-job work-root path without creating it yet."""
         scratch = self._store.workspace / "jobs" / job_id / "scratch"
@@ -529,6 +486,7 @@ class PdfExtractionSupervisor:
         view: InputView,
         input_path: Path,
         work_root: Path,
+        job_id: str,
     ) -> subprocess.Popen[str]:
         command = (
             list(self._worker_command)
@@ -551,6 +509,8 @@ class PdfExtractionSupervisor:
                 str(view.page_count),
                 "--limits-json",
                 json.dumps(asdict(self._limits), separators=(",", ":")),
+                "--worker-lock",
+                str(self._job_worker_lock_path(job_id)),
                 "--work-root",
                 str(work_root),
             ]
