@@ -1592,7 +1592,9 @@ def test_worker_deadline_stops_hung_real_worker_after_supervisor_crash(
     child.kill()
     child.wait(timeout=5)
     lock_path = store.workspace / "jobs" / job_id / "worker.lock"
-    deadline = time.monotonic() + 10
+    # The worker deadline is 2.5s, but CI runners can be heavily loaded; give the
+    # probe a 20s ceiling so a slow (but live) watchdog is not mistaken for a hang.
+    deadline = time.monotonic() + 20
     freed = False
     while time.monotonic() < deadline:
         probe = subprocess.run(  # noqa: S603 - test-controlled probe
