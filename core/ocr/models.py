@@ -262,11 +262,9 @@ class OcrEngine(Protocol):
     engine_id: str
     engine_version: str
 
-    def availability(self) -> EngineAvailability:
-        ...
+    def availability(self) -> EngineAvailability: ...
 
-    def recognise(self, page: OcrPageRef, options: OcrOptions) -> OcrPageResult:
-        ...
+    def recognise(self, page: OcrPageRef, options: OcrOptions) -> OcrPageResult: ...
 
 
 class NullOcrEngine:

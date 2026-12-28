@@ -80,9 +80,7 @@ def _page_commit(page: PageExtraction) -> PageCommit:
     )
 
 
-def _engine_failure(
-    engine: OcrEngine, page: PageExtraction | None
-) -> OcrFailure | None:
+def _engine_failure(engine: OcrEngine, page: PageExtraction | None) -> OcrFailure | None:
     availability = engine.availability()
     if availability == "INSTALLED":
         return None

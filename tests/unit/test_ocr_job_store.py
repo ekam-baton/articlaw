@@ -103,9 +103,7 @@ def test_ocr_commit_success_is_atomic_idempotent_and_conflicts_on_change(tmp_pat
     job = store.commit_ocr_result(job_id, key="ocr-k", actor="worker", pages=pages, payload=payload)
     assert job.state is JobState.EXTRACTED
     extraction = store.get_extraction(job_id)
-    loaded = load_extraction(
-        extraction.payload, expected_sha256=extraction.payload_sha256
-    )
+    loaded = load_extraction(extraction.payload, expected_sha256=extraction.payload_sha256)
     assert loaded.pages[0].text == "OCR-ONLY"
 
     again = store.commit_ocr_result(
@@ -117,9 +115,7 @@ def test_ocr_commit_success_is_atomic_idempotent_and_conflicts_on_change(tmp_pat
     changed_sha = hashlib.sha256(changed_blob).hexdigest()
     changed = PayloadCommit(view.input_sha256, 2, changed_sha, changed_blob)
     with pytest.raises(IdempotencyConflict):
-        store.commit_ocr_result(
-            job_id, key="ocr-k", actor="worker", pages=pages, payload=changed
-        )
+        store.commit_ocr_result(job_id, key="ocr-k", actor="worker", pages=pages, payload=changed)
 
 
 def test_ocr_commit_failure_is_atomic_and_leaves_no_payload(tmp_path: Path) -> None:

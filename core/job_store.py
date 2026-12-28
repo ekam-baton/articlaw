@@ -1262,22 +1262,22 @@ class JobStore:
         return n
 
     def _phase2_body(
-            self,
-            intent: str,
-            job_id: str,
-            raw_key: str,
-            target: JobState | None,
-            reason: JobReason | None,
-            actor: str,
-            head: str,
-            now: str,
-            input_record: InputRecord | None,
-            pages: tuple[PageCommit, ...] | None = None,
-            payload: PayloadCommit | None = None,
-            expected_input: InputView | None = None,
-            include_input_hash: bool = True,
-            ocr: bool = False,
-        ) -> int:
+        self,
+        intent: str,
+        job_id: str,
+        raw_key: str,
+        target: JobState | None,
+        reason: JobReason | None,
+        actor: str,
+        head: str,
+        now: str,
+        input_record: InputRecord | None,
+        pages: tuple[PageCommit, ...] | None = None,
+        payload: PayloadCommit | None = None,
+        expected_input: InputView | None = None,
+        include_input_hash: bool = True,
+        ocr: bool = False,
+    ) -> int:
         effective_target = S.CREATED if target is None else target
         idem = _idem(job_id, raw_key)
         request = _request(job_id, effective_target, reason, actor)
@@ -1421,39 +1421,39 @@ class JobStore:
         return hashlib.sha256(canonical_bytes({"pages": body})).hexdigest()
 
     def _validate_extraction_pages(
-            self,
-            pages: tuple[PageCommit, ...] | None,
-            payload: PayloadCommit | None,
-            input_view: InputView | None,
-            *,
-            ocr: bool = False,
-        ) -> None:
-            if pages is None:
-                if payload is not None:
-                    raise InvalidJobRequest("a payload requires a complete page set")
+        self,
+        pages: tuple[PageCommit, ...] | None,
+        payload: PayloadCommit | None,
+        input_view: InputView | None,
+        *,
+        ocr: bool = False,
+    ) -> None:
+        if pages is None:
+            if payload is not None:
+                raise InvalidJobRequest("a payload requires a complete page set")
+            return
+        if input_view is None:
+            raise InvalidJobRequest("an extraction commit requires a recorded input")
+        if len(pages) != input_view.page_count:
+            raise InvalidJobRequest("page set does not cover the input page count")
+        if [page.page for page in pages] != list(range(1, input_view.page_count + 1)):
+            raise InvalidJobRequest("page numbers must be 1..input page count without gaps")
+        if payload is None:
+            if ocr:
+                # T-010 failure may leave other pages intact; the failed page is UNUSABLE.
+                if not any(page.decision == "UNUSABLE" for page in pages):
+                    raise InvalidJobRequest("an OCR failure must mark the failed page UNUSABLE")
                 return
-            if input_view is None:
-                raise InvalidJobRequest("an extraction commit requires a recorded input")
-            if len(pages) != input_view.page_count:
-                raise InvalidJobRequest("page set does not cover the input page count")
-            if [page.page for page in pages] != list(range(1, input_view.page_count + 1)):
-                raise InvalidJobRequest("page numbers must be 1..input page count without gaps")
-            if payload is None:
-                if ocr:
-                    # T-010 failure may leave other pages intact; the failed page is UNUSABLE.
-                    if not any(page.decision == "UNUSABLE" for page in pages):
-                        raise InvalidJobRequest("an OCR failure must mark the failed page UNUSABLE")
-                    return
-                if any(page.decision != "UNUSABLE" for page in pages):
-                    raise InvalidJobRequest("a failed extraction may only contain UNUSABLE pages")
-                return
-            if any(page.decision == "UNUSABLE" for page in pages):
-                raise InvalidJobRequest("a successful extraction may not contain an UNUSABLE page")
-            if payload.input_sha256 != input_view.input_sha256:
-                raise InvalidJobRequest("payload input hash does not match the job input")
-            if payload.page_count != input_view.page_count:
-                raise InvalidJobRequest("payload page count does not match the job input")
-            self._validate_payload_matches_pages(payload, pages)
+            if any(page.decision != "UNUSABLE" for page in pages):
+                raise InvalidJobRequest("a failed extraction may only contain UNUSABLE pages")
+            return
+        if any(page.decision == "UNUSABLE" for page in pages):
+            raise InvalidJobRequest("a successful extraction may not contain an UNUSABLE page")
+        if payload.input_sha256 != input_view.input_sha256:
+            raise InvalidJobRequest("payload input hash does not match the job input")
+        if payload.page_count != input_view.page_count:
+            raise InvalidJobRequest("payload page count does not match the job input")
+        self._validate_payload_matches_pages(payload, pages)
 
     @staticmethod
     def _validate_payload_matches_pages(

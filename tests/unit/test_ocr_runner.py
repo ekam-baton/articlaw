@@ -116,9 +116,7 @@ def test_subprocess_success(tmp_path: Path, monkeypatch) -> None:
         ("empty", "EMPTY"),
     ],
 )
-def test_subprocess_typed_failures(
-    tmp_path: Path, monkeypatch, mode: str, reason: str
-) -> None:
+def test_subprocess_typed_failures(tmp_path: Path, monkeypatch, mode: str, reason: str) -> None:
     monkeypatch.setenv("MODE", mode)
     engine = SubprocessOcrEngine(
         "fake", "test", [sys.executable, str(_script(tmp_path))], timeout=0.5
@@ -129,9 +127,7 @@ def test_subprocess_typed_failures(
     assert exc.value.page_number == 1
 
 
-def test_password_is_only_on_stdin_not_argv_env_or_files(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_password_is_only_on_stdin_not_argv_env_or_files(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("MODE", "ok")
     monkeypatch.setenv("OCR_SECRET", "not-the-password")
     engine = SubprocessOcrEngine(
