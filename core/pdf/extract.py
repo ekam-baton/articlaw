@@ -10,10 +10,53 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from core.pdf.classify import _union_area
 from core.pdf.dependency import check_pdf_dependencies
 from core.pdf.errors import PageCountMismatch, PdfExtractionError
 from core.pdf.limits import ExtractionLimits, enforce_page_budget, validate_extraction_budget
 from core.pdf.models import BBox, ExtractionResult, PageExtraction, SourceRef, Word
+
+
+def _image_area_ratio(
+    layout: Any,
+    page_width: float,
+    page_height: float,
+    image_type: type,
+) -> float:
+    """Union area of image XObjects divided by the page area, capped at 1.0."""
+    if page_width <= 0 or page_height <= 0:
+        return 0.0
+    images: list[Any] = []
+
+    def walk(obj: Any) -> None:
+        if isinstance(obj, image_type):
+            images.append(obj)
+            return
+        if isinstance(obj, (list, tuple)):
+            for child in obj:
+                walk(child)
+            return
+        try:
+            children = iter(obj)
+        except TypeError:
+            return
+        for child in children:
+            walk(child)
+
+    walk(layout)
+    rects: list[tuple[float, float, float, float]] = []
+    for image in images:
+        bbox = getattr(image, "bbox", None)
+        if bbox is None:
+            continue
+        x0, y0, x1, y1 = (float(value) for value in bbox)
+        x0 = max(0.0, min(x0, page_width))
+        y0 = max(0.0, min(y0, page_height))
+        x1 = max(0.0, min(x1, page_width))
+        y1 = max(0.0, min(y1, page_height))
+        if x1 > x0 and y1 > y0:
+            rects.append((x0, y0, x1, y1))
+    return min(1.0, _union_area(rects) / (page_width * page_height))
 
 
 class PdfExtractor(Protocol):
@@ -25,10 +68,11 @@ class PdfExtractor(Protocol):
         expected_page_count: int,
         input_size: int,
         limits: ExtractionLimits,
+        password: str | None = None,
     ) -> ExtractionResult: ...
 
 
-def _load_pdfminer_api() -> tuple[Any, Any, Any]:
+def _load_pdfminer_api() -> tuple[Any, Any, Any, Any]:
     """Load pdfminer lazily without requiring stubs when the package is unadopted."""
     try:
         import importlib
@@ -41,6 +85,7 @@ def _load_pdfminer_api() -> tuple[Any, Any, Any]:
         high_level.extract_pages,
         layout.LTChar,
         layout.LTTextLine,
+        layout.LTImage,
     )
 
 
@@ -55,6 +100,7 @@ class PdfminerExtractor:
         expected_page_count: int,
         input_size: int,
         limits: ExtractionLimits,
+        password: str | None = None,
     ) -> ExtractionResult:
         """Extract and incrementally enforce page/output caps.
 
@@ -67,12 +113,14 @@ class PdfminerExtractor:
         """
         versions = check_pdf_dependencies()
         validate_extraction_budget(input_size, expected_page_count, limits)
-        extract_pages, LTChar, LTTextLine = _load_pdfminer_api()
+        extract_pages, LTChar, LTTextLine, LTImage = _load_pdfminer_api()
 
         pages: list[PageExtraction] = []
         totals: tuple[int, int, int] = (0, 0, 0)
         try:
-            for page_number, layout in enumerate(extract_pages(str(pdf_path)), start=1):
+            for page_number, layout in enumerate(
+                extract_pages(str(pdf_path), password=password or ""), start=1
+            ):
                 if page_number > expected_page_count:
                     raise PageCountMismatch(
                         f"PDF has more pages than the job input: expected {expected_page_count}"
@@ -96,6 +144,9 @@ class PdfminerExtractor:
                     reason_code="pdfminer_text_layer",
                     engine="pdfminer.six",
                     engine_version=versions["pdfminer.six"],
+                    image_area_ratio=_image_area_ratio(
+                        layout, float(layout.width), float(layout.height), LTImage
+                    ),
                 )
                 totals = enforce_page_budget(page, totals, limits)
                 pages.append(page)

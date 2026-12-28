@@ -22,6 +22,7 @@ class FakeExtractor:
         expected_page_count: int,
         input_size: int,
         limits: ExtractionLimits,
+        password: str | None = None,
     ) -> ExtractionResult:
         return self.result
 

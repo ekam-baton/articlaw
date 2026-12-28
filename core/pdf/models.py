@@ -201,6 +201,7 @@ class PageExtraction:
     engine: str
     engine_version: str
     page_units: Literal["points", "pixels"] = "points"
+    image_area_ratio: float = 0.0
 
     def __post_init__(self) -> None:
         if self.page_number < 1:
@@ -211,6 +212,8 @@ class PageExtraction:
             raise ValueError("PageExtraction.rotation must be 0, 90, 180, or 270")
         if self.page_units not in ("points", "pixels"):
             raise ValueError("PageExtraction.page_units must be 'points' or 'pixels'")
+        if not 0.0 <= self.image_area_ratio <= 1.0:
+            raise ValueError("PageExtraction.image_area_ratio must be between 0 and 1")
         if self.decision not in ("NATIVE", "OCR", "UNUSABLE"):
             raise ValueError("PageExtraction.decision is invalid")
         _require_non_empty(self.reason_code, "reason_code")
@@ -240,6 +243,7 @@ class PageExtraction:
             "engine": self.engine,
             "engine_version": self.engine_version,
             "page_units": self.page_units,
+            "image_area_ratio": self.image_area_ratio,
         }
 
     @classmethod
@@ -256,6 +260,7 @@ class PageExtraction:
             engine=str(data["engine"]),
             engine_version=str(data["engine_version"]),
             page_units=data.get("page_units", "points"),
+            image_area_ratio=float(data.get("image_area_ratio", 0.0)),
         )
 
 
