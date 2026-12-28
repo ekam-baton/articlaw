@@ -50,7 +50,7 @@ def extract_pages(
         )
     pages = []
     for page in result.pages:
-        decision = classify_page(page)
+        decision = classify_page(page, limits)
         pages.append(
             replace(
                 page,

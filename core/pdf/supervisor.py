@@ -357,12 +357,17 @@ class PdfExtractionSupervisor:
             _register_active_root(job_id, root_path)
             self._create_worker_root(root_path, job_id)
             self._active_work_roots.add(root_path)
+            password_text = (
+                password.reveal().decode("utf-8") + chr(10) if password is not None else None
+            )
             try:
                 proc = self._spawn(view, input_path, root_path, job_id, password=password)
                 try:
-                    stdout, _ = proc.communicate(timeout=self._timeout)
+                    stdout, _ = proc.communicate(input=password_text, timeout=self._timeout)
                 except subprocess.TimeoutExpired:
                     self._kill(proc)
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.communicate(timeout=5)
                     failure = WorkerFailure("timeout", JobReason.WORKER_INTERRUPTED)
                 else:
                     payload = _parse_worker_result(stdout)
@@ -557,11 +562,8 @@ class PdfExtractionSupervisor:
                 bufsize=1,
                 start_new_session=True,
             )
-        if password is not None:
-            if proc.stdin is None:
-                raise RuntimeError("worker stdin is unavailable")
-            proc.stdin.write(password.reveal().decode("utf-8") + chr(10))
-            proc.stdin.close()
+        # The password is handed to the child through communicate(input=...); it is never
+        # written to stdin here or exposed in argv, the environment, a file, or logs.
         return proc
 
     def _kill(self, proc: subprocess.Popen[str]) -> None:
