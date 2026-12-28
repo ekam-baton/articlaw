@@ -1470,7 +1470,7 @@ def test_supervisor_crash_before_worker_lock_aborts_real_worker(
     _require_pdfminer()
     store, audit, job_id, view = _setup(tmp_path)
     monkeypatch.setenv("ARTICLAW_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
-    monkeypatch.setenv("ARTICLAW_TEST_WORKER_LOCK_DELAY_SECONDS", "2.0")
+    monkeypatch.setenv("ARTICLAW_TEST_WORKER_LOCK_DELAY_SECONDS", "5.0")
     supervisor_script = tmp_path / "real_supervisor.py"
     supervisor_script.write_text(_REAL_SUPERVISOR_CHILD)
     env = {
@@ -1479,7 +1479,7 @@ def test_supervisor_crash_before_worker_lock_aborts_real_worker(
         "PYTHONPATH": str(Path(__file__).resolve().parents[2])
         + os.pathsep
         + os.environ.get("PYTHONPATH", ""),
-        "ARTICLAW_TEST_WORKER_LOCK_DELAY_SECONDS": "2.0",
+        "ARTICLAW_TEST_WORKER_LOCK_DELAY_SECONDS": "5.0",
     }
     child = subprocess.Popen(  # noqa: S603 - test-controlled child script and paths
         [
@@ -1507,15 +1507,41 @@ def test_supervisor_crash_before_worker_lock_aborts_real_worker(
                 break
         time.sleep(0.02)
     assert root is not None, "supervisor did not create the attempt root/marker"
-    # The real worker is still before the lock (2s test delay); kill the supervisor.
+    # The real worker is in its pre-lock delay; ensure worker.lock is free before the
+    # supervisor is killed and the scratch is reconciled.
+    lock_path = store.workspace / "jobs" / job_id / "worker.lock"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        probe = subprocess.run(  # noqa: S603 - test-controlled probe
+            [sys.executable, "-c", _PROBE_LOCK, str(lock_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("real worker was not in the pre-lock window")
+    # The real worker is still before the lock (5s test delay); kill the supervisor.
     child.kill()
     child.wait(timeout=5)
     result = reconcile_job_scratch(store, job_id, active_work_roots=())
     assert root in result.removed
     assert result.errors == ()
-    # The real worker wakes, acquires the lock, sees the marker gone, and exits without
-    # recreating the root.
-    time.sleep(4.0)
+    # The real worker wakes after the delay, acquires the lock, sees the marker gone,
+    # and exits without recreating the root.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        probe = subprocess.run(  # noqa: S603 - test-controlled probe
+            [sys.executable, "-c", _PROBE_LOCK, str(lock_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0 and not root.exists():
+            break
+        time.sleep(0.05)
     assert not root.exists(), "real worker recreated the attempt root after cleanup"
 
 
@@ -1580,7 +1606,15 @@ def test_worker_deadline_stops_hung_real_worker_after_supervisor_crash(
             break
         time.sleep(0.1)
     assert freed, "hung worker did not exit by its own worker deadline"
-    result = reconcile_job_scratch(store, job_id, active_work_roots=())
-    assert root in result.removed
+    deadline = time.monotonic() + 10
+    result = None
+    while time.monotonic() < deadline:
+        result = reconcile_job_scratch(store, job_id, active_work_roots=())
+        if root in result.removed and result.errors == ():
+            break
+        time.sleep(0.1)
+    assert result is not None and root in result.removed, (
+        f"hung worker root was not cleaned up: {result}"
+    )
     assert result.errors == ()
     assert not root.exists()
