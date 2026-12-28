@@ -3,8 +3,11 @@
 The worker owns only the parser: it reads one staged PDF, verifies the staged hash/size,
 extracts and classifies every page, and writes one JSON line to stdout. It never opens the
 JobStore or the audit log. The supervisor owns all state changes and commits atomically.
-The process is killed by wall clock; the parser's counters still do not bound parser memory
-or CPU, so this is not a sandbox and no memory/network isolation is claimed.
+The supervisor passes the worker a wall-clock deadline and the worker enforces it with a
+watchdog, so an orphaned worker exits even if the supervisor dies. After acquiring its lock
+the worker verifies the supervisor's attempt marker and exits without extracting if the work
+root was cleaned before the lock was taken. The parser's counters still do not bound parser
+memory or CPU, so this is not a sandbox and no memory/network isolation is claimed.
 """
 
 from __future__ import annotations
@@ -15,6 +18,8 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -112,6 +117,36 @@ def _emit_error(reason: str, error_type: str, **details: object) -> None:
     print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), flush=True)
 
 
+def _test_float_env(name: str) -> float:
+    """Read a positive test-only float, defaulting to zero.
+
+    The supervisor never sets these variables; they exist so the lock/deadline races are
+    deterministic in tests.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+def _attempt_marker_valid(work_root: Path, expected_work_root: str) -> bool:
+    try:
+        payload = json.loads((work_root / "attempt.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("work_root") == expected_work_root
+
+
+def _watchdog(seconds: float) -> None:
+    time.sleep(seconds)
+    _emit_error("worker_deadline", "WorkerDeadline")
+    os._exit(1)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="core.pdf.worker")
     parser.add_argument("--input", required=True, type=Path)
@@ -120,12 +155,16 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pages", required=True, type=int)
     parser.add_argument("--limits-json", required=True)
     parser.add_argument("--worker-lock", type=Path)
+    parser.add_argument("--worker-deadline", type=float)
     parser.add_argument("--work-root", required=True, type=Path)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    delay = _test_float_env("ARTICLAW_TEST_WORKER_LOCK_DELAY_SECONDS")
+    if delay > 0:
+        time.sleep(delay)
     worker_lock: JobLock | None = None
     if args.worker_lock is not None:
         worker_lock = JobLock(args.worker_lock)
@@ -133,6 +172,19 @@ def main(argv: list[str] | None = None) -> int:
             _emit_error("configuration_error", "WorkerLockBusy")
             return 1
     try:
+        if args.worker_lock is not None and not _attempt_marker_valid(
+            args.work_root, str(args.work_root)
+        ):
+            _emit_error("spawn_aborted", "WorkerSpawnAborted")
+            return 1
+        hold = _test_float_env("ARTICLAW_TEST_WORKER_LOCK_HOLD_SECONDS")
+        if hold > 0:
+            time.sleep(hold)
+        if args.worker_deadline is not None and args.worker_deadline > 0:
+            threading.Thread(target=_watchdog, args=(args.worker_deadline,), daemon=True).start()
+        hang = _test_float_env("ARTICLAW_TEST_WORKER_HANG_SECONDS")
+        if hang > 0:
+            time.sleep(hang)
         try:
             limits = ExtractionLimits(**json.loads(args.limits_json))
         except (TypeError, ValueError):

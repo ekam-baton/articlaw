@@ -238,7 +238,7 @@ def _failure_from_error(error: object) -> WorkerFailure:
     reason = error.get("reason")
     if not isinstance(reason, str) or not reason:
         return WorkerFailure("worker_crashed", JobReason.WORKER_INTERRUPTED)
-    if reason in {"timeout", "worker_crashed"}:
+    if reason in {"timeout", "worker_crashed", "worker_deadline"}:
         return WorkerFailure(reason, JobReason.WORKER_INTERRUPTED)
     if reason in {
         "output_limit_exceeded",
@@ -299,9 +299,11 @@ class PdfExtractionSupervisor:
     """Run one extraction in a child process and commit it atomically.
 
     ``timeout`` is a wall-clock deadline for the whole worker process. The worker is started
-    with the staged input path, hash, size, page count and limits; it writes one JSON result
-    line. The supervisor validates the result, maps any worker failure to a complete
-    all-UNUSABLE page set, and calls ``JobStore.commit_extraction``.
+    with the staged input path, hash, size, page count and limits, plus a matching worker
+    deadline and attempt marker; the worker enforces the deadline with a watchdog and verifies
+    the marker after acquiring its lock, exiting without extracting if the work root was
+    cleaned before the lock was taken. The supervisor validates the result, maps any worker
+    failure to a complete all-UNUSABLE page set, and calls ``JobStore.commit_extraction``.
     """
 
     def __init__(
@@ -349,7 +351,7 @@ class PdfExtractionSupervisor:
             worker_lock.release()
             root_path = self._new_worker_root_path(job_id)
             _register_active_root(job_id, root_path)
-            self._create_worker_root(root_path)
+            self._create_worker_root(root_path, job_id)
             self._active_work_roots.add(root_path)
             try:
                 proc = self._spawn(view, input_path, root_path, job_id)
@@ -475,11 +477,21 @@ class PdfExtractionSupervisor:
             os.chmod(scratch, 0o700)
         return scratch / f"t009-worker-{secrets.token_hex(16)}"
 
-    def _create_worker_root(self, work_root: Path) -> None:
-        """Create the worker work root after it is registered as active."""
+    def _create_worker_root(self, work_root: Path, job_id: str) -> None:
+        """Create the worker work root and its attempt marker after registration."""
         work_root.mkdir(mode=0o700)
         if os.name == "posix":
             os.chmod(work_root, 0o700)
+        marker = work_root / "attempt.json"
+        marker.write_text(
+            json.dumps(
+                {"job_id": job_id, "work_root": str(work_root)},
+                separators=(",", ":"),
+            ),
+            encoding="utf-8",
+        )
+        if os.name == "posix":
+            os.chmod(marker, 0o600)
 
     def _spawn(
         self,
@@ -513,6 +525,8 @@ class PdfExtractionSupervisor:
                 str(self._job_worker_lock_path(job_id)),
                 "--work-root",
                 str(work_root),
+                "--worker-deadline",
+                str(self._timeout + 0.5),
             ]
         )
         if os.name == "nt":

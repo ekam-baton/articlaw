@@ -513,6 +513,7 @@ def main() -> None:
     parser.add_argument("--pages", required=True, type=int)
     parser.add_argument("--limits-json", required=True)
     parser.add_argument("--worker-lock", default=None)
+    parser.add_argument("--worker-deadline", type=float, default=None)
     parser.add_argument("--work-root", required=True)
     args = parser.parse_args()
     with _verified_input_copy(
@@ -586,6 +587,7 @@ def main() -> None:
     parser.add_argument("--pages", required=True, type=int)
     parser.add_argument("--limits-json", required=True)
     parser.add_argument("--worker-lock", default=None)
+    parser.add_argument("--worker-deadline", type=float, default=None)
     parser.add_argument("--work-root", required=True)
     args = parser.parse_args()
     result = run_extraction_worker(
@@ -929,6 +931,7 @@ def main() -> None:
     parser.add_argument("--pages", required=True, type=int)
     parser.add_argument("--limits-json", required=True)
     parser.add_argument("--worker-lock", required=True)
+    parser.add_argument("--worker-deadline", type=float, default=None)
     parser.add_argument("--work-root", required=True)
     args = parser.parse_args()
     lock = JobLock(Path(args.worker_lock))
@@ -1338,3 +1341,246 @@ def test_worker_cli_json_contract(tmp_path: Path) -> None:
     error = json.loads(failed.stdout)
     assert error["status"] == "error"
     assert error["reason"] == "input_unavailable"
+
+
+_PROBE_LOCK = """
+import sys
+from pathlib import Path
+from core.pdf.locks import JobLock
+raise SystemExit(0 if JobLock(Path(sys.argv[1])).acquire() else 1)
+"""
+
+_REAL_SUPERVISOR_CHILD = """
+import json
+import sys
+from pathlib import Path
+
+from tests.support import ingest_fixtures as fx
+
+from core.pdf.supervisor import PdfExtractionSupervisor
+
+workspace = Path(sys.argv[1])
+job_id = sys.argv[2]
+input_path = Path(sys.argv[3])
+outcome = Path(sys.argv[4])
+store, audit, config = fx.workspace(workspace)
+supervisor = PdfExtractionSupervisor(store, timeout=30)
+result = supervisor.run(job_id, input_path, key="spawn-gap")
+outcome.write_text(json.dumps({"state": result.job.state.value}))
+"""
+
+_DEADLINE_SUPERVISOR_CHILD = """
+import json
+import sys
+from pathlib import Path
+
+from tests.support import ingest_fixtures as fx
+
+from core.pdf.supervisor import PdfExtractionSupervisor
+
+workspace = Path(sys.argv[1])
+job_id = sys.argv[2]
+input_path = Path(sys.argv[3])
+outcome = Path(sys.argv[4])
+store, audit, config = fx.workspace(workspace)
+supervisor = PdfExtractionSupervisor(store, timeout=2)
+result = supervisor.run(job_id, input_path, key="deadline-test")
+outcome.write_text(json.dumps({"state": result.job.state.value}))
+"""
+
+
+def test_real_worker_holds_worker_lock_during_extraction(tmp_path: Path) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    work_root = tmp_path / "work-root"
+    work_root.mkdir(mode=0o700)
+    (work_root / "attempt.json").write_text(
+        json.dumps({"work_root": str(work_root)}, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    lock_path = tmp_path / "worker.lock"
+    env = {
+        **os.environ,
+        "ARTICLAW_REPO_ROOT": str(Path(__file__).resolve().parents[2]),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2])
+        + os.pathsep
+        + os.environ.get("PYTHONPATH", ""),
+        "ARTICLAW_TEST_WORKER_LOCK_HOLD_SECONDS": "4.0",
+    }
+    command = [
+        sys.executable,
+        "-m",
+        "core.pdf.worker",
+        "--input",
+        str(_input_path(tmp_path, job_id, view)),
+        "--sha256",
+        view.input_sha256,
+        "--size",
+        str(view.size_bytes),
+        "--pages",
+        str(view.page_count),
+        "--limits-json",
+        json.dumps(asdict(ExtractionLimits()), separators=(",", ":")),
+        "--worker-lock",
+        str(lock_path),
+        "--work-root",
+        str(work_root),
+    ]
+    proc = subprocess.Popen(  # noqa: S603 - test-controlled command and paths
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        time.sleep(1.0)
+        busy = False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and proc.poll() is None:
+            probe = subprocess.run(  # noqa: S603 - test-controlled probe
+                [sys.executable, "-c", _PROBE_LOCK, str(lock_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode != 0:
+                busy = True
+                break
+            time.sleep(0.1)
+        assert busy, "real worker did not hold the worker lock during extraction"
+        proc.wait(timeout=15)
+        assert proc.returncode == 0, proc.stderr
+        probe_after = subprocess.run(  # noqa: S603 - test-controlled probe
+            [sys.executable, "-c", _PROBE_LOCK, str(lock_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert probe_after.returncode == 0, "worker lock was not released after exit"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_supervisor_crash_before_worker_lock_aborts_real_worker(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    monkeypatch.setenv("ARTICLAW_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
+    monkeypatch.setenv("ARTICLAW_TEST_WORKER_LOCK_DELAY_SECONDS", "2.0")
+    supervisor_script = tmp_path / "real_supervisor.py"
+    supervisor_script.write_text(_REAL_SUPERVISOR_CHILD)
+    env = {
+        **os.environ,
+        "ARTICLAW_REPO_ROOT": str(Path(__file__).resolve().parents[2]),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2])
+        + os.pathsep
+        + os.environ.get("PYTHONPATH", ""),
+        "ARTICLAW_TEST_WORKER_LOCK_DELAY_SECONDS": "2.0",
+    }
+    child = subprocess.Popen(  # noqa: S603 - test-controlled child script and paths
+        [
+            sys.executable,
+            str(supervisor_script),
+            str(store.workspace),
+            job_id,
+            str(_input_path(tmp_path, job_id, view)),
+            str(tmp_path / "outcome.json"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    scratch = tmp_path / "jobs" / job_id / "scratch"
+    root: Path | None = None
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        candidates = list(scratch.glob("t009-worker-*")) if scratch.exists() else []
+        if candidates:
+            candidate = candidates[0]
+            if (candidate / "attempt.json").exists():
+                root = candidate
+                break
+        time.sleep(0.02)
+    assert root is not None, "supervisor did not create the attempt root/marker"
+    # The real worker is still before the lock (2s test delay); kill the supervisor.
+    child.kill()
+    child.wait(timeout=5)
+    result = reconcile_job_scratch(store, job_id, active_work_roots=())
+    assert root in result.removed
+    assert result.errors == ()
+    # The real worker wakes, acquires the lock, sees the marker gone, and exits without
+    # recreating the root.
+    time.sleep(4.0)
+    assert not root.exists(), "real worker recreated the attempt root after cleanup"
+
+
+def test_worker_deadline_stops_hung_real_worker_after_supervisor_crash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _require_pdfminer()
+    store, audit, job_id, view = _setup(tmp_path)
+    monkeypatch.setenv("ARTICLAW_REPO_ROOT", str(Path(__file__).resolve().parents[2]))
+    monkeypatch.setenv("ARTICLAW_TEST_WORKER_HANG_SECONDS", "60")
+    supervisor_script = tmp_path / "deadline_supervisor.py"
+    supervisor_script.write_text(_DEADLINE_SUPERVISOR_CHILD)
+    env = {
+        **os.environ,
+        "ARTICLAW_REPO_ROOT": str(Path(__file__).resolve().parents[2]),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2])
+        + os.pathsep
+        + os.environ.get("PYTHONPATH", ""),
+        "ARTICLAW_TEST_WORKER_HANG_SECONDS": "60",
+    }
+    child = subprocess.Popen(  # noqa: S603 - test-controlled child script and paths
+        [
+            sys.executable,
+            str(supervisor_script),
+            str(store.workspace),
+            job_id,
+            str(_input_path(tmp_path, job_id, view)),
+            str(tmp_path / "outcome.json"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    scratch = tmp_path / "jobs" / job_id / "scratch"
+    root: Path | None = None
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        candidates = list(scratch.glob("t009-worker-*")) if scratch.exists() else []
+        if candidates:
+            candidate = candidates[0]
+            if (candidate / "attempt.json").exists():
+                root = candidate
+                break
+        time.sleep(0.02)
+    assert root is not None, "supervisor did not start the hung worker"
+    # The worker is hanging; kill the supervisor before its 2s timeout.
+    child.kill()
+    child.wait(timeout=5)
+    lock_path = store.workspace / "jobs" / job_id / "worker.lock"
+    deadline = time.monotonic() + 10
+    freed = False
+    while time.monotonic() < deadline:
+        probe = subprocess.run(  # noqa: S603 - test-controlled probe
+            [sys.executable, "-c", _PROBE_LOCK, str(lock_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            freed = True
+            break
+        time.sleep(0.1)
+    assert freed, "hung worker did not exit by its own worker deadline"
+    result = reconcile_job_scratch(store, job_id, active_work_roots=())
+    assert root in result.removed
+    assert result.errors == ()
+    assert not root.exists()
