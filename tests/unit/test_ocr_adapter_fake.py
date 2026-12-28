@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -19,7 +20,6 @@ from core.ocr.models import (
     OcrPageRef,
     OcrPageResult,
 )
-from core.ocr.ocria_registry import register
 from core.ocr.registry import DEFAULT_REGISTRY
 from core.pdf.models import BBox
 
@@ -32,7 +32,12 @@ raise SystemExit(_worker_main())
 """
 
 
-register(DEFAULT_REGISTRY)
+def _engine_factory():
+    module = importlib.import_module("core.ocr.adapters.liteparse_ocria")
+    return module.LiteParseOcrEngine()
+
+
+DEFAULT_REGISTRY.register("liteparse-ocria", _engine_factory)
 
 
 def _engine() -> OcrEngine:
