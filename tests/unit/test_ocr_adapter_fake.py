@@ -34,7 +34,7 @@ raise SystemExit(_worker_main())
 
 def _engine_factory():
     module = importlib.import_module("core.ocr.adapters.liteparse_ocria")
-    return module.LiteParseOcrEngine()
+    return module.LiteParseOcrEngine(use_worker=False)
 
 
 DEFAULT_REGISTRY.register("liteparse-ocria", _engine_factory)
@@ -59,37 +59,141 @@ def _page(tmp_path: Path) -> OcrPageRef:
     )
 
 
-def _result(engine_version: str = "uninstalled") -> OcrPageResult:
-    line = OcrLine(
-        text="OCRIA-OK",
-        bbox=BBox.from_dict(
-            {
-                "x0": 1.0,
-                "y0": 2.0,
-                "x1": 3.0,
-                "y1": 4.0,
-                "scale": 1000,
-                "units": "pixels",
-                "origin": "image",
-            }
-        ),
-        confidence=0.9,
-        origin="OCR",
-        engine_id="liteparse-ocria",
-        engine_version=engine_version,
-    )
+def _result(
+    page_number: int = 1,
+    page_count: int = 1,
+    *,
+    lines: int = 1,
+    engine_version: str = "uninstalled",
+) -> OcrPageResult:
+    line_values = []
+    for index in range(lines):
+        line_values.append(
+            OcrLine(
+                text="OCRIA-OK" if lines == 1 else f"OCRIA-{index + 1}",
+                bbox=BBox.from_dict(
+                    {
+                        "x0": 1.0,
+                        "y0": 2.0,
+                        "x1": 3.0,
+                        "y1": 4.0,
+                        "scale": 1000,
+                        "units": "pixels",
+                        "origin": "image",
+                    }
+                ),
+                confidence=0.9,
+                origin="OCR",
+                engine_id="liteparse-ocria",
+                engine_version=engine_version,
+            )
+        )
     return OcrPageResult(
-        page_number=1,
+        page_number=page_number,
         page_width=612.0,
         page_height=792.0,
         page_units="pixels",
         page_origin="image",
-        lines=(line,),
+        lines=tuple(line_values),
         text="OCRIA-OK",
         engine_id="liteparse-ocria",
         engine_version=engine_version,
         warnings=(),
     )
+
+
+def _page_number(tmp_path: Path, page_number: int, page_count: int = 3) -> OcrPageRef:
+    pdf = tmp_path / "input.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    return OcrPageRef(
+        input_path=pdf,
+        input_sha256="0" * 64,
+        page_number=page_number,
+        page_count=page_count,
+        page_width=612.0,
+        page_height=792.0,
+        page_units="pixels",
+        page_origin="image",
+    )
+
+
+def _write_batch_fake(
+    fake_dir: Path,
+    pages_data: dict[int, dict[str, object]],
+    *,
+    sleep: float = 0.0,
+) -> None:
+    fake_dir.mkdir(parents=True, exist_ok=True)
+    (fake_dir / "liteparse.py").write_text(
+        """import json
+import os
+import time
+import types
+from pathlib import Path
+
+PAGES = json.loads(Path(os.environ['FAKE_OCRIA_PAGES_JSON']).read_text())
+SLEEP = float(os.environ.get('FAKE_OCRIA_SLEEP', '0'))
+MODE = os.environ.get('FAKE_OCRIA_MODE', 'ok')
+
+class Result:
+    def __init__(self, payload):
+        self.json = payload
+
+class LiteParse:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+    def parse(self, path):
+        if SLEEP:
+            time.sleep(SLEEP)
+        if MODE == 'crash':
+            raise RuntimeError('fake crash')
+        if MODE == 'malformed':
+            return Result([])
+        target = int(self.kwargs.get('target_pages', '1'))
+        payload = json.loads(json.dumps(PAGES[str(target)]))
+        if MODE == 'backend':
+            payload['backend'] = 'tesseract'
+        if MODE == 'empty':
+            payload['text'] = ''
+            payload['lines'] = []
+        return Result(payload)
+
+models = types.SimpleNamespace(
+    list=lambda: [] if MODE == 'model_missing' else ['ocria-nano']
+)
+""",
+        encoding="utf-8",
+    )
+
+
+def _setup_batch_fake(
+    tmp_path: Path,
+    pages_data: dict[int, dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sleep: float = 0.0,
+    mode: str = "ok",
+) -> None:
+    fake_dir = tmp_path / "fake"
+    _write_batch_fake(fake_dir, pages_data, sleep=sleep)
+    pages_file = tmp_path / "pages.json"
+    pages_file.write_text(
+        json.dumps({str(number): data for number, data in pages_data.items()}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FAKE_OCRIA_PAGES_JSON", str(pages_file))
+    monkeypatch.setenv("FAKE_OCRIA_SLEEP", str(sleep))
+    monkeypatch.setenv("FAKE_OCRIA_MODE", mode)
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        str(fake_dir) + os.pathsep + str(Path(__file__).resolve().parents[2]),
+    )
+
+
+def _worker_engine() -> OcrEngine:
+    module = importlib.import_module("core.ocr.adapters.liteparse_ocria")
+    return module.LiteParseOcrEngine()
 
 
 def _data(result: OcrPageResult, *, backend: str = "ocria-nano") -> dict[str, object]:
@@ -260,3 +364,144 @@ def test_worker_contract_with_fake_liteparse(tmp_path: Path) -> None:
     payload = json.loads(proc.stdout)
     assert payload["result"]["text"] == "OCRIA-OK"
     assert payload["result"]["engine_id"] == "liteparse-ocria"
+
+
+def test_parse_batch_worker_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = [_page_number(tmp_path, number, 3) for number in range(1, 4)]
+    data = {number: _data(_result(page_number=number, page_count=3)) for number in range(1, 4)}
+    _setup_batch_fake(tmp_path, data, monkeypatch)
+
+    result = _worker_engine().parse_batch(pages, OcrOptions(), batch_size=2, timeout=10)
+
+    assert [page.page_number for page in result.pages] == [1, 2, 3]
+    assert result.batch_size == 2
+    assert result.containment.startswith("subprocess timeout")
+
+
+def test_parse_batch_worker_cap_exceeded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = [_page_number(tmp_path, 1, 1)]
+    data = {1: _data(_result(page_number=1, page_count=1, lines=2))}
+    _setup_batch_fake(tmp_path, data, monkeypatch)
+    module = importlib.import_module("core.ocr.adapters.liteparse_ocria")
+
+    with pytest.raises(OcrFailure) as exc:
+        module.LiteParseOcrEngine().parse_batch(
+            pages,
+            OcrOptions(),
+            limits=module.BatchLimits(max_lines_per_page=1),
+        )
+
+    assert exc.value.reason_code == "CAP_EXCEEDED"
+
+
+def test_parse_batch_worker_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = [_page_number(tmp_path, 1, 1)]
+    data = {1: _data(_result(page_number=1, page_count=1))}
+    _setup_batch_fake(tmp_path, data, monkeypatch, sleep=2)
+
+    with pytest.raises(OcrFailure) as exc:
+        _worker_engine().parse_batch(pages, OcrOptions(), timeout=0.5)
+
+    assert exc.value.reason_code == "TIMEOUT"
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("crash", "CRASH"),
+        ("malformed", "MALFORMED"),
+        ("empty", "EMPTY"),
+        ("backend", "UNSUPPORTED"),
+    ],
+)
+def test_parse_batch_worker_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    reason: str,
+) -> None:
+    pages = [_page_number(tmp_path, 1, 1)]
+    data = {1: _data(_result(page_number=1, page_count=1))}
+    _setup_batch_fake(tmp_path, data, monkeypatch, mode=mode)
+
+    with pytest.raises(OcrFailure) as exc:
+        _worker_engine().parse_batch(pages, OcrOptions(), timeout=10)
+
+    assert exc.value.reason_code == reason
+
+
+def test_parse_batch_worker_model_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = [_page_number(tmp_path, 1, 1)]
+    data = {1: _data(_result(page_number=1, page_count=1))}
+    _setup_batch_fake(tmp_path, data, monkeypatch, mode="model_missing")
+
+    with pytest.raises(OcrFailure) as exc:
+        _worker_engine().parse_batch(pages, OcrOptions(), timeout=10)
+
+    assert exc.value.reason_code == "MODEL_MISSING"
+
+
+def test_parse_batch_worker_not_installed_no_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = [_page_number(tmp_path, 1, 1)]
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    (fake_dir / "liteparse.py").write_text(
+        "raise ImportError('blocked from tests')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        str(fake_dir) + os.pathsep + str(Path(__file__).resolve().parents[2]),
+    )
+
+    with pytest.raises(OcrFailure) as exc:
+        _worker_engine().parse_batch(pages, OcrOptions(), timeout=10)
+
+    assert exc.value.reason_code == "NOT_INSTALLED"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows memory ceiling requires an OS job object; not implemented",
+)
+def test_parse_batch_worker_memory_ceiling_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = [_page_number(tmp_path, 1, 1)]
+    data = {1: _data(_result(page_number=1, page_count=1))}
+    _setup_batch_fake(tmp_path, data, monkeypatch)
+
+    result = _worker_engine().parse_batch(
+        pages,
+        OcrOptions(),
+        memory_ceiling_mb=512,
+    )
+
+    assert "POSIX RLIMIT_AS" in result.containment
+    assert result.pages[0].page_number == 1
+
+
+def test_parse_batch_windows_memory_ceiling_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages = [_page_number(tmp_path, 1, 1)]
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    with pytest.raises(OcrFailure) as exc:
+        _worker_engine().parse_batch(pages, OcrOptions(), memory_ceiling_mb=512)
+
+    assert exc.value.reason_code == "UNSUPPORTED"
