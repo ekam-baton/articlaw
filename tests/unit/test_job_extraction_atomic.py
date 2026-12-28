@@ -1735,3 +1735,25 @@ def test_worker_deadline_stops_hung_real_worker_after_supervisor_crash(
     )
     assert result.errors == ()
     assert not root.exists()
+
+
+def test_reconcile_never_touches_worker_lock_while_supervisor_holds_job_lock(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store, _audit, job_id, _view = _setup(tmp_path)
+    job_dir = store.workspace / "jobs" / job_id
+    held = supervisor_module.JobLock(job_dir / "active.lock")
+    assert held.acquire()
+    attempted: list[str] = []
+    real_acquire = supervisor_module.JobLock.acquire
+
+    def recording_acquire(lock) -> bool:
+        attempted.append(lock._path.name)
+        return real_acquire(lock)
+
+    monkeypatch.setattr(supervisor_module.JobLock, "acquire", recording_acquire)
+    try:
+        reconcile_job_scratch(store, job_id, active_work_roots=())
+    finally:
+        held.release()
+    assert attempted == ["active.lock"]
