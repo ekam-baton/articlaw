@@ -4,10 +4,11 @@ The worker owns only the parser: it reads one staged PDF, verifies the staged ha
 extracts and classifies every page, and writes one JSON line to stdout. It never opens the
 JobStore or the audit log. The supervisor owns all state changes and commits atomically.
 The supervisor passes the worker a wall-clock deadline and the worker enforces it with a
-watchdog, so an orphaned worker exits even if the supervisor dies. After acquiring its lock
-the worker verifies the supervisor's attempt marker and exits without extracting if the work
-root was cleaned before the lock was taken. The parser's counters still do not bound parser
-memory or CPU, so this is not a sandbox and no memory/network isolation is claimed.
+separate watchdog process, so an orphaned worker exits even if the supervisor dies. After
+acquiring its lock the worker verifies the supervisor's attempt marker and exits without
+extracting if the work root was cleaned before the lock was taken. The parser's counters
+still do not bound parser memory or CPU, so this is not a sandbox and no memory/network
+isolation is claimed.
 """
 
 from __future__ import annotations
@@ -17,8 +18,9 @@ import contextlib
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import tempfile
-import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -141,10 +143,83 @@ def _attempt_marker_valid(work_root: Path, expected_work_root: str) -> bool:
     return isinstance(payload, dict) and payload.get("work_root") == expected_work_root
 
 
-def _watchdog(seconds: float) -> None:
-    time.sleep(seconds)
-    _emit_error("worker_deadline", "WorkerDeadline")
-    os._exit(1)
+_WATCHDOG_CODE = r"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+
+def main() -> int:
+    parent_pid = int(sys.argv[1])
+    deadline = float(sys.argv[2])
+    marker = Path(sys.argv[3])
+    stop = threading.Event()
+
+    def _reader() -> None:
+        try:
+            while os.read(sys.stdin.fileno(), 1):
+                pass
+        except OSError:
+            pass
+        stop.set()
+
+    threading.Thread(target=_reader, daemon=True).start()
+    deadline_at = time.monotonic() + deadline
+    while not stop.is_set() and time.monotonic() < deadline_at:
+        time.sleep(0.1)
+    if stop.is_set():
+        return 0
+    try:
+        marker.write_text(
+            json.dumps({"reason": "worker_deadline", "pid": parent_pid}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(parent_pid), "/F"],
+            check=False,
+            capture_output=True,
+        )
+    else:
+        os.kill(parent_pid, signal.SIGKILL)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+def _start_watchdog(
+    parent_pid: int,
+    deadline: float,
+    marker: Path,
+) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(  # noqa: S603 - trusted watchdog code and fixed command
+        [sys.executable, "-c", _WATCHDOG_CODE, str(parent_pid), str(deadline), str(marker)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+
+
+def _stop_watchdog(process: subprocess.Popen[bytes]) -> None:
+    with contextlib.suppress(OSError):
+        if process.stdin is not None:
+            process.stdin.close()
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=2)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -171,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
         if not worker_lock.acquire():
             _emit_error("configuration_error", "WorkerLockBusy")
             return 1
+    watchdog: subprocess.Popen[bytes] | None = None
     try:
         if args.worker_lock is not None and not _attempt_marker_valid(
             args.work_root, str(args.work_root)
@@ -181,7 +257,11 @@ def main(argv: list[str] | None = None) -> int:
         if hold > 0:
             time.sleep(hold)
         if args.worker_deadline is not None and args.worker_deadline > 0:
-            threading.Thread(target=_watchdog, args=(args.worker_deadline,), daemon=True).start()
+            watchdog = _start_watchdog(
+                os.getpid(),
+                args.worker_deadline,
+                args.work_root / "worker_deadline.json",
+            )
         hang = _test_float_env("ARTICLAW_TEST_WORKER_HANG_SECONDS")
         if hang > 0:
             time.sleep(hang)
@@ -229,6 +309,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     finally:
+        if watchdog is not None:
+            _stop_watchdog(watchdog)
         if worker_lock is not None:
             worker_lock.release()
 
