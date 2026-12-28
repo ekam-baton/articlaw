@@ -38,6 +38,11 @@ eval = [
   "Pillow==13.0.0",
   "openpyxl==3.1.5",
 ]
+# Optional T-011 OCRia/LiteParse adapter. Pinned exactly; the core-only job and base
+# install do not include it. Model weights are pulled explicitly, never by the adapter.
+ocria = [
+  "liteparse==2.26.0",
+]
 
 [tool.setuptools.packages.find]
 # Flat layout (MS 4.2). Add tools*, utilities*, bot* when those packages exist.
