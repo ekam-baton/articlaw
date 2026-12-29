@@ -68,6 +68,7 @@ from core.state_machine import (
 
 __all__ = [
     "ConfirmationPending",
+    "ConcurrentModification",
     "ACTORS",
     "DatabaseBehindAudit",
     "ExtractionNotFound",
@@ -131,6 +132,10 @@ class InputUnavailable(JobStoreError):
 
 class StaleBase(JobStoreError):
     """Another writer committed between phase 1 and phase 2. Retryable."""
+
+
+class ConcurrentModification(JobStoreError):
+    """The base the caller read changed before commit; the caller must re-read and retry."""
 
 
 class JobStoreCorruptError(JobStoreError):
@@ -1119,6 +1124,7 @@ class JobStore:
         pages: tuple[PageCommit, ...] | list[PageCommit],
         payload: PayloadCommit | None = None,
         reason: JobReason | None = None,
+        expected_payload_sha256: str | None = None,
     ) -> JobView:
         """Commit an OCR page set, and on success its replacement payload, atomically.
 
@@ -1162,6 +1168,7 @@ class JobStore:
                     payload=payload,
                     expected_input=view,
                     include_input_hash=False,
+                    expected_payload_sha256=expected_payload_sha256,
                     ocr=True,
                 )
             except StaleBase:
@@ -1217,6 +1224,7 @@ class JobStore:
         expected_input: InputView | None = None,
         include_input_hash: bool = True,
         ocr: bool = False,
+        expected_payload_sha256: str | None = None,
     ) -> int:
         """Return the transition number now committed for this request (new or replayed).
 
@@ -1251,6 +1259,7 @@ class JobStore:
                         payload=payload,
                         expected_input=expected_input,
                         include_input_hash=include_input_hash,
+                        expected_payload_sha256=expected_payload_sha256,
                         ocr=ocr,
                     )
                 except (JobStoreError, StateMachineError) as exc:
@@ -1277,6 +1286,7 @@ class JobStore:
         expected_input: InputView | None = None,
         include_input_hash: bool = True,
         ocr: bool = False,
+        expected_payload_sha256: str | None = None,
     ) -> int:
         effective_target = S.CREATED if target is None else target
         idem = _idem(job_id, raw_key)
@@ -1323,8 +1333,24 @@ class JobStore:
             self._validate_job(job_id)
             if before.state is not S.EXTRACTED:
                 raise IllegalTransition("OCR success requires an EXTRACTED job")
+            if expected_payload_sha256 is not None:
+                current_payload = self._current_payload(job_id)
+                current_hash = current_payload[0] if current_payload is not None else None
+                if current_hash != expected_payload_sha256:
+                    raise ConcurrentModification("the extraction changed since it was read")
+            if pages is None:
+                raise InvalidJobRequest("OCR success requires a page set")
+            current_pages = self._current_page_commits(job_id)
+            current_payload = self._current_payload(job_id)
+            if (
+                tuple(pages) == current_pages
+                and current_payload is not None
+                and current_payload[0] == payload.payload_sha256
+                and current_payload[1] == payload.payload
+            ):
+                raise IdempotencyConflict("OCR result already committed under another key")
             record = replace(before, last_key=idem, reason=None, failed_from=None)
-            from_state = before.state.value
+            from_state = S.EXTRACTED.value
             n = count + 1
         elif target is None:
             if self._conn.execute("SELECT 1 FROM jobs WHERE job_id = ?", (job_id,)).fetchone():
@@ -1402,6 +1428,31 @@ class JobStore:
         self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
         self._fault("before_commit")
         return n
+
+    def _current_page_commits(self, job_id: str) -> tuple[PageCommit, ...]:
+        rows = self._conn.execute(
+            "SELECT page, decision, reason_code, page_width, page_height, rotation"
+            " FROM job_pages WHERE job_id = ? ORDER BY page",
+            (job_id,),
+        ).fetchall()
+        return tuple(
+            PageCommit(
+                int(row[0]),
+                str(row[1]),
+                str(row[2]),
+                float(row[3]),
+                float(row[4]),
+                int(row[5]),
+            )
+            for row in rows
+        )
+
+    def _current_payload(self, job_id: str) -> tuple[str, bytes] | None:
+        row = self._conn.execute(
+            "SELECT payload_sha256, payload FROM job_payloads WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        return None if row is None else (str(row[0]), bytes(row[1]))
 
     @staticmethod
     def _pages_sha256(pages: tuple[PageCommit, ...] | None) -> str | None:

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from core.job_store import (
+    ConcurrentModification,
     IdempotencyConflict,
     InputRecord,
     JobReason,
@@ -15,12 +16,14 @@ from core.job_store import (
     PageCommit,
     PayloadCommit,
 )
+from core.ocr.models import FakeOcrEngine
+from core.ocr.pipeline import run_ocr
 from core.pdf.models import ExtractionResult, PageExtraction
 from core.pdf.payload import dump_extraction, load_extraction
 from core.state_machine import JobState
 from tests.support import ingest_fixtures as fx
 from tests.support.job_fixtures import SimulatedCrash
-from tests.support.ocr_fixtures import t009_extraction
+from tests.support.ocr_fixtures import ocr_page, t009_extraction
 
 
 def _ocr_job(tmp_path: Path) -> tuple[JobStore, str, object]:
@@ -192,3 +195,67 @@ def test_ocr_commit_crash_leaves_no_partial_result(tmp_path: Path) -> None:
     )
     final = store.get_extraction(job_id)
     assert final.payload_sha256 != old.payload_sha256
+
+
+def test_ocr_commit_conflicts_on_base_change_and_replay(tmp_path: Path) -> None:
+    store, job_id, view = _ocr_job(tmp_path)
+    pages, payload = _ocr_commits(view)
+    store.commit_ocr_result(job_id, key="ocr-k", actor="worker", pages=pages, payload=payload)
+    current = store.get_extraction(job_id)
+
+    with pytest.raises(ConcurrentModification):
+        store.commit_ocr_result(
+            job_id,
+            key="ocr-stale",
+            actor="worker",
+            pages=pages,
+            payload=payload,
+            expected_payload_sha256="0" * 64,
+        )
+
+    with pytest.raises(IdempotencyConflict):
+        store.commit_ocr_result(
+            job_id, key="ocr-replay", actor="worker", pages=pages, payload=payload
+        )
+
+    changed_blob = payload.payload + b" "
+    changed_sha = hashlib.sha256(changed_blob).hexdigest()
+    changed = PayloadCommit(view.input_sha256, 2, changed_sha, changed_blob)
+    job = store.commit_ocr_result(
+        job_id,
+        key="ocr-changed",
+        actor="worker",
+        pages=pages,
+        payload=changed,
+        expected_payload_sha256=current.payload_sha256,
+    )
+    assert job.state is JobState.EXTRACTED
+
+
+def test_run_ocr_reports_concurrent_commit_without_overwriting(tmp_path: Path, monkeypatch) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    old = store.get_extraction(job_id)
+
+    def boom(*args, **kwargs):
+        raise ConcurrentModification("the extraction changed since it was read")
+
+    monkeypatch.setattr(store, "commit_ocr_result", boom)
+    engine = FakeOcrEngine(
+        {
+            1: ocr_page(
+                1,
+                "CONCURRENT",
+                (72.0, 72.0, 300.0, 200.0),
+                page_units="points",
+                page_origin="pdf",
+                bbox_units="points",
+                bbox_origin="pdf",
+            )
+        }
+    )
+    out = run_ocr(store, job_id, engine=engine, key="ocr-live")
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "CONCURRENT_COMMIT"
+    assert out.committed is False
+    assert store.get_extraction(job_id).payload_sha256 == old.payload_sha256

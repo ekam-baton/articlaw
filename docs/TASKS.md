@@ -75,15 +75,15 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 
 ## T-010 open items (before any real client data)
 
-Recorded on `task/T-010-ocr-layer`; none of these is closed by the current PR unless stated.
+Recorded on `task/T-010-ocr-layer`; status updated 2026-12-29 on `task/T-010-followups`.
 
-- Overlapping OCR runs overwrite each other: concurrent commits with different keys/page sets need a per-job page lock or an optimistic check.
-- Replay accepts any same-state transition: the state machine must require the exact expected source state and reject no-op/replay transitions.
-- `repr(OcrOptions)` exposes the password: redact `password` in repr and check logs/failures.
-- Password-leak coverage is partial (runtime, out-of-page and non-UTF-8 failures are asserted clean); removed kill-on-timeout, engine identity check and state checks are not covered. Process reap and output limits are implemented in `core/ocr/runner.py` but are not regression-tested.
-- The install hint is not stored: persist `install_hint`/availability on the failure record so retries can show it without re-probing.
+- [FIXED for OCR success] Overlapping OCR runs: `JobStore.commit_ocr_result` now takes `expected_payload_sha256` and compares the current page set/payload in the audited transaction; a stale base raises `ConcurrentModification` and an identical result under a new key raises `IdempotencyConflict`. Covered by `test_ocr_commit_conflicts_on_base_change_and_replay` and `test_run_ocr_reports_concurrent_commit_without_overwriting`. This is an optimistic check, not a per-job page lock.
+- [OCR replay only] Replay accepts any same-state transition: OCR success now requires the exact EXTRACTED base and refuses a no-op under a new key. The general state machine still accepts other same-state transitions; that remains a separate follow-up.
+- [FIXED 2026-12-29] `repr(OcrOptions)` exposes the password: redacted in `46d1da7`, covered by `test_repr_redacts_password`.
+- [PARTIAL] Password-leak coverage is partial: runtime, out-of-page and non-UTF-8 failures are asserted clean; timeout child kill/heartbeat, output limit and engine identity now have tests in `test_ocr_runner.py`. Process reap and output limits are implemented and regression-tested; a general audit of every failure path for document text/password leakage is still owed.
+- [OPEN] The install hint is not stored: persist `install_hint`/availability on the failure record so retries can show it without re-probing.
 
-## T-012 (not fixed now)
+## T-012 open items (do not fix now)
 
 - Secret scan fails on `tests/unit/test_bank_statement.py` line 22.
 - Two tests there fail without reportlab.

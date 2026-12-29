@@ -14,7 +14,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from core.ingest.secret import PdfPassword
-from core.job_store import JobReason, JobStore, JobView, PageCommit, PayloadCommit
+from core.job_store import (
+    ConcurrentModification,
+    JobReason,
+    JobStore,
+    JobView,
+    PageCommit,
+    PayloadCommit,
+)
 from core.ocr.models import (
     OcrEngine,
     OcrFailure,
@@ -258,13 +265,25 @@ def run_ocr(
     blob, payload_sha256 = dump_extraction(new_result)
     payload = PayloadCommit(view.input_sha256, new_result.page_count, payload_sha256, blob)
     page_commits = tuple(_page_commit(page) for page in new_result.pages)
-    store.commit_ocr_result(
-        job_id,
-        key=key,
-        actor=actor,
-        pages=page_commits,
-        payload=payload,
-    )
+    try:
+        store.commit_ocr_result(
+            job_id,
+            key=key,
+            actor=actor,
+            pages=page_commits,
+            payload=payload,
+            expected_payload_sha256=extraction.payload_sha256,
+        )
+    except ConcurrentModification:
+        return OcrRunResult(
+            success=False,
+            job=store.get_job(job_id),
+            failure=OcrFailure(
+                "CONCURRENT_COMMIT",
+                detail="The extraction changed while OCR was running; retry.",
+            ),
+            committed=False,
+        )
     return OcrRunResult(
         success=True,
         job=store.get_job(job_id),
