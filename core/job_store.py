@@ -1437,6 +1437,12 @@ class JobStore:
         else:
             before, count = self._load(job_id)
             self._validate_job(job_id)  # never build on a history that does not hold together
+            if ocr and expected_payload_sha256 is not None:
+                current_payload = self._current_payload(job_id)
+                if current_payload is None or current_payload[0] != expected_payload_sha256:
+                    raise ConcurrentModification(
+                        "the extraction changed before the OCR failure was recorded"
+                    )
             record = transition(before, target, None if reason is None else reason.value, idem)
             self._check_reason_shape(before.state, target, reason)
             if input_record is not None and before.state is not S.CREATED:

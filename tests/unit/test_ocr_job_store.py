@@ -13,6 +13,7 @@ from core.job_store import (
     InputRecord,
     JobReason,
     JobStore,
+    OcrFailureRecord,
     PageCommit,
     PayloadCommit,
 )
@@ -259,6 +260,48 @@ def test_run_ocr_reports_concurrent_commit_without_overwriting(tmp_path: Path, m
     assert out.failure.reason_code == "CONCURRENT_COMMIT"
     assert out.committed is False
     assert store.get_extraction(job_id).payload_sha256 == old.payload_sha256
+
+
+def test_ocr_failure_commit_rejects_stale_expected_payload(tmp_path: Path) -> None:
+    store, job_id, view = _ocr_job(tmp_path)
+    old = store.get_extraction(job_id)
+    pages = (
+        PageCommit(1, "UNUSABLE", "CRASH", 612.0, 792.0, 0),
+        old.pages[1],
+    )
+    success_pages, success_payload = _ocr_commits(view)
+    store.commit_ocr_result(
+        job_id,
+        key="ocr-success-before-stale-failure",
+        actor="worker",
+        pages=success_pages,
+        payload=success_payload,
+    )
+    record = OcrFailureRecord(
+        job_id=job_id,
+        payload_sha256=success_payload.payload_sha256,
+        page_number=1,
+        reason_code="CRASH",
+        engine_id="fake",
+        install_hint=None,
+        availability="INSTALLED",
+        created_at=store._now(),
+    )
+
+    with pytest.raises(ConcurrentModification):
+        store.commit_ocr_result(
+            job_id,
+            key="ocr-stale-failure",
+            actor="worker",
+            pages=pages,
+            reason=JobReason.WORKER_INTERRUPTED,
+            ocr_failure=record,
+            expected_payload_sha256=old.payload_sha256,
+        )
+
+    current = store.get_extraction(job_id)
+    assert current.payload_sha256 == success_payload.payload_sha256
+    assert store.get_ocr_failure(job_id) is None
 
 
 def test_non_ocr_same_state_commit_is_rejected(tmp_path: Path) -> None:

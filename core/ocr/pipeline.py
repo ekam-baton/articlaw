@@ -205,6 +205,16 @@ def run_ocr(
     view = store.get_input(job_id)
     job = store.get_job(job_id)
     if job.state is not JobState.EXTRACTED:
+        if job.state is JobState.FAILED:
+            return OcrRunResult(
+                success=False,
+                job=job,
+                failure=OcrFailure(
+                    "EXTRACTION_NOT_FOUND",
+                    detail=("The job has already failed and has no extraction payload to retry."),
+                ),
+                committed=False,
+            )
         raise IllegalTransition("OCR requires an EXTRACTED job")
 
     extraction = store.get_extraction(job_id)
@@ -227,7 +237,26 @@ def run_ocr(
                 decision="UNUSABLE",
                 reason_code=preflight.reason_code,
             )
-        _commit_failure(store, job_id, key, actor, pages, preflight, availability)
+        committed = _commit_failure(
+            store,
+            job_id,
+            key,
+            actor,
+            pages,
+            preflight,
+            availability,
+            extraction.payload_sha256,
+        )
+        if not committed:
+            return OcrRunResult(
+                success=False,
+                job=store.get_job(job_id),
+                failure=OcrFailure(
+                    "CONCURRENT_COMMIT",
+                    detail="The extraction changed while OCR was running; retry.",
+                ),
+                committed=False,
+            )
         return OcrRunResult(
             success=False,
             job=store.get_job(job_id),
@@ -279,7 +308,26 @@ def run_ocr(
             decision="UNUSABLE",
             reason_code=failed.reason_code,
         )
-        _commit_failure(store, job_id, key, actor, pages, failed, availability)
+        committed = _commit_failure(
+            store,
+            job_id,
+            key,
+            actor,
+            pages,
+            failed,
+            availability,
+            extraction.payload_sha256,
+        )
+        if not committed:
+            return OcrRunResult(
+                success=False,
+                job=store.get_job(job_id),
+                failure=OcrFailure(
+                    "CONCURRENT_COMMIT",
+                    detail="The extraction changed while OCR was running; retry.",
+                ),
+                committed=False,
+            )
         return OcrRunResult(
             success=False,
             job=store.get_job(job_id),
@@ -326,17 +374,17 @@ def _commit_failure(
     pages: list[PageExtraction],
     failure: OcrFailure,
     availability: str,
-) -> None:
+    expected_payload_sha256: str,
+) -> bool:
     reason = (
         JobReason.WORKER_INTERRUPTED
         if failure.reason_code in {"TIMEOUT", "CRASH"}
         else JobReason.STAGE_ERROR
     )
     page_commits = tuple(_page_commit(page) for page in pages)
-    current = store.get_extraction(job_id)
     record = OcrFailureRecord(
         job_id=job_id,
-        payload_sha256=current.payload_sha256,
+        payload_sha256=expected_payload_sha256,
         page_number=failure.page_number,
         reason_code=failure.reason_code,
         engine_id=failure.engine_id,
@@ -344,11 +392,16 @@ def _commit_failure(
         availability=availability,
         created_at=store._now(),
     )
-    store.commit_ocr_result(
-        job_id,
-        key=key,
-        actor=actor,
-        pages=page_commits,
-        reason=reason,
-        ocr_failure=record,
-    )
+    try:
+        store.commit_ocr_result(
+            job_id,
+            key=key,
+            actor=actor,
+            pages=page_commits,
+            reason=reason,
+            ocr_failure=record,
+            expected_payload_sha256=expected_payload_sha256,
+        )
+    except ConcurrentModification:
+        return False
+    return True
