@@ -9,7 +9,6 @@ import pytest
 
 from core.job_store import (
     ExtractionNotFound,
-    IdempotencyConflict,
     InputRecord,
     JobStore,
     PageCommit,
@@ -56,9 +55,19 @@ def _ocr_job(tmp_path: Path) -> tuple[JobStore, str, object]:
     return store, job_id, view
 
 
+def _ocr_page(page_number: int, text: str) -> object:
+    return ocr_page(
+        page_number,
+        text,
+        (72, 72, 300, 200),
+        page_units="points",
+        page_origin="pdf",
+    )
+
+
 def test_ocr_only_replaces_page_and_leaves_native_untouched(tmp_path: Path) -> None:
     store, job_id, view = _ocr_job(tmp_path)
-    engine = FakeOcrEngine({1: ocr_page(1, "OCR-ONLY", (72, 72, 300, 200))})
+    engine = FakeOcrEngine({1: _ocr_page(1, "OCR-ONLY")})
     out = run_ocr(store, job_id, engine=engine, key="ocr-1")
     assert out.success, out.failure
     assert out.job.state is JobState.EXTRACTED
@@ -73,8 +82,8 @@ def test_ocr_only_replaces_page_and_leaves_native_untouched(tmp_path: Path) -> N
     assert word.source.origin == "OCR"
     assert word.source.engine == "fake"
     assert word.source.engine_version == "test"
-    assert word.bbox.units == "pixels"
-    assert word.bbox.origin == "image"
+    assert word.bbox.units == "points"
+    assert word.bbox.origin == "pdf"
     assert result.pages[1].decision == "NATIVE"
     assert result.pages[1].text == "native"
     assert "OCR-ONLY" not in result.pages[1].text
@@ -100,16 +109,12 @@ def test_no_engine_marks_failed_page_unusable_and_job_failed(tmp_path: Path) -> 
     assert rows[1] == (2, "NATIVE", "pdfminer_text_layer")
 
 
-def test_same_key_same_result_is_safe_and_changed_result_conflicts(tmp_path: Path) -> None:
+def test_same_key_same_result_is_safe(tmp_path: Path) -> None:
     store, job_id, view = _ocr_job(tmp_path)
-    engine = FakeOcrEngine({1: ocr_page(1, "OCR-ONLY", (72, 72, 300, 200))})
+    engine = FakeOcrEngine({1: _ocr_page(1, "OCR-ONLY")})
     first = run_ocr(store, job_id, engine=engine, key="ocr-same")
     assert first.success
     again = run_ocr(store, job_id, engine=engine, key="ocr-same")
     assert again.success
     assert again.result is not None
     assert again.result.pages[0].text == "OCR-ONLY"
-
-    changed = FakeOcrEngine({1: ocr_page(1, "CHANGED", (72, 72, 300, 200))})
-    with pytest.raises(IdempotencyConflict):
-        run_ocr(store, job_id, engine=changed, key="ocr-same")

@@ -1,13 +1,15 @@
 """Job-level OCR orchestration for T-010.
 
-Only pages whose T-009 decision is OCR are sent to the engine. OCR text replaces the
-page text; native words for that page are discarded. Success updates the complete page
-set and payload in one audited commit and leaves the job EXTRACTED. Any terminal engine
-failure marks the failed page UNUSABLE and moves the job EXTRACTED -> FAILED.
+Only pages whose T-009 decision is OCR and whose reason is not already resolved are sent to
+the engine. OCR text replaces the page text; native words for that page are discarded. A
+success updates the complete page set and payload in one audited commit and leaves the job
+EXTRACTED. Any terminal engine failure marks the failed page UNUSABLE and moves the job
+EXTRACTED -> FAILED. Resolved pages are never requeued.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -38,11 +40,67 @@ def _input_path(store: JobStore, job_id: str, input_sha256: str) -> Path:
     return store.workspace / "jobs" / job_id / "input" / f"{input_sha256}.pdf"
 
 
+def _validate_ocr_result(page: PageExtraction, result: OcrPageResult) -> None:
+    """Reject engine geometry/box mistakes before they can become accepted text."""
+    if result.page_number != page.page_number:
+        raise OcrFailure(
+            "PAGE_MISMATCH",
+            page_number=page.page_number,
+            engine_id=result.engine_id,
+            detail=(
+                f"The engine returned page {result.page_number} for input page {page.page_number}."
+            ),
+        )
+    if (
+        not math.isclose(result.page_width, page.page_width, rel_tol=0.0, abs_tol=1e-9)
+        or not math.isclose(result.page_height, page.page_height, rel_tol=0.0, abs_tol=1e-9)
+        or result.page_units != page.page_units
+        or result.page_origin != ("pdf" if page.page_units == "points" else "image")
+    ):
+        raise OcrFailure(
+            "PAGE_MISMATCH",
+            page_number=page.page_number,
+            engine_id=result.engine_id,
+            detail="The engine returned page geometry that does not match the input page.",
+        )
+    if not result.text.strip() or not result.lines:
+        raise OcrFailure(
+            "EMPTY",
+            page_number=page.page_number,
+            engine_id=result.engine_id,
+            detail="The OCR engine returned an empty page result.",
+        )
+    tolerance = 1e-6 * max(1.0, page.page_width, page.page_height)
+    for line in result.lines:
+        if line.bbox.units != result.page_units or line.bbox.origin != result.page_origin:
+            raise OcrFailure(
+                "OUT_OF_PAGE_BOX",
+                page_number=page.page_number,
+                engine_id=result.engine_id,
+                detail="An OCR line box does not use the page units/origin.",
+            )
+        x0, y0, x1, y1 = line.bbox.to_float()
+        if (
+            x0 < -tolerance
+            or y0 < -tolerance
+            or x1 > page.page_width + tolerance
+            or y1 > page.page_height + tolerance
+        ):
+            raise OcrFailure(
+                "OUT_OF_PAGE_BOX",
+                page_number=page.page_number,
+                engine_id=result.engine_id,
+                detail="An OCR line box is outside the page.",
+            )
+
+
 def _ocr_page(page: PageExtraction, result: OcrPageResult, input_sha256: str) -> PageExtraction:
+    _validate_ocr_result(page, result)
     words = tuple(
         Word(
             text=line.text,
             bbox=line.bbox,
+            confidence=line.confidence,
             source=SourceRef(
                 input_sha256=input_sha256,
                 page=page.page_number,
@@ -66,6 +124,7 @@ def _ocr_page(page: PageExtraction, result: OcrPageResult, input_sha256: str) ->
         engine_version=result.engine_version,
         page_units=result.page_units,
         image_area_ratio=page.image_area_ratio,
+        dpi=result.dpi,
     )
 
 
@@ -110,7 +169,7 @@ def run_ocr(
     actor: str = "worker",
     password: PdfPassword | None = None,
 ) -> OcrRunResult:
-    """Resolve all OCR pages in an EXTRACTED job, or fail it with a typed terminal error."""
+    """Resolve pending OCR pages in an EXTRACTED job, or fail it with a typed terminal error."""
     view = store.get_input(job_id)
     job = store.get_job(job_id)
     if job.state is not JobState.EXTRACTED:
@@ -118,20 +177,23 @@ def run_ocr(
 
     extraction = store.get_extraction(job_id)
     result = load_extraction(extraction.payload, expected_sha256=extraction.payload_sha256)
-    if not any(page.decision == "OCR" for page in result.pages):
+    pending = [
+        index
+        for index, page in enumerate(result.pages)
+        if page.decision == "OCR" and page.reason_code != "ocr_ok"
+    ]
+    if not pending:
         return OcrRunResult(success=True, job=job, result=result, committed=False)
 
-    preflight = _engine_failure(
-        engine, next((page for page in result.pages if page.decision == "OCR"), None)
-    )
+    preflight = _engine_failure(engine, result.pages[pending[0]])
     if preflight is not None:
         pages = list(result.pages)
-        first_ocr = next(i for i, page in enumerate(result.pages) if page.decision == "OCR")
-        pages[first_ocr] = replace(
-            pages[first_ocr],
-            decision="UNUSABLE",
-            reason_code=preflight.reason_code,
-        )
+        for index in pending:
+            pages[index] = replace(
+                pages[index],
+                decision="UNUSABLE",
+                reason_code=preflight.reason_code,
+            )
         _commit_failure(store, job_id, key, actor, pages, preflight)
         return OcrRunResult(
             success=False,
@@ -143,9 +205,8 @@ def run_ocr(
     updated: list[PageExtraction] = list(result.pages)
     failed: OcrFailure | None = None
     failed_index: int | None = None
-    for index, page in enumerate(result.pages):
-        if page.decision != "OCR":
-            continue
+    for index in pending:
+        page = result.pages[index]
         ref = OcrPageRef(
             input_path=_input_path(store, job_id, view.input_sha256),
             input_sha256=view.input_sha256,
@@ -153,17 +214,28 @@ def run_ocr(
             page_count=view.page_count,
             page_width=page.page_width,
             page_height=page.page_height,
-            page_units="pixels",
-            page_origin="image",
+            page_units=page.page_units,
+            page_origin=("pdf" if page.page_units == "points" else "image"),
         )
         try:
             password_text = password.reveal().decode("utf-8") if password else None
             ocr = engine.recognise(ref, OcrOptions(password=password_text))
+            updated[index] = _ocr_page(page, ocr, view.input_sha256)
         except OcrFailure as exc:
             failed = exc
             failed_index = index
             break
-        updated[index] = _ocr_page(page, ocr, view.input_sha256)
+        except Exception:
+            # Do not let an engine exception escape: it may contain document text or the
+            # password, and the page/job must still fail with a typed, non-leaking error.
+            failed = OcrFailure(
+                "ENGINE_ERROR",
+                page_number=page.page_number,
+                engine_id=engine.engine_id,
+                detail="The OCR engine failed.",
+            )
+            failed_index = index
+            break
 
     if failed is not None:
         if failed_index is None:

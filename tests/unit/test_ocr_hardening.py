@@ -1,0 +1,538 @@
+"""T-010 hardening: engine geometry, typed failures, resolved-page reuse,
+DPI/confidence and null text handling."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import warnings
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from core.job_store import InputRecord, JobStore, PageCommit, PayloadCommit
+from core.ocr.models import NullOcrEngine, OcrPageResult
+from core.ocr.pipeline import run_ocr
+from core.ocr.runner import SubprocessOcrEngine
+from core.pdf.models import BBox, PageExtraction, SourceRef, Word
+from core.pdf.payload import dump_extraction, load_extraction
+from core.state_machine import JobState
+from tests.support import ingest_fixtures as fx
+from tests.support.ocr_fixtures import ocr_page, t009_extraction
+
+DOCUMENT_TEXT = "DOCUMENT-TEXT-ABC"
+TEST_PASSWORD = "synthetic-test-only"  # noqa: S105 - documented synthetic fixture password
+
+
+def _ocr_job(tmp_path: Path) -> tuple[JobStore, str, object]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    store, _audit, _config = fx.workspace(tmp_path)
+    job_id = fx.new_job(store)
+    data = fx.pdf(2)
+    sha = hashlib.sha256(data).hexdigest()
+    input_path = store.workspace / "jobs" / job_id / "input" / f"{sha}.pdf"
+    input_path.parent.mkdir(parents=True, exist_ok=True)
+    input_path.write_bytes(data)
+    store._write(
+        job_id,
+        "ingest",
+        JobState.INGESTED,
+        None,
+        "worker",
+        InputRecord(sha, len(data), 2, "none"),
+    )
+    view = store.get_input(job_id)
+    pages = (
+        PageCommit(1, "OCR", "ocr_pending", 612.0, 792.0, 0),
+        PageCommit(2, "NATIVE", "pdfminer_text_layer", 612.0, 792.0, 0),
+    )
+    result = t009_extraction(view.input_sha256, 2, ocr_pages={1})
+    blob, payload_sha = dump_extraction(result)
+    store.commit_extraction(
+        job_id,
+        key="native",
+        actor="worker",
+        pages=pages,
+        payload=PayloadCommit(view.input_sha256, 2, payload_sha, blob),
+    )
+    return store, job_id, view
+
+
+def _page_rows(store: JobStore, job_id: str) -> list[tuple[int, str, str]]:
+    return [
+        tuple(row)
+        for row in store._conn.execute(  # noqa: S608
+            "SELECT page, decision, reason_code FROM job_pages WHERE job_id = ? ORDER BY page",
+            (job_id,),
+        ).fetchall()
+    ]
+
+
+class _WrongGeometryEngine:
+    engine_id = "fake"
+    engine_version = "test"
+
+    def __init__(
+        self,
+        *,
+        page_number: int = 1,
+        width: float = 612.0,
+        height: float = 792.0,
+    ) -> None:
+        self.page_number = page_number
+        self.width = width
+        self.height = height
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        return ocr_page(
+            self.page_number,
+            "WRONG-GEOMETRY",
+            (72.0, 72.0, 200.0, 200.0),
+            page_width=self.width,
+            page_height=self.height,
+            page_units="points",
+            page_origin="pdf",
+            bbox_units="points",
+            bbox_origin="pdf",
+        )
+
+
+class _OutOfPageEngine:
+    engine_id = "fake"
+    engine_version = "test"
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        return ocr_page(
+            1,
+            f"{DOCUMENT_TEXT}-OUT-OF-PAGE",
+            (700000.0, 700000.0, 800000.0, 800000.0),
+            page_units="points",
+            page_origin="pdf",
+            bbox_units="points",
+            bbox_origin="pdf",
+        )
+
+
+class _RuntimeErrorEngine:
+    engine_id = "fake"
+    engine_version = "test"
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        raise RuntimeError(f"engine exploded with {TEST_PASSWORD} and {DOCUMENT_TEXT}")
+
+
+class _NoCallEngine:
+    engine_id = "no-call"
+    engine_version = "test"
+
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        self.calls.append(page.page_number)
+        raise AssertionError("engine must not be called when no page is pending")
+
+
+class _DpiConfidenceEngine:
+    engine_id = "fake"
+    engine_version = "test"
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        return ocr_page(
+            1,
+            "DPI-CONFIDENCE",
+            (72.0, 72.0, 300.0, 200.0),
+            confidence=0.87,
+            dpi=300,
+            page_units="points",
+            page_origin="pdf",
+            bbox_units="points",
+            bbox_origin="pdf",
+        )
+
+
+BAD_UTF8_SCRIPT = """
+import json
+import sys
+
+result = {
+    "page_number": 1,
+    "page_width": 612.0,
+    "page_height": 792.0,
+    "page_units": "points",
+    "page_origin": "pdf",
+    "lines": [
+        {
+            "text": "__DOCUMENT_TEXT__-OUT-OF-PAGE",
+            "bbox": {
+                "x0": 72.0,
+                "y0": 72.0,
+                "x1": 300.0,
+                "y1": 200.0,
+                "scale": 1000,
+                "units": "points",
+                "origin": "pdf",
+            },
+            "confidence": 0.9,
+            "origin": "OCR",
+            "engine_id": "fake",
+            "engine_version": "test",
+        }
+    ],
+    "text": "__DOCUMENT_TEXT__-OUT-OF-PAGE",
+    "engine_id": "fake",
+    "engine_version": "test",
+    "dpi": 200,
+}
+sys.stdout.buffer.write(json.dumps({"result": result}).encode("utf-8"))
+sys.stdout.buffer.write(b"\\xff\\xfe")
+sys.exit(0)
+"""
+
+
+def _bad_utf8_engine(tmp_path: Path) -> SubprocessOcrEngine:
+    script = tmp_path / "bad_utf8_engine.py"
+    script.write_text(
+        BAD_UTF8_SCRIPT.replace("__DOCUMENT_TEXT__", DOCUMENT_TEXT),
+        encoding="utf-8",
+    )
+    return SubprocessOcrEngine(
+        "fake", "test", [__import__("sys").executable, str(script)], timeout=1.0
+    )
+
+
+def test_wrong_engine_page_number_or_size_fails_typed(tmp_path: Path) -> None:
+    cases = [
+        {"page_number": 2, "width": 612.0, "height": 792.0},
+        {"page_number": 1, "width": 500.0, "height": 792.0},
+        {"page_number": 1, "width": 612.0, "height": 700.0},
+    ]
+    for index, case in enumerate(cases):
+        store, job_id, _view = _ocr_job(tmp_path / f"geometry-{index}")
+        engine = _WrongGeometryEngine(**case)
+        out = run_ocr(store, job_id, engine=engine, key=f"ocr-geometry-{index}")
+        assert not out.success, case
+        assert out.failure is not None
+        assert out.failure.reason_code == "PAGE_MISMATCH", case
+        assert out.job.state is JobState.FAILED, case
+        assert _page_rows(store, job_id) == [
+            (1, "UNUSABLE", "PAGE_MISMATCH"),
+            (2, "NATIVE", "pdfminer_text_layer"),
+        ], case
+
+
+def test_out_of_page_box_fails_typed_and_commits_failure(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    out = run_ocr(store, job_id, engine=_OutOfPageEngine(), key="ocr-out-of-page")
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "OUT_OF_PAGE_BOX"
+    assert out.job.state is JobState.FAILED
+    rendered = f"{out.failure}".format() + (out.failure.detail or "")
+    assert DOCUMENT_TEXT not in rendered
+    assert _page_rows(store, job_id) == [
+        (1, "UNUSABLE", "OUT_OF_PAGE_BOX"),
+        (2, "NATIVE", "pdfminer_text_layer"),
+    ]
+
+
+def test_non_utf8_engine_output_fails_typed(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = run_ocr(store, job_id, engine=_bad_utf8_engine(tmp_path), key="ocr-bad-utf8")
+    assert not any(
+        issubclass(item.category, pytest.PytestUnhandledThreadExceptionWarning) for item in caught
+    )
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "MALFORMED"
+    assert out.job.state is JobState.FAILED
+    rendered = f"{out.failure}".format() + (out.failure.detail or "")
+    assert DOCUMENT_TEXT not in rendered
+    assert _page_rows(store, job_id) == [
+        (1, "UNUSABLE", "MALFORMED"),
+        (2, "NATIVE", "pdfminer_text_layer"),
+    ]
+
+
+def test_missing_engine_command_fails_typed(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    engine = SubprocessOcrEngine(
+        "fake",
+        "test",
+        [str(tmp_path / "missing-engine.py")],
+        timeout=1.0,
+    )
+    out = run_ocr(store, job_id, engine=engine, key="ocr-missing-command")
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "ENGINE_MISSING"
+    assert out.job.state is JobState.FAILED
+    assert _page_rows(store, job_id) == [
+        (1, "UNUSABLE", "ENGINE_MISSING"),
+        (2, "NATIVE", "pdfminer_text_layer"),
+    ]
+
+
+def test_engine_runtime_error_is_typed_without_leaking_document_text_or_password(
+    tmp_path: Path,
+) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    out = run_ocr(store, job_id, engine=_RuntimeErrorEngine(), key="ocr-runtime")
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "ENGINE_ERROR"
+    assert out.job.state is JobState.FAILED
+    rendered = f"{out.failure}".format() + (out.failure.detail or "")
+    assert DOCUMENT_TEXT not in rendered
+    assert TEST_PASSWORD not in rendered
+    assert _page_rows(store, job_id) == [
+        (1, "UNUSABLE", "ENGINE_ERROR"),
+        (2, "NATIVE", "pdfminer_text_layer"),
+    ]
+
+
+def _first_ocr(store: JobStore, job_id: str, key: str) -> None:
+    out = run_ocr(
+        store,
+        job_id,
+        engine=FakeOcrEngineForTest(),
+        key=key,
+    )
+    assert out.success, out.failure
+
+
+class FakeOcrEngineForTest:
+    engine_id = "fake"
+    engine_version = "test"
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        return ocr_page(
+            page.page_number,
+            "OCR-ONLY",
+            (72.0, 72.0, 300.0, 200.0),
+            page_units="points",
+            page_origin="pdf",
+            bbox_units="points",
+            bbox_origin="pdf",
+        )
+
+
+def test_new_key_with_no_engine_does_not_requeue_ocr_ok_pages(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    _first_ocr(store, job_id, "ocr-first")
+    before = store.get_extraction(job_id).payload_sha256
+    before_transitions = len(store.transitions(job_id))
+
+    out = run_ocr(store, job_id, engine=NullOcrEngine(), key="ocr-second")
+
+    assert out.success, out.failure
+    assert out.committed is False
+    assert len(store.transitions(job_id)) == before_transitions
+    assert store.get_extraction(job_id).payload_sha256 == before
+    result = load_extraction(
+        store.get_extraction(job_id).payload,
+        expected_sha256=store.get_extraction(job_id).payload_sha256,
+    )
+    assert result.pages[0].text == "OCR-ONLY"
+    assert result.pages[0].reason_code == "ocr_ok"
+
+
+def test_new_key_with_resolved_pages_does_not_call_engine(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    _first_ocr(store, job_id, "ocr-first")
+    before = store.get_extraction(job_id).payload_sha256
+    before_transitions = len(store.transitions(job_id))
+    engine = _NoCallEngine()
+
+    out = run_ocr(store, job_id, engine=engine, key="ocr-second")
+
+    assert out.success, out.failure
+    assert engine.calls == []
+    assert out.committed is False
+    assert len(store.transitions(job_id)) == before_transitions
+    assert store.get_extraction(job_id).payload_sha256 == before
+
+
+def test_pdf_point_page_units_are_labelled_points_pdf(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    engine = _PointsEngine()
+    out = run_ocr(store, job_id, engine=engine, key="ocr-points")
+    assert out.success, out.failure
+    assert len(engine.refs) == 1
+    assert engine.refs[0].page_units == "points"
+    assert engine.refs[0].page_origin == "pdf"
+    result = load_extraction(
+        store.get_extraction(job_id).payload,
+        expected_sha256=store.get_extraction(job_id).payload_sha256,
+    )
+    page = result.pages[0]
+    assert page.page_units == "points"
+    assert page.words[0].bbox.units == "points"
+    assert page.words[0].bbox.origin == "pdf"
+
+
+class _PointsEngine:
+    engine_id = "fake"
+    engine_version = "test"
+
+    def __init__(self) -> None:
+        self.refs: list[object] = []
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        self.refs.append(page)
+        return ocr_page(
+            page.page_number,
+            "POINTS",
+            (72.0, 72.0, 300.0, 200.0),
+            page_units="points",
+            page_origin="pdf",
+            bbox_units="points",
+            bbox_origin="pdf",
+        )
+
+
+def test_ocr_payload_retains_dpi_and_confidence(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    out = run_ocr(store, job_id, engine=_DpiConfidenceEngine(), key="ocr-dpi-confidence")
+    assert out.success, out.failure
+    extraction = store.get_extraction(job_id)
+    result = load_extraction(extraction.payload, expected_sha256=extraction.payload_sha256)
+    page = result.pages[0]
+    assert page.dpi == 300
+    assert page.words[0].confidence == 0.87
+    data = json.loads(extraction.payload)
+    assert data["pages"][0]["dpi"] == 300
+    assert data["pages"][0]["words"][0]["confidence"] == 0.87
+
+
+def test_from_dict_rejects_null_line_text() -> None:
+    data = ocr_page(1, "OK", (72.0, 72.0, 300.0, 200.0)).to_dict()
+    data["lines"][0]["text"] = None
+    with pytest.raises(ValueError):
+        OcrPageResult.from_dict(data)
+
+
+def test_from_dict_rejects_null_page_text() -> None:
+    data = ocr_page(1, "OK", (72.0, 72.0, 300.0, 200.0)).to_dict()
+    data["text"] = None
+    with pytest.raises(ValueError):
+        OcrPageResult.from_dict(data)
+
+
+def test_from_dict_rejects_null_pdf_page_text() -> None:
+    page = PageExtraction(
+        page_number=1,
+        page_width=612.0,
+        page_height=792.0,
+        rotation=0,
+        words=(),
+        text=None,  # type: ignore[arg-type]
+        decision="NATIVE",
+        reason_code="pdfminer_text_layer",
+        engine="pdfminer",
+        engine_version="test",
+    )
+    with pytest.raises(ValueError):
+        PageExtraction.from_dict(page.to_dict())
+
+
+def test_from_dict_rejects_non_string_pdf_page_text() -> None:
+    page = PageExtraction(
+        page_number=1,
+        page_width=612.0,
+        page_height=792.0,
+        rotation=0,
+        words=(),
+        text="OK",
+        decision="NATIVE",
+        reason_code="pdfminer_text_layer",
+        engine="pdfminer",
+        engine_version="test",
+    )
+    data = page.to_dict()
+    data["text"] = ["not", "text"]
+    with pytest.raises(ValueError):
+        PageExtraction.from_dict(data)
+
+
+def test_from_dict_rejects_null_word_text() -> None:
+    word = Word(
+        text="OK",
+        bbox=BBox(0, 0, 100, 100),
+        source=SourceRef("0" * 64, 1, "NATIVE", "pdfminer", "1"),
+    )
+    page = PageExtraction(
+        page_number=1,
+        page_width=612.0,
+        page_height=792.0,
+        rotation=0,
+        words=(word,),
+        text="OK",
+        decision="NATIVE",
+        reason_code="pdfminer_text_layer",
+        engine="pdfminer",
+        engine_version="test",
+    )
+    data = page.to_dict()
+    data["words"][0]["text"] = None
+    with pytest.raises(ValueError):
+        PageExtraction.from_dict(data)
+
+
+def test_legacy_payload_encoding_omits_optional_fields() -> None:
+    ocr = ocr_page(
+        1,
+        "OK",
+        (72.0, 72.0, 300.0, 200.0),
+        page_units="points",
+        page_origin="pdf",
+        bbox_units="points",
+        bbox_origin="pdf",
+    )
+    assert "dpi" not in ocr.to_dict()
+
+    word = Word(
+        text="OK",
+        bbox=BBox(0, 0, 100, 100),
+        source=SourceRef("0" * 64, 1, "NATIVE", "pdfminer", "1"),
+    )
+    assert "confidence" not in word.to_dict()
+
+    page = PageExtraction(
+        page_number=1,
+        page_width=612.0,
+        page_height=792.0,
+        rotation=0,
+        words=(),
+        text="OK",
+        decision="NATIVE",
+        reason_code="pdfminer_text_layer",
+        engine="pdfminer",
+        engine_version="test",
+    )
+    assert "dpi" not in page.to_dict()
+    assert replace(page, dpi=300).to_dict()["dpi"] == 300

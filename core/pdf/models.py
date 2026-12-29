@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Final, Literal
@@ -150,6 +151,7 @@ class Word:
     source: SourceRef
     font_name: str | None = None
     font_size: float | None = None
+    confidence: float | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty(self.text, "word.text")
@@ -167,24 +169,46 @@ class Word:
                 raise ValueError("Word.font_size must be a number or None")
             if self.font_size <= 0:
                 raise ValueError("Word.font_size must be > 0 when provided")
+        if self.confidence is not None:
+            if not isinstance(self.confidence, (int, float)) or isinstance(self.confidence, bool):
+                raise ValueError("Word.confidence must be a number or None")
+            if not math.isfinite(self.confidence):
+                raise ValueError("Word.confidence must be finite")
+            if not 0.0 <= self.confidence <= 1.0:
+                raise ValueError("Word.confidence must be between 0 and 1")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "text": self.text,
             "bbox": self.bbox.to_dict(),
             "source": self.source.to_dict(),
             "font_name": self.font_name,
             "font_size": self.font_size,
         }
+        if self.confidence is not None:
+            result["confidence"] = self.confidence
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Word:
+        raw_text = data["text"]
+        if not isinstance(raw_text, str):
+            raise ValueError("word.text must be a string")
+        confidence = data.get("confidence")
+        if confidence is not None:
+            if not isinstance(confidence, (int, float)) or isinstance(confidence, bool):
+                raise ValueError("Word.confidence must be a number or None")
+            if not math.isfinite(confidence):
+                raise ValueError("Word.confidence must be finite")
+            if not 0.0 <= confidence <= 1.0:
+                raise ValueError("Word.confidence must be between 0 and 1")
         return cls(
-            text=str(data["text"]),
+            text=raw_text,
             bbox=BBox.from_dict(data["bbox"]),
             source=SourceRef.from_dict(data["source"]),
             font_name=data.get("font_name"),
             font_size=data.get("font_size"),
+            confidence=confidence,
         )
 
 
@@ -202,6 +226,7 @@ class PageExtraction:
     engine_version: str
     page_units: Literal["points", "pixels"] = "points"
     image_area_ratio: float = 0.0
+    dpi: int | None = None
 
     def __post_init__(self) -> None:
         if self.page_number < 1:
@@ -214,6 +239,10 @@ class PageExtraction:
             raise ValueError("PageExtraction.page_units must be 'points' or 'pixels'")
         if not 0.0 <= self.image_area_ratio <= 1.0:
             raise ValueError("PageExtraction.image_area_ratio must be between 0 and 1")
+        if self.dpi is not None and (
+            not isinstance(self.dpi, int) or isinstance(self.dpi, bool) or self.dpi <= 0
+        ):
+            raise ValueError("PageExtraction.dpi must be a positive integer or None")
         if self.decision not in ("NATIVE", "OCR", "UNUSABLE"):
             raise ValueError("PageExtraction.decision is invalid")
         _require_non_empty(self.reason_code, "reason_code")
@@ -231,7 +260,7 @@ class PageExtraction:
             )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "page_number": self.page_number,
             "page_width": self.page_width,
             "page_height": self.page_height,
@@ -245,22 +274,34 @@ class PageExtraction:
             "page_units": self.page_units,
             "image_area_ratio": self.image_area_ratio,
         }
+        if self.dpi is not None:
+            result["dpi"] = self.dpi
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PageExtraction:
+        raw_text = data["text"]
+        if not isinstance(raw_text, str):
+            raise ValueError("PageExtraction.text must be a string")
+        raw_dpi = data.get("dpi")
+        if raw_dpi is not None and (
+            not isinstance(raw_dpi, int) or isinstance(raw_dpi, bool) or raw_dpi <= 0
+        ):
+            raise ValueError("PageExtraction.dpi must be a positive integer or None")
         return cls(
             page_number=int(data["page_number"]),
             page_width=float(data["page_width"]),
             page_height=float(data["page_height"]),
             rotation=int(data["rotation"]),
             words=tuple(Word.from_dict(word) for word in data["words"]),
-            text=str(data["text"]),
+            text=raw_text,
             decision=data["decision"],
             reason_code=str(data["reason_code"]),
             engine=str(data["engine"]),
             engine_version=str(data["engine_version"]),
             page_units=data.get("page_units", "points"),
             image_area_ratio=float(data.get("image_area_ratio", 0.0)),
+            dpi=raw_dpi,
         )
 
 

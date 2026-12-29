@@ -2,7 +2,8 @@
 
 The engine command reads one JSON request from stdin and writes one JSON result to stdout.
 The password, when present, is part of that stdin payload: it is never passed in argv, the
-environment, a file or a log. The process is killed by group on timeout or cleanup.
+environment, a file or a log. Output is capped, decoded strictly as UTF-8, and the process
+group is killed and reaped on timeout or cleanup.
 """
 
 from __future__ import annotations
@@ -11,10 +12,14 @@ import json
 import os
 import signal
 import subprocess
+import threading
 from contextlib import suppress
 from typing import Any
 
 from core.ocr.models import EngineAvailability, OcrFailure, OcrOptions, OcrPageRef, OcrPageResult
+
+_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+_KILL_WAIT_SECONDS = 2.0
 
 
 class SubprocessOcrEngine:
@@ -32,6 +37,10 @@ class SubprocessOcrEngine:
             raise ValueError("engine_id and engine_version are required")
         if timeout <= 0:
             raise ValueError("timeout must be positive")
+        if not command:
+            raise ValueError("command must not be empty")
+        if any(not isinstance(part, str) or not part for part in command):
+            raise ValueError("command entries must be non-empty strings")
         self.engine_id = engine_id
         self.engine_version = engine_version
         self._command = tuple(command)
@@ -54,22 +63,36 @@ class SubprocessOcrEngine:
             "languages": list(options.languages),
             "password": options.password,
         }
-        proc = subprocess.Popen(  # noqa: S603 - caller-supplied engine command
-            list(self._command),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            start_new_session=os.name == "posix",
-            creationflags=(
-                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
-            ),
-        )
         try:
-            stdout, stderr = proc.communicate(
-                input=json.dumps(request, separators=(",", ":")) + "\n",
-                timeout=self._timeout,
+            proc = subprocess.Popen(  # noqa: S603 - caller-supplied engine command
+                list(self._command),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=False,
+                bufsize=0,
+                start_new_session=os.name == "posix",
+                creationflags=(
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+                ),
+            )
+        except OSError:
+            raise OcrFailure(
+                "ENGINE_MISSING",
+                page_number=page.page_number,
+                engine_id=self.engine_id,
+                install_hint=(
+                    "The OCR engine command could not be found. Install the engine and retry."
+                ),
+            ) from None
+        try:
+            return_code, stdout, stderr = self._communicate_capped(
+                proc,
+                json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n",
+                self._timeout,
+                _MAX_OUTPUT_BYTES,
+                page.page_number,
+                self.engine_id,
             )
         except subprocess.TimeoutExpired:
             self._kill(proc)
@@ -79,7 +102,19 @@ class SubprocessOcrEngine:
                 engine_id=self.engine_id,
                 install_hint="The OCR engine exceeded its time limit.",
             ) from None
-        if proc.returncode != 0:
+        except OcrFailure:
+            self._kill(proc)
+            raise
+        except Exception:
+            self._kill(proc)
+            raise OcrFailure(
+                "ENGINE_ERROR",
+                page_number=page.page_number,
+                engine_id=self.engine_id,
+                detail="The OCR engine failed to run.",
+            ) from None
+
+        if return_code != 0:
             # Do not echo stderr: it may contain document text, passwords or identifiers.
             raise OcrFailure(
                 "CRASH",
@@ -87,8 +122,25 @@ class SubprocessOcrEngine:
                 engine_id=self.engine_id,
                 detail="The OCR engine exited without a valid result.",
             )
+        if len(stdout) > _MAX_OUTPUT_BYTES or len(stderr) > _MAX_OUTPUT_BYTES:
+            self._kill(proc)
+            raise OcrFailure(
+                "OUTPUT_LIMIT",
+                page_number=page.page_number,
+                engine_id=self.engine_id,
+                detail="The OCR engine produced output larger than the allowed limit.",
+            )
         try:
-            payload = json.loads(stdout)
+            text = stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise OcrFailure(
+                "MALFORMED",
+                page_number=page.page_number,
+                engine_id=self.engine_id,
+                detail="The OCR engine returned output that is not valid UTF-8.",
+            ) from None
+        try:
+            payload = json.loads(text)
             if not isinstance(payload, dict) or "result" not in payload:
                 raise ValueError("missing result")
             result = OcrPageResult.from_dict(payload["result"])
@@ -118,6 +170,75 @@ class SubprocessOcrEngine:
             _ = stderr
         return result
 
+    def _communicate_capped(
+        self,
+        proc: subprocess.Popen[bytes],
+        stdin_bytes: bytes,
+        timeout: float,
+        limit: int,
+        page_number: int,
+        engine_id: str,
+    ) -> tuple[int, bytes, bytes]:
+        """Read stdout/stderr with a hard cap and reap the process on timeout."""
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        exceeded = threading.Event()
+
+        def _read(stream: Any, chunks: list[bytes]) -> None:
+            data = stream.read(limit + 1)
+            chunks.append(data)
+            if len(data) > limit:
+                exceeded.set()
+
+        stdout_stream = proc.stdout
+        stderr_stream = proc.stderr
+        stdin_stream = proc.stdin
+        if stdout_stream is None or stderr_stream is None or stdin_stream is None:
+            self._kill(proc)
+            raise OcrFailure(
+                "ENGINE_ERROR",
+                page_number=page_number,
+                engine_id=engine_id,
+                detail="The OCR engine process pipes were unavailable.",
+            )
+
+        out_reader = threading.Thread(target=_read, args=(stdout_stream, out_chunks), daemon=True)
+        err_reader = threading.Thread(target=_read, args=(stderr_stream, err_chunks), daemon=True)
+        out_reader.start()
+        err_reader.start()
+        try:
+            stdin_stream.write(stdin_bytes)
+            stdin_stream.close()
+        except (BrokenPipeError, OSError):
+            pass
+        if exceeded.is_set():
+            self._kill(proc)
+            out_reader.join(timeout=_KILL_WAIT_SECONDS)
+            err_reader.join(timeout=_KILL_WAIT_SECONDS)
+            raise OcrFailure(
+                "OUTPUT_LIMIT",
+                page_number=page_number,
+                engine_id=engine_id,
+                detail="The OCR engine produced output larger than the allowed limit.",
+            )
+        try:
+            return_code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise
+        out_reader.join(timeout=_KILL_WAIT_SECONDS)
+        err_reader.join(timeout=_KILL_WAIT_SECONDS)
+        if exceeded.is_set():
+            self._kill(proc)
+            out_reader.join(timeout=_KILL_WAIT_SECONDS)
+            err_reader.join(timeout=_KILL_WAIT_SECONDS)
+            raise OcrFailure(
+                "OUTPUT_LIMIT",
+                page_number=page_number,
+                engine_id=engine_id,
+                detail="The OCR engine produced output larger than the allowed limit.",
+            )
+        return return_code, b"".join(out_chunks), b"".join(err_chunks)
+
     @staticmethod
     def _kill(proc: subprocess.Popen[Any]) -> None:
         if proc.poll() is not None:
@@ -129,12 +250,19 @@ class SubprocessOcrEngine:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            return
-        killpg = getattr(os, "killpg", None)
-        getpgid = getattr(os, "getpgid", None)
-        sigkill = getattr(signal, "SIGKILL", None)
-        if callable(killpg) and callable(getpgid) and sigkill is not None:
-            with suppress(ProcessLookupError, PermissionError):
-                killpg(getpgid(proc.pid), sigkill)
         else:
-            proc.kill()
+            killpg = getattr(os, "killpg", None)
+            getpgid = getattr(os, "getpgid", None)
+            sigkill = getattr(signal, "SIGKILL", None)
+            if callable(killpg) and callable(getpgid) and sigkill is not None:
+                with suppress(ProcessLookupError, PermissionError):
+                    killpg(getpgid(proc.pid), sigkill)
+            else:
+                proc.kill()
+        try:
+            proc.wait(timeout=_KILL_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)

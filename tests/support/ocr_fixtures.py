@@ -16,9 +16,22 @@ def ocr_page(
     page_width: float = 612.0,
     page_height: float = 792.0,
     confidence: float = 0.99,
+    page_units: str = "pixels",
+    page_origin: str = "image",
+    bbox_units: str | None = None,
+    bbox_origin: str | None = None,
+    dpi: int | None = None,
 ) -> OcrPageResult:
-    """A fake engine result with a box in pixels, origin image, on a digital twin."""
-    bbox = BBox(box[0], box[1], box[2], box[3], "pixels", "image", 1000)
+    """A fake engine result with a box, on a digital twin.
+
+    ``page_units``/``page_origin`` and ``bbox_units``/``bbox_origin`` must agree with the
+    engine's output convention; the defaults are the old image-pixel convention.
+    """
+    if bbox_units is None:
+        bbox_units = page_units
+    if bbox_origin is None:
+        bbox_origin = page_origin
+    bbox = BBox(box[0], box[1], box[2], box[3], bbox_units, bbox_origin, 1000)
     line = OcrLine(
         text=text,
         bbox=bbox,
@@ -31,12 +44,13 @@ def ocr_page(
         page_number=page_number,
         page_width=page_width,
         page_height=page_height,
-        page_units="pixels",
-        page_origin="image",
+        page_units=page_units,  # type: ignore[arg-type]
+        page_origin=page_origin,  # type: ignore[arg-type]
         lines=(line,),
         text=text,
         engine_id=engine_id,
         engine_version=engine_version,
+        dpi=dpi,
     )
 
 

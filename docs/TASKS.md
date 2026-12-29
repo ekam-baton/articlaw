@@ -73,6 +73,21 @@ Canonical, prioritised backlog. Full scope, tests and security requirements for 
 | T-036 | Microsoft Agent Framework consumer validation (proposed) | BACKLOG | PLANNED | R2 | T-034 | — |
 | T-037 | Claude and other compatible client validation (OPTIONAL, proposed) | BACKLOG | PLANNED | R2 | T-034 | — |
 
+## T-010 open items (before any real client data)
+
+Recorded on `task/T-010-ocr-layer`; none of these is closed by the current PR unless stated.
+
+- Overlapping OCR runs overwrite each other: concurrent commits with different keys/page sets need a per-job page lock or an optimistic check.
+- Replay accepts any same-state transition: the state machine must require the exact expected source state and reject no-op/replay transitions.
+- `repr(OcrOptions)` exposes the password: redact `password` in repr and check logs/failures.
+- Tests miss password leaks, removed kill-on-timeout, engine identity check and state checks; process reap and output limits are now implemented in `core/ocr/runner.py` but are not regression-tested.
+- The install hint is not stored: persist `install_hint`/availability on the failure record so retries can show it without re-probing.
+
+## T-012 (not fixed now)
+
+- Secret scan fails on `tests/unit/test_bank_statement.py` line 22.
+- Two tests there fail without reportlab.
+
 ## Follow-ups (not implemented)
 
 Recorded by the TASK 2 CI timeout PR. These are future work only; no implementation or task claim is made by this PR.
