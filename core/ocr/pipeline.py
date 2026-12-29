@@ -102,6 +102,29 @@ def _validate_ocr_result(page: PageExtraction, result: OcrPageResult) -> None:
             )
 
 
+def _sanitize_engine_failure(exc: OcrFailure) -> OcrFailure:
+    """Keep typed context but drop any engine-supplied text that may leak data."""
+    hint = {
+        "ENGINE_MISSING": (
+            "The OCR engine command could not be found. Install the engine and retry."
+        ),
+        "NOT_INSTALLED": (
+            "Install an optional OCR engine for this job; digital-only jobs do not need one."
+        ),
+        "MODEL_MISSING": "Install the OCR engine and its model, or use a digital-native job.",
+        "UNSUPPORTED": "This job's page type is not supported by the OCR engine.",
+        "TIMEOUT": "The OCR engine exceeded its time limit.",
+        "CRASH": "The OCR engine exited without a valid result.",
+    }.get(exc.reason_code)
+    return OcrFailure(
+        exc.reason_code,
+        page_number=exc.page_number,
+        engine_id=exc.engine_id,
+        install_hint=hint,
+        detail="The OCR engine failed.",
+    )
+
+
 def _ocr_page(page: PageExtraction, result: OcrPageResult, input_sha256: str) -> PageExtraction:
     _validate_ocr_result(page, result)
     words = tuple(
@@ -232,7 +255,7 @@ def run_ocr(
             ocr = engine.recognise(ref, OcrOptions(password=password_text))
             updated[index] = _ocr_page(page, ocr, view.input_sha256)
         except OcrFailure as exc:
-            failed = exc
+            failed = _sanitize_engine_failure(exc)
             failed_index = index
             break
         except Exception:

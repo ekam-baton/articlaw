@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import warnings
 from dataclasses import replace
 from pathlib import Path
@@ -12,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from core.job_store import InputRecord, JobReason, JobStore, PageCommit, PayloadCommit
-from core.ocr.models import NullOcrEngine, OcrFailure, OcrOptions, OcrPageResult
+from core.ocr.models import NullOcrEngine, OcrEngine, OcrFailure, OcrOptions, OcrPageResult
 from core.ocr.pipeline import run_ocr
 from core.ocr.runner import SubprocessOcrEngine
 from core.pdf.models import BBox, PageExtraction, SourceRef, Word
@@ -142,7 +143,7 @@ class _OutOfPageEngine:
     def recognise(self, page, options):
         return ocr_page(
             1,
-            f"{DOCUMENT_TEXT}-OUT-OF-PAGE",
+            f"{DOCUMENT_TEXT} {TEST_PASSWORD}-OUT-OF-PAGE",
             (700000.0, 700000.0, 800000.0, 800000.0),
             page_units="points",
             page_origin="pdf",
@@ -210,7 +211,7 @@ result = {
     "page_origin": "pdf",
     "lines": [
         {
-            "text": "__DOCUMENT_TEXT__-OUT-OF-PAGE",
+            "text": "__DOCUMENT_TEXT__ __PASSWORD__-OUT-OF-PAGE",
             "bbox": {
                 "x0": 72.0,
                 "y0": 72.0,
@@ -226,7 +227,7 @@ result = {
             "engine_version": "test",
         }
     ],
-    "text": "__DOCUMENT_TEXT__-OUT-OF-PAGE",
+    "text": "__DOCUMENT_TEXT__ __PASSWORD__-OUT-OF-PAGE",
     "engine_id": "fake",
     "engine_version": "test",
     "dpi": 200,
@@ -240,11 +241,98 @@ sys.exit(0)
 def _bad_utf8_engine(tmp_path: Path) -> SubprocessOcrEngine:
     script = tmp_path / "bad_utf8_engine.py"
     script.write_text(
-        BAD_UTF8_SCRIPT.replace("__DOCUMENT_TEXT__", DOCUMENT_TEXT),
+        BAD_UTF8_SCRIPT.replace("__DOCUMENT_TEXT__", DOCUMENT_TEXT).replace(
+            "__PASSWORD__", TEST_PASSWORD
+        ),
         encoding="utf-8",
     )
     return SubprocessOcrEngine(
         "fake", "test", [__import__("sys").executable, str(script)], timeout=1.0
+    )
+
+
+FAILURE_SCRIPT = """
+import json
+import sys
+import time
+
+mode = sys.argv[1]
+secret = "__DOCUMENT_TEXT__ __PASSWORD__"
+
+if mode == "timeout":
+    print(secret, file=sys.stdout)
+    print(secret, file=sys.stderr)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    time.sleep(5)
+elif mode == "crash":
+    print(secret, file=sys.stdout)
+    print(secret, file=sys.stderr)
+    sys.exit(3)
+elif mode == "malformed":
+    sys.stdout.write('{"result": ' + secret)
+    sys.exit(0)
+else:
+    line = {
+        "text": secret,
+        "bbox": {
+            "x0": 72.0,
+            "y0": 72.0,
+            "x1": 300.0,
+            "y1": 200.0,
+            "scale": 1000,
+            "units": "points",
+            "origin": "pdf",
+        },
+        "confidence": 0.9,
+        "origin": "OCR",
+        "engine_id": "other" if mode == "identity" else "fake",
+        "engine_version": "test",
+    }
+    result = {
+        "page_number": 1,
+        "page_width": 612.0,
+        "page_height": 792.0,
+        "page_units": "points",
+        "page_origin": "pdf",
+        "lines": [] if mode == "empty" else [line],
+        "text": "" if mode == "empty" else secret,
+        "engine_id": "other" if mode == "identity" else "fake",
+        "engine_version": "test",
+        "dpi": 200,
+    }
+    print(json.dumps({"result": result}))
+    sys.exit(0)
+"""
+
+
+def _subprocess_failure_engine(
+    tmp_path: Path, mode: str, *, timeout: float = 5.0
+) -> SubprocessOcrEngine:
+    script = tmp_path / f"failure_{mode}.py"
+    script.write_text(
+        FAILURE_SCRIPT.replace("__DOCUMENT_TEXT__", DOCUMENT_TEXT).replace(
+            "__PASSWORD__", TEST_PASSWORD
+        ),
+        encoding="utf-8",
+    )
+    return SubprocessOcrEngine("fake", "test", [sys.executable, str(script), mode], timeout=timeout)
+
+
+def _engine_for_failure_mode(tmp_path: Path, mode: str) -> OcrEngine:
+    if mode == "bad_utf8":
+        return _bad_utf8_engine(tmp_path)
+    if mode == "missing_command":
+        return SubprocessOcrEngine(
+            "fake",
+            "test",
+            [str(tmp_path / "missing-engine.py")],
+            timeout=1.0,
+        )
+    return _subprocess_failure_engine(
+        tmp_path,
+        mode,
+        timeout=0.5 if mode == "timeout" else 5.0,
     )
 
 
@@ -277,6 +365,7 @@ def test_out_of_page_box_fails_typed_and_commits_failure(tmp_path: Path) -> None
     assert out.job.state is JobState.FAILED
     rendered = f"{out.failure}".format() + (out.failure.detail or "")
     assert DOCUMENT_TEXT not in rendered
+    assert TEST_PASSWORD not in rendered
     assert _page_rows(store, job_id) == [
         (1, "UNUSABLE", "OUT_OF_PAGE_BOX"),
         (2, "NATIVE", "pdfminer_text_layer"),
@@ -297,6 +386,7 @@ def test_non_utf8_engine_output_fails_typed(tmp_path: Path) -> None:
     assert out.job.state is JobState.FAILED
     rendered = f"{out.failure}".format() + (out.failure.detail or "")
     assert DOCUMENT_TEXT not in rendered
+    assert TEST_PASSWORD not in rendered
     assert _page_rows(store, job_id) == [
         (1, "UNUSABLE", "MALFORMED"),
         (2, "NATIVE", "pdfminer_text_layer"),
@@ -320,6 +410,50 @@ def test_missing_engine_command_fails_typed(tmp_path: Path) -> None:
         (1, "UNUSABLE", "ENGINE_MISSING"),
         (2, "NATIVE", "pdfminer_text_layer"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("timeout", "TIMEOUT"),
+        ("crash", "CRASH"),
+        ("malformed", "MALFORMED"),
+        ("empty", "EMPTY"),
+        ("identity", "MALFORMED"),
+        ("bad_utf8", "MALFORMED"),
+        ("missing_command", "ENGINE_MISSING"),
+    ],
+)
+def test_runtime_failure_modes_are_typed_and_do_not_leak(
+    tmp_path: Path, mode: str, reason: str
+) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    out = run_ocr(
+        store,
+        job_id,
+        engine=_engine_for_failure_mode(tmp_path, mode),
+        key=f"ocr-mode-{mode}",
+    )
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == reason
+    assert out.job.state is JobState.FAILED
+    rendered = f"{out.failure}".format() + (out.failure.detail or "") + repr(out.failure)
+    assert DOCUMENT_TEXT not in rendered
+    assert TEST_PASSWORD not in rendered
+    record = store.get_ocr_failure(job_id)
+    assert record is not None
+    assert record.reason_code == reason
+    expected_hints = {
+        "timeout": "The OCR engine exceeded its time limit.",
+        "crash": "The OCR engine exited without a valid result.",
+        "missing_command": (
+            "The OCR engine command could not be found. Install the engine and retry."
+        ),
+    }
+    assert record.install_hint == expected_hints.get(mode)
+    assert DOCUMENT_TEXT not in repr(record)
+    assert TEST_PASSWORD not in repr(record)
 
 
 def test_engine_runtime_error_is_typed_without_leaking_document_text_or_password(
@@ -597,6 +731,9 @@ def test_run_ocr_failure_record_omits_detail_and_document_text(tmp_path: Path) -
     assert not hasattr(record, "detail")
     assert DOCUMENT_TEXT not in repr(record)
     assert TEST_PASSWORD not in repr(record)
+    rendered = f"{out.failure}".format() + (out.failure.detail or "") + repr(out.failure)
+    assert DOCUMENT_TEXT not in rendered
+    assert TEST_PASSWORD not in rendered
 
 
 class _LeakyEngine:
