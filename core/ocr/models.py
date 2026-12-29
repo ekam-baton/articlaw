@@ -89,6 +89,10 @@ class OcrOptions:
         if any(not isinstance(language, str) or not language for language in self.languages):
             raise ValueError("languages must be non-empty strings")
 
+    def __repr__(self) -> str:
+        password = "<redacted>" if self.password is not None else None
+        return f"OcrOptions(dpi={self.dpi!r}, languages={self.languages!r}, password={password!r})"
+
 
 @dataclass(frozen=True, slots=True)
 class OcrLine:

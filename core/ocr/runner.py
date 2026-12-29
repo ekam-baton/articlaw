@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from contextlib import suppress
 from typing import Any
 
@@ -221,10 +222,26 @@ class SubprocessOcrEngine:
                 engine_id=engine_id,
                 detail="The OCR engine produced output larger than the allowed limit.",
             )
-        try:
-            return_code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            raise
+
+        deadline = time.monotonic() + timeout
+        while True:
+            if exceeded.is_set():
+                self._kill(proc)
+                out_reader.join(timeout=_KILL_WAIT_SECONDS)
+                err_reader.join(timeout=_KILL_WAIT_SECONDS)
+                raise OcrFailure(
+                    "OUTPUT_LIMIT",
+                    page_number=page_number,
+                    engine_id=engine_id,
+                    detail="The OCR engine produced output larger than the allowed limit.",
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("OCR engine", timeout)
+            if proc.poll() is not None:
+                return_code = proc.returncode
+                break
+            time.sleep(min(0.05, remaining))
         out_reader.join(timeout=_KILL_WAIT_SECONDS)
         err_reader.join(timeout=_KILL_WAIT_SECONDS)
         if exceeded.is_set():

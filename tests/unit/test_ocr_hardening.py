@@ -12,12 +12,12 @@ from pathlib import Path
 import pytest
 
 from core.job_store import InputRecord, JobStore, PageCommit, PayloadCommit
-from core.ocr.models import NullOcrEngine, OcrPageResult
+from core.ocr.models import NullOcrEngine, OcrOptions, OcrPageResult
 from core.ocr.pipeline import run_ocr
 from core.ocr.runner import SubprocessOcrEngine
 from core.pdf.models import BBox, PageExtraction, SourceRef, Word
 from core.pdf.payload import dump_extraction, load_extraction
-from core.state_machine import JobState
+from core.state_machine import IllegalTransition, JobState
 from tests.support import ingest_fixtures as fx
 from tests.support.ocr_fixtures import ocr_page, t009_extraction
 
@@ -57,6 +57,37 @@ def _ocr_job(tmp_path: Path) -> tuple[JobStore, str, object]:
         payload=PayloadCommit(view.input_sha256, 2, payload_sha, blob),
     )
     return store, job_id, view
+
+
+def test_repr_redacts_password() -> None:
+    options = OcrOptions(dpi=300, languages=("eng",), password=TEST_PASSWORD)
+    rendered = repr(options)
+    assert TEST_PASSWORD not in rendered
+    assert "<redacted>" in rendered
+    assert "dpi=300" in rendered
+    assert "languages=('eng',)" in rendered
+
+
+def test_run_ocr_rejects_non_extracted_job_without_engine_call(tmp_path: Path) -> None:
+    store, _audit, _config = fx.workspace(tmp_path)
+    job_id = fx.new_job(store)
+    data = fx.pdf(1)
+    sha = hashlib.sha256(data).hexdigest()
+    input_path = store.workspace / "jobs" / job_id / "input" / f"{sha}.pdf"
+    input_path.parent.mkdir(parents=True, exist_ok=True)
+    input_path.write_bytes(data)
+    store._write(
+        job_id,
+        "ingest",
+        JobState.INGESTED,
+        None,
+        "worker",
+        InputRecord(sha, len(data), 1, "none"),
+    )
+    engine = _NoCallEngine()
+    with pytest.raises(IllegalTransition):
+        run_ocr(store, job_id, engine=engine, key="ocr")
+    assert engine.calls == []
 
 
 def _page_rows(store: JobStore, job_id: str) -> list[tuple[int, str, str]]:
