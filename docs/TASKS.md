@@ -80,7 +80,7 @@ Recorded on `task/T-010-ocr-layer`; none of these is closed by the current PR un
 - Overlapping OCR runs overwrite each other: concurrent commits with different keys/page sets need a per-job page lock or an optimistic check.
 - Replay accepts any same-state transition: the state machine must require the exact expected source state and reject no-op/replay transitions.
 - `repr(OcrOptions)` exposes the password: redact `password` in repr and check logs/failures.
-- Tests miss password leaks, removed kill-on-timeout, engine identity check and state checks; process reap and output limits are now implemented in `core/ocr/runner.py` but are not regression-tested.
+- Password-leak coverage is partial (runtime, out-of-page and non-UTF-8 failures are asserted clean); removed kill-on-timeout, engine identity check and state checks are not covered. Process reap and output limits are implemented in `core/ocr/runner.py` but are not regression-tested.
 - The install hint is not stored: persist `install_hint`/availability on the failure record so retries can show it without re-probing.
 
 ## T-012 (not fixed now)
