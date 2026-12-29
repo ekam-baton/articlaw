@@ -20,7 +20,7 @@ from core.ocr.models import FakeOcrEngine
 from core.ocr.pipeline import run_ocr
 from core.pdf.models import ExtractionResult, PageExtraction
 from core.pdf.payload import dump_extraction, load_extraction
-from core.state_machine import JobState
+from core.state_machine import IllegalTransition, JobState
 from tests.support import ingest_fixtures as fx
 from tests.support.job_fixtures import SimulatedCrash
 from tests.support.ocr_fixtures import ocr_page, t009_extraction
@@ -259,3 +259,26 @@ def test_run_ocr_reports_concurrent_commit_without_overwriting(tmp_path: Path, m
     assert out.failure.reason_code == "CONCURRENT_COMMIT"
     assert out.committed is False
     assert store.get_extraction(job_id).payload_sha256 == old.payload_sha256
+
+
+def test_non_ocr_same_state_commit_is_rejected(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    current = store.get_extraction(job_id)
+    payload = PayloadCommit(
+        current.input_sha256,
+        current.page_count,
+        current.payload_sha256,
+        current.payload,
+    )
+    before_transitions = len(store.transitions(job_id))
+    with pytest.raises(IllegalTransition):
+        store.commit_extraction(
+            job_id,
+            key="same-state",
+            actor="worker",
+            pages=current.pages,
+            payload=payload,
+        )
+    assert store.get_job(job_id).state is JobState.EXTRACTED
+    assert store.get_extraction(job_id).payload_sha256 == current.payload_sha256
+    assert len(store.transitions(job_id)) == before_transitions
