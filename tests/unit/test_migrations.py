@@ -81,3 +81,14 @@ def test_failed_migration_leaves_nothing_half_applied() -> None:
     assert not c.in_transaction
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "ok_table" not in tables
+
+
+def test_ocr_failure_migration_upgrades_a_version_three_database() -> None:
+    c = conn()
+    apply_migrations(c, MIGRATIONS[:3], now=NOW)
+    tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "job_ocr_failures" not in tables
+    assert apply_migrations(c, now=NOW) == MIGRATIONS[-1].version
+    assert versions(c) == [m.version for m in MIGRATIONS]
+    tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "job_ocr_failures" in tables

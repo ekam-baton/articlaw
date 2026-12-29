@@ -19,6 +19,7 @@ from core.job_store import (
     JobReason,
     JobStore,
     JobView,
+    OcrFailureRecord,
     PageCommit,
     PayloadCommit,
 )
@@ -146,8 +147,9 @@ def _page_commit(page: PageExtraction) -> PageCommit:
     )
 
 
-def _engine_failure(engine: OcrEngine, page: PageExtraction | None) -> OcrFailure | None:
-    availability = engine.availability()
+def _engine_failure(
+    engine: OcrEngine, page: PageExtraction | None, availability: str
+) -> OcrFailure | None:
     if availability == "INSTALLED":
         return None
     reason = {
@@ -192,7 +194,8 @@ def run_ocr(
     if not pending:
         return OcrRunResult(success=True, job=job, result=result, committed=False)
 
-    preflight = _engine_failure(engine, result.pages[pending[0]])
+    availability = engine.availability()
+    preflight = _engine_failure(engine, result.pages[pending[0]], availability)
     if preflight is not None:
         pages = list(result.pages)
         for index in pending:
@@ -201,7 +204,7 @@ def run_ocr(
                 decision="UNUSABLE",
                 reason_code=preflight.reason_code,
             )
-        _commit_failure(store, job_id, key, actor, pages, preflight)
+        _commit_failure(store, job_id, key, actor, pages, preflight, availability)
         return OcrRunResult(
             success=False,
             job=store.get_job(job_id),
@@ -253,7 +256,7 @@ def run_ocr(
             decision="UNUSABLE",
             reason_code=failed.reason_code,
         )
-        _commit_failure(store, job_id, key, actor, pages, failed)
+        _commit_failure(store, job_id, key, actor, pages, failed, availability)
         return OcrRunResult(
             success=False,
             job=store.get_job(job_id),
@@ -299,6 +302,7 @@ def _commit_failure(
     actor: str,
     pages: list[PageExtraction],
     failure: OcrFailure,
+    availability: str,
 ) -> None:
     reason = (
         JobReason.WORKER_INTERRUPTED
@@ -306,10 +310,22 @@ def _commit_failure(
         else JobReason.STAGE_ERROR
     )
     page_commits = tuple(_page_commit(page) for page in pages)
+    current = store.get_extraction(job_id)
+    record = OcrFailureRecord(
+        job_id=job_id,
+        payload_sha256=current.payload_sha256,
+        page_number=failure.page_number,
+        reason_code=failure.reason_code,
+        engine_id=failure.engine_id,
+        install_hint=failure.install_hint,
+        availability=availability,
+        created_at=store._now(),
+    )
     store.commit_ocr_result(
         job_id,
         key=key,
         actor=actor,
         pages=page_commits,
         reason=reason,
+        ocr_failure=record,
     )

@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from core.job_store import InputRecord, JobStore, PageCommit, PayloadCommit
-from core.ocr.models import NullOcrEngine, OcrOptions, OcrPageResult
+from core.job_store import InputRecord, JobReason, JobStore, PageCommit, PayloadCommit
+from core.ocr.models import NullOcrEngine, OcrFailure, OcrOptions, OcrPageResult
 from core.ocr.pipeline import run_ocr
 from core.ocr.runner import SubprocessOcrEngine
 from core.pdf.models import BBox, PageExtraction, SourceRef, Word
@@ -567,3 +567,97 @@ def test_legacy_payload_encoding_omits_optional_fields() -> None:
     )
     assert "dpi" not in page.to_dict()
     assert replace(page, dpi=300).to_dict()["dpi"] == 300
+
+
+def test_run_ocr_failure_persists_install_hint_and_availability(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    engine = NullOcrEngine()
+    out = run_ocr(store, job_id, engine=engine, key="ocr-fail")
+    assert not out.success
+    record = store.get_ocr_failure(job_id)
+    assert record is not None
+    assert record.reason_code == "NOT_INSTALLED"
+    assert record.availability == "NOT_INSTALLED"
+    assert record.engine_id == "null"
+    assert record.page_number == 1
+    assert record.install_hint == out.failure.install_hint
+    assert record.payload_sha256
+
+
+def test_run_ocr_failure_record_omits_detail_and_document_text(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    engine = _LeakyEngine()
+    out = run_ocr(store, job_id, engine=engine, key="ocr-leaky")
+    assert not out.success
+    record = store.get_ocr_failure(job_id)
+    assert record is not None
+    assert record.reason_code == "ENGINE_ERROR"
+    assert record.availability == "INSTALLED"
+    assert record.install_hint is None
+    assert not hasattr(record, "detail")
+    assert DOCUMENT_TEXT not in repr(record)
+    assert TEST_PASSWORD not in repr(record)
+
+
+class _LeakyEngine:
+    engine_id = "fake"
+    engine_version = "test"
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        raise OcrFailure(
+            "ENGINE_ERROR",
+            page_number=page.page_number,
+            engine_id=self.engine_id,
+            detail=f"{DOCUMENT_TEXT} {TEST_PASSWORD}",
+        )
+
+
+def test_ocr_failure_commit_crash_leaves_no_partial_failure_record(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    old = store.get_extraction(job_id).payload_sha256
+    original_fault = store._fault
+
+    def fault(point: str) -> None:
+        if point == "before_commit":
+            raise RuntimeError("injected crash before commit")
+        original_fault(point)
+
+    monkeypatch.setattr(store, "_fault", fault)
+    with pytest.raises(RuntimeError, match="injected crash"):
+        run_ocr(store, job_id, engine=NullOcrEngine(), key="ocr-crash")
+    assert store.get_ocr_failure(job_id) is None
+    assert store.get_job(job_id).state is JobState.EXTRACTED
+    assert store.get_extraction(job_id).payload_sha256 == old
+
+
+def test_failed_ocr_commit_replay_does_not_duplicate_the_record(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    before = store.get_extraction(job_id)
+    pages = tuple(
+        replace(page, decision="UNUSABLE", reason_code="NOT_INSTALLED") if page.page == 1 else page
+        for page in before.pages
+    )
+    out = run_ocr(store, job_id, engine=NullOcrEngine(), key="ocr-fail")
+    assert not out.success
+    record = store.get_ocr_failure(job_id)
+    assert record is not None
+    store.commit_ocr_result(
+        job_id,
+        key="ocr-fail",
+        actor="worker",
+        pages=pages,
+        reason=JobReason.STAGE_ERROR,
+        ocr_failure=record,
+    )
+    assert store.get_ocr_failure(job_id) == record
+    assert (
+        store._conn.execute(
+            "SELECT COUNT(*) FROM job_ocr_failures WHERE job_id = ?", (job_id,)
+        ).fetchone()[0]
+        == 1
+    )

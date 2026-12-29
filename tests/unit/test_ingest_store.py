@@ -241,7 +241,7 @@ def test_migration_two_applies_on_a_version_one_database(tmp_path: Path) -> None
     job = fx.new_job(store)
     stage(tmp_path, job)
     store.ingest_job(job, RECORD, key="k", actor="worker")
-    assert [m.version for m in MIGRATIONS] == [1, 2, 3]
+    assert [m.version for m in MIGRATIONS] == [1, 2, 3, 4]
     assert store.get_input(job).page_count == 2
 
 
