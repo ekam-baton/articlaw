@@ -180,16 +180,27 @@ class SubprocessOcrEngine:
         page_number: int,
         engine_id: str,
     ) -> tuple[int, bytes, bytes]:
-        """Read stdout/stderr with a hard cap and reap the process on timeout."""
+        """Read stdout/stderr until EOF under one deadline and a hard per-stream cap."""
         out_chunks: list[bytes] = []
         err_chunks: list[bytes] = []
+        totals = {"out": 0, "err": 0}
         exceeded = threading.Event()
+        lock = threading.Lock()
 
-        def _read(stream: Any, chunks: list[bytes]) -> None:
-            data = stream.read(limit + 1)
-            chunks.append(data)
-            if len(data) > limit:
-                exceeded.set()
+        def _read(stream: Any, chunks: list[bytes], key: str) -> None:
+            while not exceeded.is_set():
+                try:
+                    data = stream.read(64 * 1024)
+                except (OSError, ValueError):
+                    return
+                if not data:
+                    return
+                with lock:
+                    totals[key] += len(data)
+                    if totals[key] > limit:
+                        exceeded.set()
+                        return
+                    chunks.append(data)
 
         stdout_stream = proc.stdout
         stderr_stream = proc.stderr
@@ -203,27 +214,26 @@ class SubprocessOcrEngine:
                 detail="The OCR engine process pipes were unavailable.",
             )
 
-        out_reader = threading.Thread(target=_read, args=(stdout_stream, out_chunks), daemon=True)
-        err_reader = threading.Thread(target=_read, args=(stderr_stream, err_chunks), daemon=True)
+        deadline = time.monotonic() + timeout
+        out_reader = threading.Thread(
+            target=_read, args=(stdout_stream, out_chunks, "out"), daemon=True
+        )
+        err_reader = threading.Thread(
+            target=_read, args=(stderr_stream, err_chunks, "err"), daemon=True
+        )
         out_reader.start()
         err_reader.start()
-        try:
-            stdin_stream.write(stdin_bytes)
-            stdin_stream.close()
-        except (BrokenPipeError, OSError):
-            pass
-        if exceeded.is_set():
-            self._kill(proc)
-            out_reader.join(timeout=_KILL_WAIT_SECONDS)
-            err_reader.join(timeout=_KILL_WAIT_SECONDS)
-            raise OcrFailure(
-                "OUTPUT_LIMIT",
-                page_number=page_number,
-                engine_id=engine_id,
-                detail="The OCR engine produced output larger than the allowed limit.",
-            )
 
-        deadline = time.monotonic() + timeout
+        def _write_stdin() -> None:
+            try:
+                stdin_stream.write(stdin_bytes)
+                stdin_stream.close()
+            except (BrokenPipeError, OSError):
+                pass
+
+        writer = threading.Thread(target=_write_stdin, daemon=True)
+        writer.start()
+
         while True:
             if exceeded.is_set():
                 self._kill(proc)
@@ -237,13 +247,36 @@ class SubprocessOcrEngine:
                 )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                self._kill(proc)
+                out_reader.join(timeout=_KILL_WAIT_SECONDS)
+                err_reader.join(timeout=_KILL_WAIT_SECONDS)
                 raise subprocess.TimeoutExpired("OCR engine", timeout)
             if proc.poll() is not None:
-                return_code = proc.returncode
+                drain = min(_KILL_WAIT_SECONDS, max(remaining, 0.01))
+                out_reader.join(timeout=drain)
+                err_reader.join(timeout=drain)
+                if out_reader.is_alive() or err_reader.is_alive():
+                    self._kill(proc)
+                    out_reader.join(timeout=_KILL_WAIT_SECONDS)
+                    err_reader.join(timeout=_KILL_WAIT_SECONDS)
+                    raise OcrFailure(
+                        "ENGINE_ERROR",
+                        page_number=page_number,
+                        engine_id=engine_id,
+                        detail="The OCR engine output pipes did not close.",
+                    )
                 break
-            time.sleep(min(0.05, remaining))
-        out_reader.join(timeout=_KILL_WAIT_SECONDS)
-        err_reader.join(timeout=_KILL_WAIT_SECONDS)
+            time.sleep(min(0.02, remaining))
+
+        writer.join(timeout=min(_KILL_WAIT_SECONDS, max(remaining, 0.01)))
+        if writer.is_alive():
+            self._kill(proc)
+            raise OcrFailure(
+                "ENGINE_ERROR",
+                page_number=page_number,
+                engine_id=engine_id,
+                detail="The OCR engine did not consume its input.",
+            )
         if exceeded.is_set():
             self._kill(proc)
             out_reader.join(timeout=_KILL_WAIT_SECONDS)
@@ -254,7 +287,7 @@ class SubprocessOcrEngine:
                 engine_id=engine_id,
                 detail="The OCR engine produced output larger than the allowed limit.",
             )
-        return return_code, b"".join(out_chunks), b"".join(err_chunks)
+        return proc.returncode, b"".join(out_chunks), b"".join(err_chunks)
 
     @staticmethod
     def _kill(proc: subprocess.Popen[Any]) -> None:
