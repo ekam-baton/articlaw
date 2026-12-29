@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DictionaryObject, NameObject, TextStringObject
-from reportlab.pdfgen import canvas
 
 from core.ingest.errors import ActiveContentRejected, IngestError
 from core.ingest.limits import IngestLimits
@@ -38,9 +37,14 @@ DOCUMENT_MARKER = "CANARY-DOC-TEXT-ABC"
 PASSPHRASE = USER_PHRASE
 
 
+def _reportlab_canvas():
+    """Import reportlab only where a synthetic PDF needs it; other tests still run."""
+    return pytest.importorskip("reportlab.pdfgen").canvas
+
+
 def _secret_pdf() -> bytes:
     buffer = io.BytesIO()
-    pdf = canvas.Canvas(buffer)
+    pdf = _reportlab_canvas().Canvas(buffer)
     pdf.drawString(72, 720, DOCUMENT_MARKER)
     pdf.drawString(72, 700, "synthetic-test-only")
     pdf.showPage()
