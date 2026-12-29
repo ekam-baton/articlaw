@@ -89,6 +89,10 @@ class OcrOptions:
         if any(not isinstance(language, str) or not language for language in self.languages):
             raise ValueError("languages must be non-empty strings")
 
+    def __repr__(self) -> str:
+        password = "<redacted>" if self.password is not None else None
+        return f"OcrOptions(dpi={self.dpi!r}, languages={self.languages!r}, password={password!r})"
+
 
 @dataclass(frozen=True, slots=True)
 class OcrLine:
@@ -131,6 +135,7 @@ class OcrPageResult:
     engine_id: str
     engine_version: str
     warnings: tuple[str, ...] = ()
+    dpi: int | None = None
 
     def __post_init__(self) -> None:
         if self.page_number < 1:
@@ -147,6 +152,10 @@ class OcrPageResult:
             raise ValueError("OCR page origin must be 'pdf' or 'image'")
         if not self.engine_id or not self.engine_version:
             raise ValueError("OCR page needs engine_id and engine_version")
+        if self.dpi is not None and (
+            not isinstance(self.dpi, int) or isinstance(self.dpi, bool) or self.dpi <= 0
+        ):
+            raise ValueError("OCR page dpi must be a positive integer")
         if not isinstance(self.text, str):
             raise ValueError("OCR page text must be a string")
         object.__setattr__(self, "lines", tuple(self.lines))
@@ -163,7 +172,7 @@ class OcrPageResult:
         return self.lines
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "page_number": self.page_number,
             "page_width": self.page_width,
             "page_height": self.page_height,
@@ -185,6 +194,9 @@ class OcrPageResult:
             "engine_version": self.engine_version,
             "warnings": list(self.warnings),
         }
+        if self.dpi is not None:
+            result["dpi"] = self.dpi
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> OcrPageResult:
@@ -202,9 +214,12 @@ class OcrPageResult:
             origin_value = raw.get("origin", "OCR")
             if origin_value != "OCR":
                 raise ValueError("OCR line origin must be OCR")
+            raw_text = raw.get("text")
+            if not isinstance(raw_text, str):
+                raise ValueError("OCR line text must be a string")
             lines.append(
                 OcrLine(
-                    text=str(raw.get("text", "")),
+                    text=raw_text,
                     bbox=BBox.from_dict(bbox),
                     confidence=None if confidence is None else float(confidence),
                     origin="OCR",
@@ -223,6 +238,11 @@ class OcrPageResult:
         warnings_value = data.get("warnings")
         if warnings_value is None:
             warnings_value = []
+        dpi_value = data.get("dpi")
+        if dpi_value is not None and (
+            not isinstance(dpi_value, int) or isinstance(dpi_value, bool) or dpi_value <= 0
+        ):
+            raise ValueError("OCR result dpi must be a positive integer")
         if not isinstance(page_number_value, int):
             raise ValueError("OCR result page_number must be an integer")
         if not isinstance(page_width_value, (int, float)):
@@ -252,6 +272,7 @@ class OcrPageResult:
             engine_id=engine_id_value,
             engine_version=engine_version_value,
             warnings=tuple(str(w) for w in warnings_value),
+            dpi=dpi_value,
         )
 
 

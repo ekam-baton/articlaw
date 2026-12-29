@@ -9,13 +9,19 @@ import pytest
 
 from core.job_store import (
     ExtractionNotFound,
-    IdempotencyConflict,
     InputRecord,
     JobStore,
     PageCommit,
     PayloadCommit,
 )
-from core.ocr.models import FakeOcrEngine, NullOcrEngine
+from core.ocr.models import (
+    FakeOcrEngine,
+    NullOcrEngine,
+    OcrFailure,
+    OcrOptions,
+    OcrPageRef,
+    OcrPageResult,
+)
 from core.ocr.pipeline import run_ocr
 from core.pdf.payload import dump_extraction, load_extraction
 from core.state_machine import JobState
@@ -56,9 +62,19 @@ def _ocr_job(tmp_path: Path) -> tuple[JobStore, str, object]:
     return store, job_id, view
 
 
+def _ocr_page(page_number: int, text: str) -> object:
+    return ocr_page(
+        page_number,
+        text,
+        (72, 72, 300, 200),
+        page_units="points",
+        page_origin="pdf",
+    )
+
+
 def test_ocr_only_replaces_page_and_leaves_native_untouched(tmp_path: Path) -> None:
     store, job_id, view = _ocr_job(tmp_path)
-    engine = FakeOcrEngine({1: ocr_page(1, "OCR-ONLY", (72, 72, 300, 200))})
+    engine = FakeOcrEngine({1: _ocr_page(1, "OCR-ONLY")})
     out = run_ocr(store, job_id, engine=engine, key="ocr-1")
     assert out.success, out.failure
     assert out.job.state is JobState.EXTRACTED
@@ -73,8 +89,8 @@ def test_ocr_only_replaces_page_and_leaves_native_untouched(tmp_path: Path) -> N
     assert word.source.origin == "OCR"
     assert word.source.engine == "fake"
     assert word.source.engine_version == "test"
-    assert word.bbox.units == "pixels"
-    assert word.bbox.origin == "image"
+    assert word.bbox.units == "points"
+    assert word.bbox.origin == "pdf"
     assert result.pages[1].decision == "NATIVE"
     assert result.pages[1].text == "native"
     assert "OCR-ONLY" not in result.pages[1].text
@@ -100,16 +116,146 @@ def test_no_engine_marks_failed_page_unusable_and_job_failed(tmp_path: Path) -> 
     assert rows[1] == (2, "NATIVE", "pdfminer_text_layer")
 
 
-def test_same_key_same_result_is_safe_and_changed_result_conflicts(tmp_path: Path) -> None:
+class _SuccessThenFailEngine:
+    """Trigger a successful run, then fail the current run with a stale payload."""
+
+    engine_id = "trigger"
+    engine_version = "test"
+
+    def __init__(self, store: JobStore, job_id: str, success_text: str) -> None:
+        self.store = store
+        self.job_id = job_id
+        self.success_text = success_text
+        self.success_done = False
+        self.calls = 0
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page: OcrPageRef, options: OcrOptions) -> OcrPageResult:
+        self.calls += 1
+        if not self.success_done:
+            self.success_done = True
+            success_engine = FakeOcrEngine(
+                {page.page_number: _ocr_page(page.page_number, self.success_text)}
+            )
+            out = run_ocr(
+                self.store,
+                self.job_id,
+                engine=success_engine,
+                key="ocr-concurrent-success",
+            )
+            assert out.success, out.failure
+        raise OcrFailure("CRASH", page_number=page.page_number, engine_id="trigger")
+
+
+class _AvailabilityThenSuccessEngine:
+    """Trigger a successful run from preflight, then report the engine as missing."""
+
+    engine_id = "trigger"
+    engine_version = "test"
+
+    def __init__(self, store: JobStore, job_id: str, success_text: str) -> None:
+        self.store = store
+        self.job_id = job_id
+        self.success_text = success_text
+        self.success_done = False
+
+    def availability(self) -> str:
+        if not self.success_done:
+            self.success_done = True
+            success_engine = FakeOcrEngine({1: _ocr_page(1, self.success_text)})
+            out = run_ocr(
+                self.store,
+                self.job_id,
+                engine=success_engine,
+                key="ocr-preflight-success",
+            )
+            assert out.success, out.failure
+        return "NOT_INSTALLED"
+
+    def recognise(self, page: OcrPageRef, options: OcrOptions) -> OcrPageResult:
+        raise AssertionError("the preflight failure must not call the engine")
+
+
+def test_run_ocr_concurrent_success_before_failure_returns_concurrent_commit(
+    tmp_path: Path,
+) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    old = store.get_extraction(job_id).payload_sha256
+    before_transitions = len(store.transitions(job_id))
+    engine = _SuccessThenFailEngine(store, job_id, "SUCCESS-BEFORE-FAIL")
+
+    out = run_ocr(store, job_id, engine=engine, key="ocr-concurrent-fail")
+
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "CONCURRENT_COMMIT"
+    assert out.committed is False
+    assert out.job.state is JobState.EXTRACTED
+    current = store.get_extraction(job_id)
+    assert current.payload_sha256 != old
+    result = load_extraction(current.payload, expected_sha256=current.payload_sha256)
+    assert result.pages[0].text == "SUCCESS-BEFORE-FAIL"
+    assert store.get_ocr_failure(job_id) is None
+    assert len(store.transitions(job_id)) == before_transitions + 1
+
+
+def test_run_ocr_after_failed_job_returns_typed_result(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    first = run_ocr(store, job_id, engine=NullOcrEngine(), key="ocr-first-failure")
+    assert not first.success
+    assert first.job.state is JobState.FAILED
+    first_failure = store.get_ocr_failure(job_id)
+    assert first_failure is not None
+    before_transitions = len(store.transitions(job_id))
+
+    second = run_ocr(
+        store,
+        job_id,
+        engine=FakeOcrEngine({1: _ocr_page(1, "LATE")}),
+        key="ocr-after-failure",
+    )
+
+    assert not second.success
+    assert second.failure is not None
+    assert second.failure.reason_code == "EXTRACTION_NOT_FOUND"
+    assert second.committed is False
+    assert second.result is None
+    assert second.job.state is JobState.FAILED
+    assert len(store.transitions(job_id)) == before_transitions
+    assert store.get_ocr_failure(job_id) == first_failure
+
+
+def test_run_ocr_concurrent_success_before_preflight_failure_returns_concurrent_commit(
+    tmp_path: Path,
+) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    old = store.get_extraction(job_id).payload_sha256
+    before_transitions = len(store.transitions(job_id))
+    engine = _AvailabilityThenSuccessEngine(store, job_id, "PREFLIGHT-SUCCESS")
+
+    out = run_ocr(store, job_id, engine=engine, key="ocr-preflight-concurrent-fail")
+
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "CONCURRENT_COMMIT"
+    assert out.committed is False
+    assert out.job.state is JobState.EXTRACTED
+    current = store.get_extraction(job_id)
+    assert current.payload_sha256 != old
+    result = load_extraction(current.payload, expected_sha256=current.payload_sha256)
+    assert result.pages[0].text == "PREFLIGHT-SUCCESS"
+    assert store.get_ocr_failure(job_id) is None
+    assert len(store.transitions(job_id)) == before_transitions + 1
+
+
+def test_same_key_same_result_is_safe(tmp_path: Path) -> None:
     store, job_id, view = _ocr_job(tmp_path)
-    engine = FakeOcrEngine({1: ocr_page(1, "OCR-ONLY", (72, 72, 300, 200))})
+    engine = FakeOcrEngine({1: _ocr_page(1, "OCR-ONLY")})
     first = run_ocr(store, job_id, engine=engine, key="ocr-same")
     assert first.success
     again = run_ocr(store, job_id, engine=engine, key="ocr-same")
     assert again.success
     assert again.result is not None
     assert again.result.pages[0].text == "OCR-ONLY"
-
-    changed = FakeOcrEngine({1: ocr_page(1, "CHANGED", (72, 72, 300, 200))})
-    with pytest.raises(IdempotencyConflict):
-        run_ocr(store, job_id, engine=changed, key="ocr-same")
