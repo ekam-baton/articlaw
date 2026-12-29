@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 
 from core.job_store import InputRecord, JobReason, JobStore, PageCommit, PayloadCommit
-from core.ocr.models import NullOcrEngine, OcrEngine, OcrFailure, OcrOptions, OcrPageResult
+from core.ocr.models import (
+    NullOcrEngine,
+    OcrEngine,
+    OcrFailure,
+    OcrOptions,
+    OcrPageRef,
+    OcrPageResult,
+)
 from core.ocr.pipeline import run_ocr
 from core.ocr.runner import SubprocessOcrEngine
 from core.pdf.models import BBox, PageExtraction, SourceRef, Word
@@ -163,6 +170,54 @@ class _RuntimeErrorEngine:
         raise RuntimeError(f"engine exploded with {TEST_PASSWORD} and {DOCUMENT_TEXT}")
 
 
+class _UnknownReasonEngine:
+    engine_id = "fake"
+    engine_version = "test"
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        raise OcrFailure(
+            "NOT_AN_ALLOWED_CODE",
+            page_number=page.page_number,
+            engine_id=self.engine_id,
+            detail=f"{DOCUMENT_TEXT} {TEST_PASSWORD}",
+        )
+
+
+class _WrongEngineIdEngine:
+    engine_id = "fake"
+    engine_version = "test"
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page, options):
+        return ocr_page(
+            1,
+            "WRONG-ENGINE-ID",
+            (72.0, 72.0, 300.0, 200.0),
+            engine_id="other",
+            engine_version="test",
+            page_units="points",
+            page_origin="pdf",
+            bbox_units="points",
+            bbox_origin="pdf",
+        )
+
+
+class _AvailabilityRaisingEngine:
+    engine_id = "boom"
+    engine_version = "test"
+
+    def availability(self) -> str:
+        raise RuntimeError(f"availability failed with {TEST_PASSWORD} and {DOCUMENT_TEXT}")
+
+    def recognise(self, page, options):
+        raise AssertionError("availability failure must not call recognise")
+
+
 class _NoCallEngine:
     engine_id = "no-call"
     engine_version = "test"
@@ -197,6 +252,79 @@ class _DpiConfidenceEngine:
             bbox_units="points",
             bbox_origin="pdf",
         )
+
+
+ENGINE_RECORD_SCRIPT = """
+import json
+import sys
+from pathlib import Path
+
+request = json.loads(sys.stdin.read())
+Path(sys.argv[1]).write_text(
+    json.dumps({"argv": sys.argv, "password": request.get("password")}),
+    encoding="utf-8",
+)
+result = {
+    "page_number": 1,
+    "page_width": 612.0,
+    "page_height": 792.0,
+    "page_units": "points",
+    "page_origin": "pdf",
+    "lines": [
+        {
+            "text": "synthetic-page-text",
+            "bbox": {
+                "x0": 72000,
+                "y0": 72000,
+                "x1": 300000,
+                "y1": 200000,
+                "scale": 1000,
+                "units": "points",
+                "origin": "pdf",
+            },
+            "confidence": 0.9,
+            "origin": "OCR",
+            "engine_id": "fake",
+            "engine_version": "test",
+        }
+    ],
+    "text": "synthetic-page-text",
+    "engine_id": "fake",
+    "engine_version": "test",
+}
+sys.stdout.write(json.dumps({"result": result}))
+"""
+
+
+def test_password_is_not_passed_to_argv(tmp_path: Path) -> None:
+    data = fx.pdf(1)
+    input_path = tmp_path / "page.pdf"
+    input_path.write_bytes(data)
+    input_sha256 = hashlib.sha256(data).hexdigest()
+    record_path = tmp_path / "engine_argv.json"
+    script = tmp_path / "password_argv_engine.py"
+    script.write_text(ENGINE_RECORD_SCRIPT, encoding="utf-8")
+    engine = SubprocessOcrEngine(
+        "fake",
+        "test",
+        [sys.executable, str(script), str(record_path)],
+        timeout=5.0,
+    )
+    page = OcrPageRef(
+        input_path=input_path,
+        input_sha256=input_sha256,
+        page_number=1,
+        page_count=1,
+        page_width=612.0,
+        page_height=792.0,
+        page_units="points",
+        page_origin="pdf",
+    )
+    result = engine.recognise(page, OcrOptions(password=TEST_PASSWORD))
+    assert "synthetic-page-text" in result.text
+    recorded = json.loads(record_path.read_text(encoding="utf-8"))
+    assert all(TEST_PASSWORD not in argument for argument in recorded["argv"])
+    assert recorded["password"] == TEST_PASSWORD
 
 
 BAD_UTF8_SCRIPT = """
@@ -354,6 +482,59 @@ def test_wrong_engine_page_number_or_size_fails_typed(tmp_path: Path) -> None:
             (1, "UNUSABLE", "PAGE_MISMATCH"),
             (2, "NATIVE", "pdfminer_text_layer"),
         ], case
+
+
+def test_unknown_engine_reason_is_allowlisted_to_engine_error(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    out = run_ocr(store, job_id, engine=_UnknownReasonEngine(), key="ocr-unknown-reason")
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "ENGINE_ERROR"
+    assert out.job.state is JobState.FAILED
+    rendered = f"{out.failure}".format() + (out.failure.detail or "")
+    assert DOCUMENT_TEXT not in rendered
+    assert TEST_PASSWORD not in rendered
+    assert _page_rows(store, job_id) == [
+        (1, "UNUSABLE", "ENGINE_ERROR"),
+        (2, "NATIVE", "pdfminer_text_layer"),
+    ]
+    record = store.get_ocr_failure(job_id)
+    assert record is not None
+    assert record.reason_code == "ENGINE_ERROR"
+
+
+def test_engine_identity_mismatch_is_rejected(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    out = run_ocr(store, job_id, engine=_WrongEngineIdEngine(), key="ocr-wrong-engine-id")
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "MALFORMED"
+    assert out.job.state is JobState.FAILED
+    assert _page_rows(store, job_id) == [
+        (1, "UNUSABLE", "MALFORMED"),
+        (2, "NATIVE", "pdfminer_text_layer"),
+    ]
+
+
+def test_availability_error_is_caught_and_typed(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    out = run_ocr(store, job_id, engine=_AvailabilityRaisingEngine(), key="ocr-availability")
+    assert not out.success
+    assert out.failure is not None
+    assert out.failure.reason_code == "ENGINE_ERROR"
+    assert out.job.state is JobState.FAILED
+    rendered = f"{out.failure}".format() + (out.failure.detail or "")
+    assert DOCUMENT_TEXT not in rendered
+    assert TEST_PASSWORD not in rendered
+    record = store.get_ocr_failure(job_id)
+    assert record is not None
+    assert record.reason_code == "ENGINE_ERROR"
+    assert TEST_PASSWORD not in repr(record)
+    assert DOCUMENT_TEXT not in repr(record)
+    assert _page_rows(store, job_id) == [
+        (1, "UNUSABLE", "ENGINE_ERROR"),
+        (2, "NATIVE", "pdfminer_text_layer"),
+    ]
 
 
 def test_out_of_page_box_fails_typed_and_commits_failure(tmp_path: Path) -> None:

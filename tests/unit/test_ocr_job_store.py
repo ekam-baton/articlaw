@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 
+from core.audit import canonical_bytes
 from core.job_store import (
     ConcurrentModification,
     IdempotencyConflict,
@@ -17,7 +19,7 @@ from core.job_store import (
     PageCommit,
     PayloadCommit,
 )
-from core.ocr.models import FakeOcrEngine
+from core.ocr.models import FakeOcrEngine, NullOcrEngine
 from core.ocr.pipeline import run_ocr
 from core.pdf.models import ExtractionResult, PageExtraction
 from core.pdf.payload import dump_extraction, load_extraction
@@ -302,6 +304,18 @@ def test_ocr_failure_commit_rejects_stale_expected_payload(tmp_path: Path) -> No
     current = store.get_extraction(job_id)
     assert current.payload_sha256 == success_payload.payload_sha256
     assert store.get_ocr_failure(job_id) is None
+
+
+def test_ocr_failure_is_audit_covered(tmp_path: Path) -> None:
+    store, job_id, _view = _ocr_job(tmp_path)
+    out = run_ocr(store, job_id, engine=NullOcrEngine(), key="ocr-audit-failure")
+    assert not out.success
+    record = store.get_ocr_failure(job_id)
+    assert record is not None
+    expected = hashlib.sha256(canonical_bytes(asdict(record))).hexdigest()
+    entries = list(store._audit.iter_entries().entries)
+    covered = [entry for entry in entries if entry.object_hashes.get("ocr_failure") == expected]
+    assert covered, "the OCR failure record is not present in any audit object hash"
 
 
 def test_non_ocr_same_state_commit_is_rejected(tmp_path: Path) -> None:

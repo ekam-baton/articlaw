@@ -45,7 +45,7 @@ import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -523,6 +523,11 @@ def _check_row_against_audit(
             expected["payload"] = r.payload_sha256
         if _is_ingest_row(r) and r.job_id in inputs:
             expected["inp"] = inputs[r.job_id]
+        extra = {key: value for key, value in event.object_hashes.items() if key not in expected}
+        if r.from_state == "EXTRACTED" and r.to_state == "FAILED" and set(extra) <= {"ocr_failure"}:
+            # The OCR failure record is bound to the transition by an audit hash. The
+            # transition row has no column for it, so the audit event is the binding.
+            expected.update(extra)
     except ValueError as exc:
         raise JobStoreCorruptError("a committed row is invalid") from exc
     if (
@@ -1461,6 +1466,8 @@ class JobStore:
             hashes["pages"] = pages_sha256
         if payload_sha256 is not None:
             hashes["payload"] = payload_sha256
+        if ocr_failure is not None:
+            hashes["ocr_failure"] = hashlib.sha256(canonical_bytes(asdict(ocr_failure))).hexdigest()
         entry = self._audit.append(
             {
                 "actor": actor,
@@ -1504,7 +1511,7 @@ class JobStore:
                 raise ConcurrentModification(
                     "the extraction changed before the OCR failure was recorded"
                 )
-            self._insert_ocr_failure(job_id, ocr_failure, now)
+            self._insert_ocr_failure(job_id, ocr_failure)
         if pages is not None:
             if ocr:
                 self._conn.execute("DELETE FROM job_pages WHERE job_id = ?", (job_id,))
@@ -1786,7 +1793,7 @@ class JobStore:
             ),
         )
 
-    def _insert_ocr_failure(self, job_id: str, record: OcrFailureRecord, now: str) -> None:
+    def _insert_ocr_failure(self, job_id: str, record: OcrFailureRecord) -> None:
         self._conn.execute(
             "INSERT INTO job_ocr_failures"
             " (job_id, payload_sha256, page_number, reason_code, engine_id,"
@@ -1800,7 +1807,7 @@ class JobStore:
                 record.engine_id,
                 record.install_hint,
                 record.availability,
-                now,
+                record.created_at,
             ),
         )
 
