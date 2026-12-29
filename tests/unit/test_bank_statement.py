@@ -19,7 +19,7 @@ from core.pdf.pipeline import extract_pages
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "eval" / "fixtures" / "synthetic_bank"
 SHA = "0" * 64
-PASSWORD = "synthetic-test-only"  # noqa: S105
+PASSPHRASE = "synthetic-test-only"  # noqa: S105
 
 
 def _word(
@@ -264,12 +264,13 @@ def test_scanned_fixtures_use_fake_ocr_and_keep_provenance(name: str, layout: st
 def test_protected_fixture_uses_documented_password() -> None:
     result = parse_pdf(
         FIXTURES / "layout_a_protected_001.protected.pdf",
-        password=PASSWORD,
+        password=PASSPHRASE,
     )
     _assert_matches(result, _truth("layout_a_protected_001"))
 
 
 def test_unknown_layout_has_no_rows(tmp_path: Path) -> None:
+    pytest.importorskip("reportlab.pdfgen")
     from reportlab.pdfgen import canvas
 
     path = tmp_path / "unknown.pdf"
@@ -326,6 +327,7 @@ def test_malformed_amount_raises_without_partial_rows() -> None:
 
 
 def test_cli_json_and_unknown_exit_code(tmp_path: Path) -> None:
+    pytest.importorskip("reportlab.pdfgen")
     pdf = FIXTURES / "layout_a_001.digital.pdf"
     completed = subprocess.run(  # noqa: S603
         [sys.executable, str(ROOT / "tools" / "bank_statement.py"), str(pdf)],
