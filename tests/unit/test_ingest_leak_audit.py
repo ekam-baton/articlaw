@@ -14,9 +14,10 @@ from pathlib import Path
 
 import pytest
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import DictionaryObject, NameObject, TextStringObject
 from reportlab.pdfgen import canvas
 
-from core.ingest.errors import IngestError
+from core.ingest.errors import ActiveContentRejected, IngestError
 from core.ingest.limits import IngestLimits
 from core.ingest.secret import PdfPassword
 from core.ingest.service import ingest_pdf
@@ -52,6 +53,21 @@ def _encrypted_secret_pdf(phrase: str) -> bytes:
     writer = PdfWriter()
     writer.add_page(reader.pages[0])
     writer.encrypt(phrase, "synthetic-owner", algorithm="AES-128")
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def _secret_pdf_with_open_action() -> bytes:
+    reader = PdfReader(io.BytesIO(_secret_pdf()))
+    writer = PdfWriter()
+    writer.add_page(reader.pages[0])
+    writer._root_object[NameObject("/OpenAction")] = DictionaryObject(
+        {
+            NameObject("/S"): NameObject("/JavaScript"),
+            NameObject("/JS"): TextStringObject("app.alert('synthetic')"),
+        }
+    )
     buffer = io.BytesIO()
     writer.write(buffer)
     return buffer.getvalue()
@@ -139,3 +155,14 @@ def test_tampered_staged_file_does_not_leak_document_text(tmp_path: Path) -> Non
         store.get_input(job)
     assert DOCUMENT_MARKER not in str(exc.value)
     assert DOCUMENT_MARKER not in repr(exc.value)
+
+
+def test_active_content_rejection_does_not_leak_document_text(tmp_path: Path) -> None:
+    store, audit, config = workspace(tmp_path)
+    job = new_job(store)
+    with pytest.raises(ActiveContentRejected) as exc:
+        ingest_pdf(store, job, io.BytesIO(_secret_pdf_with_open_action()), config=config)
+    assert DOCUMENT_MARKER not in str(exc.value)
+    assert DOCUMENT_MARKER not in repr(exc.value)
+    assert DOCUMENT_MARKER not in _audit_text(audit)
+    assert len(rejections(audit)) == 1
