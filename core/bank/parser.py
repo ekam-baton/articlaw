@@ -9,6 +9,7 @@ template's explicit format and never guessed.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -94,6 +95,9 @@ class _RowAccumulator:
         self, role: Literal["debit", "credit", "balance"], text: str, source: SourceRef
     ) -> None:
         value = _parse_amount(text, role)
+        # A second amount for the same column means another row ran into this one.
+        if getattr(self, role) is not None:
+            raise BankParseError(f"more than one {role} amount for a transaction row")
         if role == "debit":
             self.debit = value
             self.debit_source = source
@@ -174,6 +178,48 @@ def _is_header(line: _Line, template: LayoutTemplate) -> bool:
     return any(label.lower() in text for label in ("date", "txn date"))
 
 
+def _is_amount(text: str) -> bool:
+    try:
+        money.parse_amount(text)
+    except money.MoneyError:
+        return False
+    return True
+
+
+def _looks_like_transaction(line: _Line, template: LayoutTemplate) -> bool:
+    """True for a line that carries transaction evidence, whatever its date says."""
+
+    labels = (
+        template.opening_labels
+        + template.closing_labels
+        + template.carry_labels
+        + template.total_debit_labels
+        + template.total_credit_labels
+    )
+    if any(label.lower() in line.text.lower() for label in labels):
+        return False
+    date_text, _ = _line_value(line, template, "date")
+    movement = [_line_value(line, template, role)[0] for role in ("debit", "credit")]
+    balance = _line_value(line, template, "balance")[0]
+    # An amount moved and a running balance: a transaction, even with no date.
+    if any(_is_amount(text) for text in movement) and _is_amount(balance):
+        return True
+    # A damaged date next to anything in an amount column, readable or not.
+    dated = re.search(r"\d", date_text) is not None and re.search(r"[-/]", date_text) is not None
+    return dated and any([*movement, balance])
+
+
+def _has_date(line: _Line, template: LayoutTemplate) -> bool:
+    text, _ = _line_value(line, template, "date")
+    if not text:
+        return False
+    try:
+        _date(text, template)
+    except BankParseError:
+        return False
+    return True
+
+
 def _finalize(row: _RowAccumulator, number: int) -> BankRow:
     if not row.description or row.description_source is None:
         raise BankParseError("transaction row is missing a description")
@@ -250,6 +296,11 @@ def _parse_pages(
             current = None
         for line in _build_lines(page):
             date_text, date_source = _line_value(line, template, "date")
+            # Fail closed: never skip or merge a line that looks like a transaction.
+            if not _has_date(line, template) and _looks_like_transaction(line, template):
+                raise BankParseError(
+                    f"page {page.page_number} has a transaction line without a readable date"
+                )
             if date_text:
                 try:
                     parsed_date = _date(date_text, template)
@@ -492,7 +543,12 @@ def parse_pdf(
     )
     pages: list[PageExtraction] = []
     for page in extraction.pages:
-        if page.decision == "UNUSABLE" or not page.text.strip() or not page.words:
+        # Same rule as the consumption gate: the native text of an OCR page is never
+        # trusted, and an unusable page is never quietly replaced.
+        if page.decision == "UNUSABLE":
+            raise BankParseError(f"page {page.page_number} is unusable")
+        unresolved = page.decision == "OCR" and page.reason_code != "ocr_ok"
+        if unresolved or not page.text.strip() or not page.words:
             if ocr_engine is None:
                 raise BankParseError(
                     "page "

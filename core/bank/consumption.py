@@ -40,7 +40,7 @@ def parse_job(store: JobStore, job_id: str) -> ParseResult:
 
     loaded = load_extraction(extraction.payload, expected_sha256=extraction.payload_sha256)
     for page in loaded.pages:
-        if page.decision == "OCR" and page.reason_code == "ocr_pending":
+        if page.decision == "OCR" and page.reason_code != "ocr_ok":
             raise BankConsumptionError(
                 "OCR_PENDING",
                 f"page {page.page_number} is OCR-pending and is not resolved",
