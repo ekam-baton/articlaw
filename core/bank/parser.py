@@ -8,10 +8,9 @@ template's explicit format and never guessed.
 
 from __future__ import annotations
 
-import unicodedata
-
 import hashlib
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -478,12 +477,19 @@ def _is_header_text(line: _Line, template: LayoutTemplate) -> bool:
 
 
 def _is_page_start_header(line: _Line, template: LayoutTemplate) -> bool:
+    # A page-2 account header ("Account: ...", "Acct No: ...") has a numeric
+    # account number, which can look like transaction evidence. Recognize it
+    # before the transaction-evidence test, but only when it is not a dated row.
+    if _has_date(line, template):
+        return _is_header_text(line, template)
+    text = line.text.strip().lower()
+    if text.startswith(("a/c", "account", "acct")):
+        return True
     if _is_header_text(line, template):
         return True
-    if _has_date(line, template) or _line_has_transaction_evidence(line, template):
+    if _line_has_transaction_evidence(line, template):
         return False
-    text = line.text.strip().lower()
-    return text.startswith(("a/c", "account", "acct"))
+    return False
 
 
 def _line_has_numeric_amount(line: _Line, template: LayoutTemplate) -> bool:
@@ -532,8 +538,7 @@ def _is_split_continuation(line: _Line, template: LayoutTemplate) -> bool:
         return False
     description_text, _ = _line_value(line, template, "description")
     label_text = " ".join(
-        _line_value(line, template, role)[0]
-        for role in ("description", "reference")
+        _line_value(line, template, role)[0] for role in ("description", "reference")
     )
     if _contains_any_label(
         label_text,
@@ -568,6 +573,24 @@ def _row_key(row: BankRow) -> tuple[object, ...]:
         row.balance,
     )
 
+
+def _check_duplicate_row(row: BankRow, seen_by_identity: dict[tuple[object, ...], BankRow]) -> None:
+    identity = _row_identity(row)
+    previous = seen_by_identity.get(identity)
+    if previous is None:
+        seen_by_identity[identity] = row
+        return
+    if _row_key(previous) == _row_key(row):
+        raise BankParseError("duplicate transaction row")
+    # A reversal with the same identity is legitimate: one debit and one credit
+    # of the same amount, with the running balance reflecting both sides.
+    is_reversal = (
+        previous.debit is not None and row.credit is not None and previous.debit == row.credit
+    ) or (previous.credit is not None and row.debit is not None and previous.credit == row.debit)
+    if is_reversal:
+        seen_by_identity[identity] = row
+        return
+    raise BankParseError("duplicate transaction identity with different amounts")
 
 
 def _contains_any_label(text: str, labels: Sequence[str]) -> bool:
@@ -626,16 +649,21 @@ def _parse_pages(
     def flush() -> None:
         nonlocal current, seen_rows
         if current is not None:
-            rows.append(_finalize(current, len(rows) + 1))
+            finalized = _finalize(current, len(rows) + 1)
+            _check_duplicate_row(finalized, seen_by_identity)
+            rows.append(finalized)
             seen_rows += 1
             current = None
 
     previous_balance = None
+    seen_by_identity: dict[tuple[object, ...], BankRow] = {}
 
     for page in pages:
         # A row never spans pages; flush any open row before the next page's header.
         if current is not None:
-            rows.append(_finalize(current, len(rows) + 1))
+            finalized = _finalize(current, len(rows) + 1)
+            _check_duplicate_row(finalized, seen_by_identity)
+            rows.append(finalized)
             seen_rows += 1
             current = None
         if page.page_number > 1:
@@ -719,11 +747,11 @@ def _parse_pages(
                             and not _is_summary_line(line, template)
                             and not _is_note_line(line, template)
                             and not _is_header_text(line, template)
-and (
-                    _line_value(line, template, "description")[0].strip()
-                    or _line_has_numeric_amount(line, template)
-                    or _line_value(line, template, "reference")[0].strip()
-                )
+                            and (
+                                _line_value(line, template, "description")[0].strip()
+                                or _line_has_numeric_amount(line, template)
+                                or _line_value(line, template, "reference")[0].strip()
+                            )
                         ):
                             raise BankParseError(
                                 f"page {page.page_number} has a row with an unreadable date"
@@ -741,7 +769,9 @@ and (
                         continue
                     raise
                 if current is not None:
-                    rows.append(_finalize(current, len(rows) + 1))
+                    finalized = _finalize(current, len(rows) + 1)
+                    _check_duplicate_row(finalized, seen_by_identity)
+                    rows.append(finalized)
                     seen_rows += 1
                     current = None
                 if date_source is None:
@@ -879,18 +909,31 @@ and (
         if current_row.date < previous.date:
             raise BankParseError("transaction dates are not in non-decreasing order")
 
-    expected = opening[0]
+    # Rebuild the chain per page. A page's opening balance is the previous
+    # page's last balance, not the statement opening, so a page-2 reversal or
+    # credit must not be checked against the statement opening.
+    rows_by_page: dict[int, list[BankRow]] = {}
     for row in rows:
-        expected = (
-            expected
-            + (row.credit if row.credit is not None else Decimal("0.00"))
-            - (row.debit if row.debit is not None else Decimal("0.00"))
-        )
-        if row.balance != expected:
-            raise BankParseError(
-                f"balance chain mismatch at row {row.n}: expected {expected}, found {row.balance}"
+        rows_by_page.setdefault(row.page, []).append(row)
+    expected = opening[0]
+    for page_number in sorted(rows_by_page):
+        if page_number == 1:
+            expected = opening[0]
+        else:
+            prior_rows = [row for row in rows if row.page < page_number]
+            expected = prior_rows[-1].balance if prior_rows else opening[0]
+        for row in rows_by_page[page_number]:
+            expected = (
+                expected
+                + (row.credit if row.credit is not None else Decimal("0.00"))
+                - (row.debit if row.debit is not None else Decimal("0.00"))
             )
-        expected = row.balance
+            if row.balance != expected:
+                raise BankParseError(
+                    f"balance chain mismatch at row {row.n}: "
+                    f"expected {expected}, found {row.balance}"
+                )
+            expected = row.balance
     if closing[0] != rows[-1].balance:
         raise BankParseError("closing balance does not match the last row")
 

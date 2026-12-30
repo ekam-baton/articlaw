@@ -168,8 +168,19 @@ def _page_b(
     *,
     total_debits: str | None = None,
     total_credits: str | None = None,
+    page_number: int = 1,
 ) -> PageExtraction:
     from core import money
+
+    def word(
+        text: str,
+        x: float,
+        y: float,
+        size: int = 8,
+        bold: bool = False,
+        align: str = "l",
+    ) -> Word:
+        return _word(text, x, y, size=size, bold=bold, align=align, page=page_number)
 
     if total_debits is None:
         total_debits = (
@@ -179,49 +190,49 @@ def _page_b(
         total_credits = (
             f"{money.total(money.parse_amount(r['credit']) for r in rows if r.get('credit')):,.2f}"
         )
-    words = [_word("Lumen Demo Co-operative Bank (fictional)", 42, 46)]
+    words = [word("Lumen Demo Co-operative Bank (fictional)", 42, 46)]
     y = 122
     words += [
-        _word("Opening balance", 120, y),
-        _word(opening, 545, y, align="r"),
-        _word("Total debits", 120, y + 12),
-        _word(total_debits, 545, y + 12, align="r"),
-        _word("Total credits", 120, y + 24),
-        _word(total_credits, 545, y + 24, align="r"),
-        _word("Closing balance", 120, y + 36, bold=True),
-        _word(closing, 545, y + 36, align="r"),
+        word("Opening balance", 120, y),
+        word(opening, 545, y, align="r"),
+        word("Total debits", 120, y + 12),
+        word(total_debits, 545, y + 12, align="r"),
+        word("Total credits", 120, y + 24),
+        word(total_credits, 545, y + 24, align="r"),
+        word("Closing balance", 120, y + 36, bold=True),
+        word(closing, 545, y + 36, align="r"),
     ]
     head = 202
     words += [
-        _word("Txn Date", 42, head),
-        _word("Particulars", 112, head),
-        _word("Credit", 400, head, align="r"),
-        _word("Debit", 470, head, align="r"),
-        _word("Running Balance", 550, head, align="r"),
+        word("Txn Date", 42, head),
+        word("Particulars", 112, head),
+        word("Credit", 400, head, align="r"),
+        word("Debit", 470, head, align="r"),
+        word("Running Balance", 550, head, align="r"),
     ]
     y = head + 5
     for row in rows:
         y += 28
         words += [
-            _word(row["date"], 42, y - 14),
-            _word(row["description"], 112, y - 14),
+            word(row["date"], 42, y - 14),
+            word(row["description"], 112, y - 14),
         ]
         if row.get("credit"):
-            words.append(_word(row["credit"], 400, y - 14, align="r"))
+            words.append(word(row["credit"], 400, y - 14, align="r"))
         if row.get("debit"):
-            words.append(_word(row["debit"], 470, y - 14, align="r"))
-        words.append(_word(row["balance"], 550, y - 14, align="r"))
-        words.append(_word("Ref " + row["reference"], 112, y - 4, size=7))
+            words.append(word(row["debit"], 470, y - 14, align="r"))
+        words.append(word(row["balance"], 550, y - 14, align="r"))
+        words.append(word("Ref " + row["reference"], 112, y - 4, size=7))
         if row.get("continuation"):
-            words.append(_word(row["continuation"], 112, y + 6, size=7))
+            words.append(word(row["continuation"], 112, y + 6, size=7))
         if row.get("continuation_credit"):
-            words.append(_word(row["continuation_credit"], 400, y + 6, align="r"))
+            words.append(word(row["continuation_credit"], 400, y + 6, align="r"))
         if row.get("continuation_debit"):
-            words.append(_word(row["continuation_debit"], 470, y + 6, align="r"))
+            words.append(word(row["continuation_debit"], 470, y + 6, align="r"))
         if row.get("continuation_balance"):
-            words.append(_word(row["continuation_balance"], 550, y + 6, align="r"))
+            words.append(word(row["continuation_balance"], 550, y + 6, align="r"))
     return PageExtraction(
-        page_number=1,
+        page_number=page_number,
         page_width=595,
         page_height=842,
         rotation=0,

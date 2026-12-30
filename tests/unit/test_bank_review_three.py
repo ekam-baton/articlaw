@@ -27,7 +27,10 @@ def _parse(page: PageExtraction):
 
 @pytest.mark.parametrize(("second", "balance"), [("9.00", "982.00"), ("20.00", "971.00")])
 def test_repeated_charges_that_chain_are_accepted(second: str, balance: str) -> None:
-    rows = [_row("SYNTH CHARGE", "9.00", "991.00"), _row("SYNTH CHARGE", second, balance)]
+    rows = [
+        _row("SYNTH CHARGE", "9.00", "991.00"),
+        _row("SYNTH CHARGE", second, balance, reference="SYN000002"),
+    ]
 
     result = _parse(_page_a(rows, "1,000.00", balance))
 

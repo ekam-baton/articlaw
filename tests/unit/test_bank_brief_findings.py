@@ -566,18 +566,18 @@ def test_reversal_with_the_same_identity_is_accepted() -> None:
                 "date": "01/01/2026",
                 "description": "SYNTH ONE",
                 "reference": "SYN000001",
-                "credit": "50.00",
-                "balance": "950.00",
+                "credit": "100.00",
+                "balance": "1000.00",
             }
         ],
         "900.00",
-        "950.00",
+        "1000.00",
         page_number=2,
     )
 
     result = parse_pages([page_one, page_two], input_sha256=SHA, page_count=2)
 
-    assert [str(row.balance) for row in result.rows] == ["900.00", "950.00"]
+    assert [str(row.balance) for row in result.rows] == ["900.00", "1000.00"]
 
 
 def test_outside_date_line_without_in_column_evidence_raises() -> None:
@@ -779,3 +779,241 @@ def test_page_two_account_and_period_headers_parse(header: str) -> None:
 
     assert result.status == "PARSED"
     assert len(result.rows) == 2
+
+
+@pytest.mark.parametrize(
+    ("page1_description", "page2_description", "page2_debit", "page2_balance", "page2_closing"),
+    [
+        ("SYNTH ONE", "SYNTH  ONE", None, "950.00", "950.00"),
+        ("SYNTH-ONE", "SYNTH–ONE", "50.00", "850.00", "850.00"),
+        ("SYNTH ONE", "synth one", None, "950.00", "950.00"),
+    ],
+)
+def test_duplicate_identity_variants_raise(
+    page1_description: str,
+    page2_description: str,
+    page2_debit: str | None,
+    page2_balance: str,
+    page2_closing: str,
+) -> None:
+    page1 = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": page1_description,
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            },
+        ],
+        "1,000.00",
+        "900.00",
+        page_number=1,
+    )
+    row2: dict[str, str] = {
+        "date": "01/01/2026",
+        "description": page2_description,
+        "reference": "SYN000001",
+    }
+    if page2_debit is None:
+        row2["credit"] = "50.00"
+    else:
+        row2["debit"] = page2_debit
+    row2["balance"] = page2_balance
+    page2 = _page_a(
+        [row2],
+        "900.00",
+        page2_closing,
+        page_number=2,
+    )
+    with pytest.raises(BankParseError, match="duplicate|identity"):
+        parse_pages([page1, page2], input_sha256=SHA, page_count=2)
+
+
+def test_duplicate_identity_different_date_parses() -> None:
+    page1 = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            },
+        ],
+        "1,000.00",
+        "900.00",
+        page_number=1,
+    )
+    page2 = _page_a(
+        [
+            {
+                "date": "02/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "credit": "50.00",
+                "balance": "950.00",
+            },
+        ],
+        "900.00",
+        "950.00",
+        page_number=2,
+    )
+    result = parse_pages([page1, page2], input_sha256=SHA, page_count=2)
+    assert result.status == "PARSED"
+    assert len(result.rows) == 2
+
+
+@pytest.mark.parametrize(
+    ("page1_debits", "page1_credits"),
+    [
+        ("100.00", "50.00"),
+        ("100.00", "0.00"),
+    ],
+)
+def test_multipage_printed_totals_accepts_grand_or_sum(
+    page1_debits: str,
+    page1_credits: str,
+) -> None:
+    page1 = _page_b(
+        [
+            {
+                "date": "01-Sep-2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            },
+        ],
+        "1,000.00",
+        "900.00",
+        total_debits=page1_debits,
+        total_credits=page1_credits,
+        page_number=1,
+    )
+    page2 = _page_b(
+        [
+            {
+                "date": "02-Sep-2026",
+                "description": "SYNTH TWO",
+                "reference": "SYN000002",
+                "credit": "50.00",
+                "balance": "950.00",
+            },
+        ],
+        "900.00",
+        "950.00",
+        total_debits="0.00",
+        total_credits="50.00",
+        page_number=2,
+    )
+    result = parse_pages([page1, page2], input_sha256=SHA, page_count=2)
+    assert result.status == "PARSED"
+    assert len(result.rows) == 2
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["Account: 1234567890", "Acct No: 1234567890", "Account 1234567890"],
+)
+def test_page_two_account_headers_parse(header: str) -> None:
+    page1 = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            },
+        ],
+        "1,000.00",
+        "900.00",
+        page_number=1,
+    )
+    page2 = _page_a(
+        [
+            {
+                "date": "02/01/2026",
+                "description": "SYNTH TWO",
+                "reference": "SYN000002",
+                "credit": "50.00",
+                "balance": "950.00",
+            },
+        ],
+        "900.00",
+        "950.00",
+        page_number=2,
+        pre_header=[header],
+    )
+    result = parse_pages([page1, page2], input_sha256=SHA, page_count=2)
+    assert result.status == "PARSED"
+    assert len(result.rows) == 2
+
+
+@pytest.mark.parametrize(
+    "carry_balance",
+    [None, "900.00"],
+)
+def test_page_two_bare_or_valued_carry_header_parses(carry_balance: str | None) -> None:
+    carry: dict[str, str] = {
+        "date": "",
+        "description": "Carried forward",
+        "reference": "",
+    }
+    if carry_balance is not None:
+        carry["balance"] = carry_balance
+    page1 = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            },
+        ],
+        "1,000.00",
+        "900.00",
+        page_number=1,
+    )
+    page2 = _page_a(
+        [
+            carry,
+            {
+                "date": "02/01/2026",
+                "description": "SYNTH TWO",
+                "reference": "SYN000002",
+                "credit": "50.00",
+                "balance": "950.00",
+            },
+        ],
+        "900.00",
+        "950.00",
+        page_number=2,
+    )
+    result = parse_pages([page1, page2], input_sha256=SHA, page_count=2)
+    assert result.status == "PARSED"
+    assert len(result.rows) == 2
+
+
+def test_first_row_malformed_date_with_description_only_raises() -> None:
+    page = _page_a(
+        [
+            {
+                "date": "x",
+                "description": "DAMAGED FIRST",
+            },
+            {
+                "date": "02/01/2026",
+                "description": "SYNTH TWO",
+                "reference": "SYN000003",
+                "credit": "50.00",
+                "balance": "1,050.00",
+            },
+        ],
+        "1,000.00",
+        "1,050.00",
+    )
+    with pytest.raises(BankParseError, match="unreadable date"):
+        parse_pages([page], input_sha256=SHA, page_count=1)
