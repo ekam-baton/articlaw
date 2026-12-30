@@ -9,7 +9,6 @@ template's explicit format and never guessed.
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -21,7 +20,13 @@ from typing import Literal
 import pypdf
 
 from core import money
-from core.ocr.models import OcrEngine, OcrFailure, OcrOptions, OcrPageRef, OcrPageResult
+from core.ocr.models import (
+    OcrEngine,
+    OcrFailure,
+    OcrOptions,
+    OcrPageRef,
+    ocr_page_as_extraction,
+)
 from core.pdf.models import BBox, PageExtraction, SourceRef, Word
 from core.pdf.pipeline import extract_pages
 
@@ -546,71 +551,6 @@ def _find_source(
     return None
 
 
-def _ocr_page_as_extraction(
-    page: PageExtraction,
-    result: OcrPageResult,
-    *,
-    input_sha256: str,
-) -> PageExtraction:
-    if result.page_number != page.page_number:
-        raise BankParseError(
-            f"OCR returned page {result.page_number} for input page {page.page_number}"
-        )
-    if (
-        not math.isclose(result.page_width, page.page_width, rel_tol=0.0, abs_tol=1e-9)
-        or not math.isclose(result.page_height, page.page_height, rel_tol=0.0, abs_tol=1e-9)
-        or result.page_units != page.page_units
-        or result.page_origin != "image"
-    ):
-        raise BankParseError(
-            f"OCR page {result.page_number} geometry does not match the input page"
-        )
-    if not result.text.strip() or not result.lines:
-        raise BankParseError(f"OCR returned no usable text for page {result.page_number}")
-    tolerance = 1e-6 * max(1.0, page.page_width, page.page_height)
-    for line in result.lines:
-        if line.bbox.units != result.page_units or line.bbox.origin != result.page_origin:
-            raise BankParseError(
-                f"OCR line on page {result.page_number} has the wrong units/origin"
-            )
-        x0, y0, x1, y1 = line.bbox.to_float()
-        if (
-            x0 < -tolerance
-            or y0 < -tolerance
-            or x1 > page.page_width + tolerance
-            or y1 > page.page_height + tolerance
-        ):
-            raise BankParseError(f"OCR line on page {result.page_number} is outside the page")
-    words = tuple(
-        Word(
-            text=line.text,
-            bbox=line.bbox,
-            source=SourceRef(
-                input_sha256=input_sha256,
-                page=result.page_number,
-                origin="OCR",
-                engine=result.engine_id,
-                engine_version=result.engine_version,
-            ),
-        )
-        for line in result.lines
-    )
-    return PageExtraction(
-        page_number=result.page_number,
-        page_width=result.page_width,
-        page_height=result.page_height,
-        rotation=0,
-        words=words,
-        text=result.text,
-        decision="OCR",
-        reason_code="ocr_ok",
-        engine=result.engine_id,
-        engine_version=result.engine_version,
-        page_units=result.page_units,
-        image_area_ratio=0.0,
-    )
-
-
 def parse_pdf(
     pdf_path: Path,
     *,
@@ -662,7 +602,7 @@ def parse_pdf(
                 page_width=page.page_width,
                 page_height=page.page_height,
                 page_units=page.page_units,
-                page_origin="image",
+                page_origin="pdf" if page.page_units == "points" else "image",
             )
             try:
                 result = ocr_engine.recognise(ref, OcrOptions(password=password))
@@ -670,7 +610,21 @@ def parse_pdf(
                 raise BankParseError(
                     f"OCR failed on page {page.page_number}: {exc.reason_code}"
                 ) from exc
-            pages.append(_ocr_page_as_extraction(page, result, input_sha256=input_sha256))
+            try:
+                pages.append(
+                    ocr_page_as_extraction(
+                        page,
+                        result,
+                        input_sha256=input_sha256,
+                        engine_id=ocr_engine.engine_id,
+                        engine_version=ocr_engine.engine_version,
+                    )
+                )
+            except OcrFailure as exc:
+                detail = f": {exc.detail}" if exc.detail else ""
+                raise BankParseError(
+                    f"OCR failed on page {page.page_number}: {exc.reason_code}{detail}"
+                ) from exc
         else:
             pages.append(page)
     return parse_pages(

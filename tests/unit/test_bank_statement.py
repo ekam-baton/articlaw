@@ -219,16 +219,23 @@ def _ocr_engine(digital_pdf: Path, scanned_pdf: Path) -> FakeOcrEngine:
         scale_x = scanned.page_width / digital.page_width
         scale_y = scanned.page_height / digital.page_height
         height = scanned.page_height
+        ocr_origin = "pdf" if scanned.page_units == "points" else "image"
         lines = []
         for word in digital.words:
             x0, y0, x1, y1 = word.bbox.to_float()
+            if ocr_origin == "image":
+                box_y0 = height - (y1 * scale_y)
+                box_y1 = height - (y0 * scale_y)
+            else:
+                box_y0 = y0 * scale_y
+                box_y1 = y1 * scale_y
             bbox = BBox(
                 int(x0 * scale_x * 1000),
-                int((height - (y1 * scale_y)) * 1000),
+                int(box_y0 * 1000),
                 int(x1 * scale_x * 1000),
-                int((height - (y0 * scale_y)) * 1000),
-                units="points",
-                origin="image",
+                int(box_y1 * 1000),
+                units=scanned.page_units,
+                origin=ocr_origin,
             )
             lines.append(
                 OcrLine(
@@ -245,7 +252,7 @@ def _ocr_engine(digital_pdf: Path, scanned_pdf: Path) -> FakeOcrEngine:
             page_width=scanned.page_width,
             page_height=scanned.page_height,
             page_units=scanned.page_units,
-            page_origin="image",
+            page_origin=ocr_origin,
             lines=tuple(lines),
             text=digital.text,
             engine_id="fake",
@@ -671,8 +678,8 @@ def test_parse_pdf_rejects_unusable_page_even_with_engine(monkeypatch) -> None:
 class _GeometryDriftEngine:
     """Returns a correct-looking OCR result with the wrong page geometry."""
 
-    engine_id = "drift"
-    engine_version = "1"
+    engine_id = "fake"
+    engine_version = "test"
 
     def __init__(self, inner: FakeOcrEngine) -> None:
         self._inner = inner
@@ -687,6 +694,49 @@ class _GeometryDriftEngine:
             page_width=result.page_width + 10.0,
             page_height=result.page_height + 10.0,
         )
+
+
+class _IdentityDriftEngine:
+    """Returns a valid OCR result with a different engine identity."""
+
+    engine_id = "drift"
+    engine_version = "1"
+
+    def __init__(self, inner: FakeOcrEngine) -> None:
+        self._inner = inner
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page: OcrPageRef, options: OcrOptions) -> OcrPageResult:
+        result = self._inner.recognise(page, options)
+        lines = tuple(
+            dataclasses.replace(line, engine_id="wrong", engine_version="1")
+            for line in result.lines
+        )
+        return dataclasses.replace(result, engine_id="wrong", engine_version="1", lines=lines)
+
+
+def test_parse_pdf_rejects_ocr_result_with_wrong_engine_identity(monkeypatch) -> None:
+    import core.bank.parser as parser
+
+    real = parser.extract_pages
+
+    def garbled(*args: object, **kwargs: object) -> object:
+        result = real(*args, **kwargs)
+        pages = list(result.pages)
+        pages[0] = dataclasses.replace(pages[0], decision="OCR", reason_code="garbled_text_layer")
+        return dataclasses.replace(result, pages=tuple(pages))
+
+    monkeypatch.setattr(parser, "extract_pages", garbled)
+    engine = _IdentityDriftEngine(
+        _ocr_engine(
+            FIXTURES / "layout_a_001.digital.pdf",
+            FIXTURES / "layout_a_001.digital.pdf",
+        )
+    )
+    with pytest.raises(BankParseError, match="MALFORMED"):
+        parse_pdf(FIXTURES / "layout_a_001.digital.pdf", ocr_engine=engine)
 
 
 def test_parse_pdf_rejects_ocr_result_with_wrong_page_geometry(monkeypatch) -> None:
@@ -707,7 +757,7 @@ def test_parse_pdf_rejects_ocr_result_with_wrong_page_geometry(monkeypatch) -> N
             FIXTURES / "layout_a_001.digital.pdf",
         )
     )
-    with pytest.raises(BankParseError, match="geometry does not match"):
+    with pytest.raises(BankParseError, match="geometry that does not match"):
         parse_pdf(FIXTURES / "layout_a_001.digital.pdf", ocr_engine=engine)
 
 
