@@ -182,8 +182,7 @@ def _date(text: str, template: LayoutTemplate) -> date:
 
 
 def _is_header(line: _Line, template: LayoutTemplate) -> bool:
-    text = line.text.strip().lower()
-    return any(label.lower() in text for label in ("date", "txn date"))
+    return line.text.strip().lower().startswith(("date", "txn date"))
 
 
 def _is_amount(text: str) -> bool:
@@ -401,21 +400,15 @@ def _line_words_outside_columns(line: _Line, template: LayoutTemplate) -> bool:
     return False
 
 
-_NOTE_MARKERS = (
-    "fictional document",
-    "continued on next",
-    "end of statement",
-    "page ",
-    "note:",
-    "*",
+_NOTE_PATTERN = re.compile(
+    r"(?:fictional document|continued on next|end of statement|page \d|note:|\*\*\*)"
 )
 
 
 def _is_note_line(line: _Line, template: LayoutTemplate) -> bool:
     if _is_header(line, template) or _is_summary_line(line, template):
         return True
-    text = line.text.lower()
-    return any(marker in text for marker in _NOTE_MARKERS)
+    return _NOTE_PATTERN.match(line.text.strip().lower()) is not None
 
 
 def _line_has_transaction_evidence(line: _Line, template: LayoutTemplate) -> bool:
@@ -442,7 +435,6 @@ _HEADER_TEXT_MARKERS = (
     "account holder",
     "customer:",
     "branch:",
-    "page ",
     "period:",
     "account no",
     "ifsc:",
@@ -454,11 +446,14 @@ _HEADER_TEXT_MARKERS = (
 )
 
 
+_PERIOD_PATTERN = re.compile(
+    r"(?:(?:statement )?period\s*:\s*|from\s+)?"
+    r"\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\s*(?:-|–|—|to|,)\s*\d{1,2}[/-]\d{1,2}[/-]\d{2,4}"
+)
+
+
 def _is_period_header(line: _Line, template: LayoutTemplate) -> bool:
-    text = line.text.lower()
-    if len(re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", text)) < 2:
-        return False
-    return any(separator in text for separator in ("-", "–", "—", "to", ","))
+    return _PERIOD_PATTERN.match(line.text.strip().lower()) is not None
 
 
 def _is_account_header(line: _Line, template: LayoutTemplate) -> bool:
@@ -474,9 +469,10 @@ def _is_header_text(line: _Line, template: LayoutTemplate) -> bool:
     text = line.text.lower()
     if _is_period_header(line, template) or _is_account_header(line, template):
         return True
-    if any(marker in text for marker in _HEADER_TEXT_MARKERS):
+    stripped = text.strip()
+    if stripped.startswith(_HEADER_TEXT_MARKERS) or _NOTE_PATTERN.match(stripped):
         return True
-    return any(bank.lower() in text for bank in template.bank_names)
+    return any(stripped.startswith(bank.lower()) for bank in template.bank_names)
 
 
 def _line_has_numeric_amount(line: _Line, template: LayoutTemplate) -> bool:
@@ -526,21 +522,6 @@ def _is_split_continuation(line: _Line, template: LayoutTemplate) -> bool:
     return _line_has_transaction_evidence(line, template)
 
 
-def _row_identity(row: BankRow) -> tuple[object, ...]:
-    return (row.date, row.description, row.reference)
-
-
-def _row_key(row: BankRow) -> tuple[object, ...]:
-    return (
-        row.date,
-        row.description,
-        row.reference,
-        row.debit,
-        row.credit,
-        row.balance,
-    )
-
-
 def _contains_any_label(text: str, labels: Sequence[str]) -> bool:
     lowered = text.lower()
     return any(label.lower() in lowered for label in labels)
@@ -579,7 +560,7 @@ def _find_printed_totals(
 
 def _parse_pages(
     pages: Sequence[PageExtraction], template: LayoutTemplate
-) -> tuple[tuple[BankRow, ...], Decimal, Decimal]:
+) -> tuple[tuple[BankRow, ...], tuple[Decimal, SourceRef], tuple[Decimal, SourceRef]]:
     rows: list[BankRow] = []
     opening: tuple[Decimal, SourceRef] | None = None
     closing: tuple[Decimal, SourceRef] | None = None
@@ -837,22 +818,6 @@ def _parse_pages(
     if seen_rows != len(rows):
         raise BankParseError("internal row-count mismatch")
 
-    seen_rows_by_identity: dict[tuple[object, ...], BankRow] = {}
-    for row in rows:
-        identity = _row_identity(row)
-        previous = seen_rows_by_identity.get(identity)
-        if previous is not None:
-            if _row_key(previous) == _row_key(row):
-                raise BankParseError(
-                    f"duplicate transaction row {row.n} (possible wrong-page OCR result)"
-                )
-            raise BankParseError(
-                "duplicate transaction identity at rows "
-                f"{previous.n}/{row.n} with different amounts "
-                "(possible wrong-page OCR result)"
-            )
-        seen_rows_by_identity[identity] = row
-
     for previous, current_row in zip(rows[:-1], rows[1:], strict=True):
         if current_row.date < previous.date:
             raise BankParseError("transaction dates are not in non-decreasing order")
@@ -881,7 +846,7 @@ def _parse_pages(
         if printed_debits != computed_debits or printed_credits != computed_credits:
             raise BankParseError("printed totals mismatch")
 
-    return tuple(rows), opening[0], closing[0]
+    return tuple(rows), opening, closing
 
 
 def parse_pages(
@@ -904,11 +869,7 @@ def parse_pages(
             input_sha256=input_sha256,
             page_count=page_count,
         )
-    rows, opening, closing = _parse_pages(pages, template)
-    opening_source = _find_source(pages, template, "opening")
-    closing_source = _find_source(pages, template, "closing")
-    if opening_source is None or closing_source is None:
-        raise BankParseError("opening or closing balance is missing its source")
+    rows, (opening, opening_source), (closing, closing_source) = _parse_pages(pages, template)
     return ParseResult(
         status="PARSED",
         input_sha256=input_sha256,
@@ -921,21 +882,6 @@ def parse_pages(
         closing_source=closing_source,
         rows=rows,
     )
-
-
-def _find_source(
-    pages: Sequence[PageExtraction], template: LayoutTemplate, role: Literal["opening", "closing"]
-) -> SourceRef | None:
-    labels = template.opening_labels if role == "opening" else template.closing_labels
-    for page in pages:
-        for line in _build_lines(page):
-            text = line.text.lower()
-            if not any(label.lower() in text for label in labels):
-                continue
-            _balance_text, source = _line_amount_for_label(line, template)
-            if source is not None:
-                return source
-    return None
 
 
 def parse_pdf(

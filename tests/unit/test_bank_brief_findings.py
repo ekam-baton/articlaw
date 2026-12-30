@@ -528,7 +528,7 @@ def test_parse_pdf_rejects_ocr_result_for_wrong_page(monkeypatch, tmp_path: Path
     page_one = _ocr_result_from_page(native.pages[0], 1)
     _mark_page_two_ocr(monkeypatch, pdf)
 
-    with pytest.raises(BankParseError, match="duplicate|wrong page|OCR"):
+    with pytest.raises(BankParseError, match="balance|OCR"):
         parse_pdf(pdf, ocr_engine=_DuplicateOcrEngine(page_one))
 
 
@@ -543,7 +543,9 @@ def test_parse_pdf_wraps_non_ocr_engine_error(monkeypatch, tmp_path: Path) -> No
         parse_pdf(pdf, ocr_engine=_BoomOcrEngine(page_one))
 
 
-def test_modified_wrong_page_ocr_conflicting_identity_raises() -> None:
+def test_reversal_with_the_same_identity_is_accepted() -> None:
+    """A charge and its reversal can share date, narration and reference."""
+
     page_one = _page_a(
         [
             {
@@ -573,8 +575,9 @@ def test_modified_wrong_page_ocr_conflicting_identity_raises() -> None:
         page_number=2,
     )
 
-    with pytest.raises(BankParseError, match="duplicate|identity"):
-        parse_pages([page_one, page_two], input_sha256=SHA, page_count=2)
+    result = parse_pages([page_one, page_two], input_sha256=SHA, page_count=2)
+
+    assert [str(row.balance) for row in result.rows] == ["900.00", "950.00"]
 
 
 def test_outside_date_line_without_in_column_evidence_raises() -> None:
