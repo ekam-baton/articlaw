@@ -1171,6 +1171,7 @@ class JobStore:
         """Return the latest durable OCR failure for a job, or None if none was recorded."""
         _check_job_id(job_id)
         with self._read_txn():
+            proven = self._audited_ocr_failure_hash(job_id)
             row = self._conn.execute(
                 "SELECT job_id, payload_sha256, page_number, reason_code, engine_id,"
                 " install_hint, availability, created_at"
@@ -1179,8 +1180,10 @@ class JobStore:
                 (job_id,),
             ).fetchone()
         if row is None:
+            if proven is not None:
+                raise JobStoreCorruptError("an audited OCR failure record is missing")
             return None
-        return OcrFailureRecord(
+        record = OcrFailureRecord(
             job_id=str(row[0]),
             payload_sha256=str(row[1]),
             page_number=None if row[2] is None else int(row[2]),
@@ -1190,6 +1193,24 @@ class JobStore:
             availability=None if row[6] is None else str(row[6]),
             created_at=str(row[7]),
         )
+        if hashlib.sha256(canonical_bytes(asdict(record))).hexdigest() != proven:
+            raise JobStoreCorruptError("an OCR failure record does not match its audit event")
+        return record
+
+    def _audited_ocr_failure_hash(self, job_id: str) -> str | None:
+        """The record hash in the job's audit history, after that history is validated."""
+        rows = self._conn.execute(
+            "SELECT audit_seq FROM job_transitions WHERE job_id = ? ORDER BY n DESC", (job_id,)
+        ).fetchall()
+        if not rows:
+            return None
+        self._validate_job(job_id)
+        by_seq = {e.seq: e for e in self._audit.iter_entries().entries}
+        for (audit_seq,) in rows:
+            found = by_seq[int(audit_seq)].object_hashes.get("ocr_failure")
+            if found is not None:
+                return str(found)
+        return None
 
     def commit_ocr_result(
         self,
@@ -2222,6 +2243,8 @@ class JobStore:
                     allowed.add("pages")
                 if "payload" in keys:
                     allowed.add("payload")
+                if e.action == _action_for(2, S.FAILED) and "ocr_failure" in keys:
+                    allowed.add("ocr_failure")
                 if (
                     not keys <= allowed
                     or e.actor not in ACTORS

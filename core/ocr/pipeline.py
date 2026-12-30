@@ -136,7 +136,7 @@ def _validate_ocr_result(
             )
 
 
-def _sanitize_engine_failure(exc: OcrFailure) -> OcrFailure:
+def _sanitize_engine_failure(exc: OcrFailure, page_number: int, engine_id: str) -> OcrFailure:
     """Keep an allowlisted typed code, drop engine-supplied text that may leak data."""
     reason_code = (
         exc.reason_code if exc.reason_code in ENGINE_FAILURE_REASON_CODES else "ENGINE_ERROR"
@@ -155,8 +155,8 @@ def _sanitize_engine_failure(exc: OcrFailure) -> OcrFailure:
     }.get(reason_code)
     return OcrFailure(
         reason_code,
-        page_number=exc.page_number,
-        engine_id=exc.engine_id,
+        page_number=page_number,
+        engine_id=engine_id,
         install_hint=hint,
         detail="The OCR engine failed.",
     )
@@ -276,7 +276,7 @@ def run_ocr(
         # The failure record has a closed availability set; an unavailable check is
         # reported as UNSUPPORTED while the failure reason stays ENGINE_ERROR.
         availability = "UNSUPPORTED"
-        preflight = OcrFailure(
+        broken = OcrFailure(
             "ENGINE_ERROR",
             engine_id=getattr(engine, "engine_id", None),
             detail="The OCR engine availability check failed.",
@@ -288,7 +288,7 @@ def run_ocr(
             actor,
             result,
             pending,
-            preflight,
+            broken,
             availability,
             extraction.payload_sha256,
         )
@@ -332,7 +332,7 @@ def run_ocr(
                 engine.engine_version,
             )
         except OcrFailure as exc:
-            failed = _sanitize_engine_failure(exc)
+            failed = _sanitize_engine_failure(exc, page.page_number, engine.engine_id)
             failed_index = index
             break
         except Exception:
