@@ -1082,7 +1082,8 @@ class JobStore:
         )
 
     def retry_job(self, job_id: str, *, key: str, actor: str) -> JobView:
-        """Leave FAILED for the state that failed (T-003 rules and retry budget apply).
+        """Leave FAILED for a retryable state, returning to INGESTED when an EXTRACTED
+        failure has no committed artifacts (T-003 rules and retry budget apply).
 
         A FAILED job whose ``failed_from`` is EXTRACTED but which has no committed
         extraction payload must go back to INGESTED, not to EXTRACTED. Re-entering

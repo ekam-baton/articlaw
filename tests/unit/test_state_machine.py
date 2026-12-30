@@ -108,9 +108,13 @@ def test_every_pair_matches_the_oracle_exactly() -> None:
                 with pytest.raises(IllegalTransition):
                     transition(record, target, reason, "key-1")
     assert checked == 90 + 10 * len(FAILABLE)  # 9 non-FAILED origins x 10 + FAILED x origins x 10
-    expected = ORACLE | {(S.FAILED, RETRY_ORACLE[f]) for f in FAILABLE} | {
-        (S.FAILED, S.INGESTED)  # the EXTRACTED-no-payload recovery
-    }
+    expected = (
+        ORACLE
+        | {(S.FAILED, RETRY_ORACLE[f]) for f in FAILABLE}
+        | {
+            (S.FAILED, S.INGESTED)  # the EXTRACTED-no-payload recovery
+        }
+    )
     assert accepted == expected
 
 

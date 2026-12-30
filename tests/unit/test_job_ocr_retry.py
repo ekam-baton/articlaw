@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import io
 
-from reportlab.pdfgen import canvas as rl_canvas
+import pytest
 
 from core.dummy_pipeline import run_pipeline
 from core.job_store import InputRecord, JobReason, PageCommit, PayloadCommit, Stage
@@ -40,8 +40,9 @@ def _unusable(page_count: int = 1) -> tuple[PageCommit, ...]:
 
 
 def _synthetic_pdf() -> bytes:
+    canvas_cls = pytest.importorskip("reportlab.pdfgen.canvas").Canvas
     buf = io.BytesIO()
-    pdf = rl_canvas.Canvas(buf, pagesize=(612.0, 792.0))
+    pdf = canvas_cls(buf, pagesize=(612.0, 792.0))
     pdf.setFont("Helvetica", 12)
     pdf.drawString(72, 720, "SYNTHETIC TEST PAGE")
     pdf.showPage()
@@ -75,9 +76,7 @@ def _result(input_record: InputRecord, page_count: int = 1) -> ExtractionResult:
 
 def _payload(input_record: InputRecord, result: ExtractionResult) -> PayloadCommit:
     blob, payload_sha256 = dump_extraction(result)
-    return PayloadCommit(
-        input_record.input_sha256, result.page_count, payload_sha256, blob
-    )
+    return PayloadCommit(input_record.input_sha256, result.page_count, payload_sha256, blob)
 
 
 def test_ocr_failure_retry_does_not_return_to_extraction_without_payload(
@@ -106,9 +105,7 @@ def test_ocr_failure_retry_does_not_return_to_extraction_without_payload(
     assert store.get_job(job_id).state is S.FAILED
 
     retried = store.retry_job(job_id, key="ocr-retry", actor="worker")
-    assert retried.state is S.INGESTED, (
-        "retry must not re-enter EXTRACTED without a payload"
-    )
+    assert retried.state is S.INGESTED, "retry must not re-enter EXTRACTED without a payload"
 
     # Succeed: commit a real extraction, then run the pipeline to review.
     result = _result(record, page_count=1)
