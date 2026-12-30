@@ -8,6 +8,8 @@ template's explicit format and never guessed.
 
 from __future__ import annotations
 
+import unicodedata
+
 import hashlib
 import re
 from collections.abc import Sequence
@@ -475,6 +477,15 @@ def _is_header_text(line: _Line, template: LayoutTemplate) -> bool:
     return any(stripped.startswith(bank.lower()) for bank in template.bank_names)
 
 
+def _is_page_start_header(line: _Line, template: LayoutTemplate) -> bool:
+    if _is_header_text(line, template):
+        return True
+    if _has_date(line, template) or _line_has_transaction_evidence(line, template):
+        return False
+    text = line.text.strip().lower()
+    return text.startswith(("a/c", "account", "acct"))
+
+
 def _line_has_numeric_amount(line: _Line, template: LayoutTemplate) -> bool:
     for role in ("debit", "credit", "balance"):
         amount_text, _ = _line_value(line, template, role)
@@ -519,7 +530,44 @@ def _has_later_transaction(lines: Sequence[_Line], index: int, template: LayoutT
 def _is_split_continuation(line: _Line, template: LayoutTemplate) -> bool:
     if _has_date(line, template) or _is_note_line(line, template):
         return False
+    description_text, _ = _line_value(line, template, "description")
+    label_text = " ".join(
+        _line_value(line, template, role)[0]
+        for role in ("description", "reference")
+    )
+    if _contains_any_label(
+        label_text,
+        template.opening_labels + template.closing_labels + template.carry_labels,
+    ) and not _line_has_numeric_amount(line, template):
+        return False
     return _line_has_transaction_evidence(line, template)
+
+
+def _normalise_identity_text(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    for dash in ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212"):
+        normalized = normalized.replace(dash, "-")
+    return " ".join(normalized.split())
+
+
+def _row_identity(row: BankRow) -> tuple[object, ...]:
+    return (
+        row.date,
+        _normalise_identity_text(row.description),
+        _normalise_identity_text(row.reference),
+    )
+
+
+def _row_key(row: BankRow) -> tuple[object, ...]:
+    return (
+        row.date,
+        row.description,
+        row.reference,
+        row.debit,
+        row.credit,
+        row.balance,
+    )
+
 
 
 def _contains_any_label(text: str, labels: Sequence[str]) -> bool:
@@ -536,10 +584,11 @@ def _is_transaction_like_for_totals(line: _Line, template: LayoutTemplate) -> bo
 
 def _find_printed_totals(
     pages: Sequence[PageExtraction], template: LayoutTemplate
-) -> tuple[Decimal | None, Decimal | None]:
-    total_debits: Decimal | None = None
-    total_credits: Decimal | None = None
+) -> list[tuple[Decimal, Decimal]]:
+    blocks: list[tuple[Decimal, Decimal]] = []
     for page in pages:
+        page_debits: Decimal | None = None
+        page_credits: Decimal | None = None
         for line in _build_lines(page):
             if _is_transaction_like_for_totals(line, template):
                 continue
@@ -550,12 +599,19 @@ def _find_printed_totals(
             if _contains_any_label(label_text, template.total_debit_labels):
                 amount_text, _ = _line_amount_for_label(line, template)
                 if amount_text:
-                    total_debits = _parse_amount(amount_text, "balance")
+                    page_debits = _parse_amount(amount_text, "balance")
             if _contains_any_label(label_text, template.total_credit_labels):
                 amount_text, _ = _line_amount_for_label(line, template)
                 if amount_text:
-                    total_credits = _parse_amount(amount_text, "balance")
-    return total_debits, total_credits
+                    page_credits = _parse_amount(amount_text, "balance")
+        if page_debits is not None or page_credits is not None:
+            blocks.append(
+                (
+                    page_debits if page_debits is not None else Decimal("0.00"),
+                    page_credits if page_credits is not None else Decimal("0.00"),
+                )
+            )
+    return blocks
 
 
 def _parse_pages(
@@ -591,7 +647,7 @@ def _parse_pages(
                     if not (
                         _is_header(line, template)
                         or _is_summary_line(line, template)
-                        or _is_header_text(line, template)
+                        or _is_page_start_header(line, template)
                     )
                 ),
                 None,
@@ -607,7 +663,7 @@ def _parse_pages(
                         if not (
                             _is_header(line, template)
                             or _is_summary_line(line, template)
-                            or _is_header_text(line, template)
+                            or _is_page_start_header(line, template)
                         )
                     ),
                     None,
@@ -663,10 +719,11 @@ def _parse_pages(
                             and not _is_summary_line(line, template)
                             and not _is_note_line(line, template)
                             and not _is_header_text(line, template)
-                            and (
-                                _line_has_numeric_amount(line, template)
-                                or _line_value(line, template, "reference")[0].strip()
-                            )
+and (
+                    _line_value(line, template, "description")[0].strip()
+                    or _line_has_numeric_amount(line, template)
+                    or _line_value(line, template, "reference")[0].strip()
+                )
                         ):
                             raise BankParseError(
                                 f"page {page.page_number} has a row with an unreadable date"
@@ -838,13 +895,17 @@ def _parse_pages(
         raise BankParseError("closing balance does not match the last row")
 
     if template.total_debit_labels or template.total_credit_labels:
-        printed_debits, printed_credits = _find_printed_totals(pages, template)
-        if printed_debits is None or printed_credits is None:
+        printed_blocks = _find_printed_totals(pages, template)
+        if not printed_blocks:
             raise BankParseError("printed totals are missing")
         computed_debits = money.total(row.debit for row in rows if row.debit is not None)
         computed_credits = money.total(row.credit for row in rows if row.credit is not None)
-        if printed_debits != computed_debits or printed_credits != computed_credits:
-            raise BankParseError("printed totals mismatch")
+        computed_totals = (computed_debits, computed_credits)
+        if not any(block == computed_totals for block in printed_blocks):
+            sum_debits = sum((block[0] for block in printed_blocks), Decimal("0.00"))
+            sum_credits = sum((block[1] for block in printed_blocks), Decimal("0.00"))
+            if (sum_debits, sum_credits) != computed_totals:
+                raise BankParseError("printed totals mismatch")
 
     return tuple(rows), opening, closing
 
