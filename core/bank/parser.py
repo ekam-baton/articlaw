@@ -9,6 +9,7 @@ template's explicit format and never guessed.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ from typing import Literal
 import pypdf
 
 from core import money
-from core.ocr.models import OcrEngine, OcrOptions, OcrPageRef, OcrPageResult
+from core.ocr.models import OcrEngine, OcrFailure, OcrOptions, OcrPageRef, OcrPageResult
 from core.pdf.models import BBox, PageExtraction, SourceRef, Word
 from core.pdf.pipeline import extract_pages
 
@@ -186,8 +187,30 @@ def _is_amount(text: str) -> bool:
     return True
 
 
-def _looks_like_transaction(line: _Line, template: LayoutTemplate) -> bool:
-    """True for a line that carries transaction evidence, whatever its date says."""
+def _description_prefixes(text: str, labels: Sequence[str]) -> bool:
+    normalized = text.strip().lower()
+    return any(normalized.startswith(label.lower()) for label in labels)
+
+
+def _is_summary_line(line: _Line, template: LayoutTemplate) -> bool:
+    """True for a footer/total line, not a transaction with a misleading narration.
+
+    Layout A puts balance labels in the description column and the amount in the
+    credit/balance column. Layout B puts them in the credit column and the total in
+    the balance column. A debit amount always makes the line a transaction attempt.
+    """
+
+    if _has_date(line, template):
+        return False
+    description, _ = _line_value(line, template, "description")
+    debit_text, _ = _line_value(line, template, "debit")
+    credit_text, _ = _line_value(line, template, "credit")
+    balance_text, _ = _line_value(line, template, "balance")
+    debit_amount = bool(debit_text and _is_amount(debit_text))
+    credit_amount = bool(credit_text and _is_amount(credit_text))
+    balance_amount = bool(balance_text and _is_amount(balance_text))
+    if debit_amount:
+        return False
 
     labels = (
         template.opening_labels
@@ -196,17 +219,65 @@ def _looks_like_transaction(line: _Line, template: LayoutTemplate) -> bool:
         + template.total_debit_labels
         + template.total_credit_labels
     )
-    if any(label.lower() in line.text.lower() for label in labels):
+    in_description = _description_prefixes(description, labels)
+    in_credit = _description_prefixes(credit_text, labels)
+    if not (in_description or in_credit):
+        return False
+    if in_description:
+        # Layout A: a balance label with a movement and a balance is a transaction.
+        if credit_amount and balance_amount:
+            return False
+        return credit_amount or balance_amount
+    # Layout B: the label sits in the credit column and the total in the balance column.
+    return balance_amount and not credit_amount
+
+
+def _is_label_balance_line(line: _Line, template: LayoutTemplate, labels: Sequence[str]) -> bool:
+    """True for an opening/closing/carry label line with its amount column populated."""
+
+    if _has_date(line, template):
+        return False
+    description, _ = _line_value(line, template, "description")
+    debit_text, _ = _line_value(line, template, "debit")
+    credit_text, _ = _line_value(line, template, "credit")
+    balance_text, _ = _line_value(line, template, "balance")
+    debit_amount = bool(debit_text and _is_amount(debit_text))
+    credit_amount = bool(credit_text and _is_amount(credit_text))
+    balance_amount = bool(balance_text and _is_amount(balance_text))
+    if debit_amount:
+        return False
+    if _description_prefixes(description, labels):
+        if credit_amount and balance_amount:
+            return False
+        return credit_amount or balance_amount
+    return balance_amount and not credit_amount and _description_prefixes(credit_text, labels)
+
+
+def _looks_like_transaction(line: _Line, template: LayoutTemplate) -> bool:
+    """True for a line that carries transaction evidence, whatever its date says."""
+
+    if _is_summary_line(line, template):
         return False
     date_text, _ = _line_value(line, template, "date")
     movement = [_line_value(line, template, role)[0] for role in ("debit", "credit")]
     balance = _line_value(line, template, "balance")[0]
-    # An amount moved and a running balance: a transaction, even with no date.
-    if any(_is_amount(text) for text in movement) and _is_amount(balance):
-        return True
-    # A damaged date next to anything in an amount column, readable or not.
-    dated = re.search(r"\d", date_text) is not None and re.search(r"[-/]", date_text) is not None
-    return dated and any([*movement, balance])
+    description, _ = _line_value(line, template, "description")
+    reference, _ = _line_value(line, template, "reference")
+    amount_texts = [*movement, balance]
+    has_amount = any(_is_amount(text) for text in amount_texts)
+    has_text = bool(description.strip() or reference.strip())
+    # A damaged date next to any other transaction column is a transaction attempt,
+    # even when the amount columns are empty: the row is incomplete, not a note.
+    dated = (
+        bool(date_text)
+        and re.search(r"\d", date_text) is not None
+        and re.search(r"[-/]", date_text) is not None
+    )
+    if dated:
+        return has_amount or has_text
+    # Without a date-like value, an amount is a transaction attempt. A bare
+    # description/reference is treated as a note or continuation line.
+    return has_amount
 
 
 def _has_date(line: _Line, template: LayoutTemplate) -> bool:
@@ -348,9 +419,8 @@ def _parse_pages(
                 # Header/footer/summary lines are handled below; they cannot start a row.
                 continue
 
-            # A closing/carry label ends the data block; flush and ignore the footer.
-            summary_labels = template.closing_labels + template.carry_labels
-            if any(label.lower() in line.text.lower() for label in summary_labels):
+            # A closing/carry/total label ends the data block; flush and ignore the footer.
+            if _is_summary_line(line, template):
                 flush()
                 continue
             if abs(line.y0 - current.last_y) > 40.0:
@@ -394,17 +464,18 @@ def _parse_pages(
 
     flush()
 
-    # Opening/closing labels are found anywhere on a line that also carries a balance.
+    # Opening/closing labels are matched in the description column and require the
+    # amount column; a transaction whose narration mentions a balance is not one.
     for page in pages:
         for line in _build_lines(page):
-            text = line.text.lower()
-            balance_text, balance_source = _line_amount_for_label(line, template)
-            if not balance_text or balance_source is None:
-                continue
-            if any(label.lower() in text for label in template.opening_labels) and opening is None:
-                opening = (_parse_amount(balance_text, "balance"), balance_source)
-            if any(label.lower() in text for label in template.closing_labels):
-                closing = (_parse_amount(balance_text, "balance"), balance_source)
+            if _is_label_balance_line(line, template, template.opening_labels) and opening is None:
+                balance_text, balance_source = _line_amount_for_label(line, template)
+                if balance_text and balance_source is not None:
+                    opening = (_parse_amount(balance_text, "balance"), balance_source)
+            if _is_label_balance_line(line, template, template.closing_labels):
+                balance_text, balance_source = _line_amount_for_label(line, template)
+                if balance_text and balance_source is not None:
+                    closing = (_parse_amount(balance_text, "balance"), balance_source)
 
     if opening is None or closing is None:
         raise BankParseError("statement is missing opening or closing balance")
@@ -481,6 +552,35 @@ def _ocr_page_as_extraction(
     *,
     input_sha256: str,
 ) -> PageExtraction:
+    if result.page_number != page.page_number:
+        raise BankParseError(
+            f"OCR returned page {result.page_number} for input page {page.page_number}"
+        )
+    if (
+        not math.isclose(result.page_width, page.page_width, rel_tol=0.0, abs_tol=1e-9)
+        or not math.isclose(result.page_height, page.page_height, rel_tol=0.0, abs_tol=1e-9)
+        or result.page_units != page.page_units
+        or result.page_origin != "image"
+    ):
+        raise BankParseError(
+            f"OCR page {result.page_number} geometry does not match the input page"
+        )
+    if not result.text.strip() or not result.lines:
+        raise BankParseError(f"OCR returned no usable text for page {result.page_number}")
+    tolerance = 1e-6 * max(1.0, page.page_width, page.page_height)
+    for line in result.lines:
+        if line.bbox.units != result.page_units or line.bbox.origin != result.page_origin:
+            raise BankParseError(
+                f"OCR line on page {result.page_number} has the wrong units/origin"
+            )
+        x0, y0, x1, y1 = line.bbox.to_float()
+        if (
+            x0 < -tolerance
+            or y0 < -tolerance
+            or x1 > page.page_width + tolerance
+            or y1 > page.page_height + tolerance
+        ):
+            raise BankParseError(f"OCR line on page {result.page_number} is outside the page")
     words = tuple(
         Word(
             text=line.text,
@@ -503,7 +603,7 @@ def _ocr_page_as_extraction(
         words=words,
         text=result.text,
         decision="OCR",
-        reason_code="ocr",
+        reason_code="ocr_ok",
         engine=result.engine_id,
         engine_version=result.engine_version,
         page_units=result.page_units,
@@ -518,11 +618,11 @@ def parse_pdf(
     ocr_engine: OcrEngine | None = None,
     templates: TemplateRegistry = DEFAULT_TEMPLATES,
 ) -> ParseResult:
-    """Extract a PDF (native first, OCR for unusable pages) and parse it.
+    """Extract a PDF (native first; OCR unresolved pages only with an engine) and parse it.
 
     The function is all-or-nothing: any missing opening/closing balance, malformed
-    row, date-order problem or unavailable OCR engine raises ``BankParseError``;
-    it never returns partial rows.
+    row, date-order problem, unusable page or unavailable/failed OCR engine raises
+    ``BankParseError``; it never returns partial rows.
     """
 
     data = pdf_path.read_bytes()
@@ -564,7 +664,12 @@ def parse_pdf(
                 page_units=page.page_units,
                 page_origin="image",
             )
-            result = ocr_engine.recognise(ref, OcrOptions(password=password))
+            try:
+                result = ocr_engine.recognise(ref, OcrOptions(password=password))
+            except OcrFailure as exc:
+                raise BankParseError(
+                    f"OCR failed on page {page.page_number}: {exc.reason_code}"
+                ) from exc
             pages.append(_ocr_page_as_extraction(page, result, input_sha256=input_sha256))
         else:
             pages.append(page)

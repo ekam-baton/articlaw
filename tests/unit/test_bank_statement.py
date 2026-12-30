@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import subprocess
@@ -12,7 +13,14 @@ import pytest
 from pypdf import PdfReader
 
 from core.bank.parser import BankParseError, parse_pages, parse_pdf
-from core.ocr.models import FakeOcrEngine, OcrLine, OcrPageResult
+from core.ocr.models import (
+    FakeOcrEngine,
+    NullOcrEngine,
+    OcrLine,
+    OcrOptions,
+    OcrPageRef,
+    OcrPageResult,
+)
 from core.pdf.models import BBox, PageExtraction, SourceRef, Word
 from core.pdf.pipeline import extract_pages
 
@@ -64,16 +72,16 @@ def _page_a(rows: list[dict[str, str]], opening: str, closing: str) -> PageExtra
     y += 14
     for row in rows:
         y += 14
-        words += [
-            _word(row["date"], 43, y - 4),
-            _word(row["description"], 103, y - 4),
-            _word(row["reference"], 258, y - 4),
-        ]
+        if row.get("date"):
+            words.append(_word(row["date"], 43, y - 4))
+        words.append(_word(row["description"], 103, y - 4))
+        words.append(_word(row["reference"], 258, y - 4))
         if row.get("debit"):
             words.append(_word(row["debit"], 392, y - 4, align="r"))
         if row.get("credit"):
             words.append(_word(row["credit"], 462, y - 4, align="r"))
-        words.append(_word(row["balance"], 552, y - 4, align="r"))
+        if row.get("balance"):
+            words.append(_word(row["balance"], 552, y - 4, align="r"))
         if row.get("continuation"):
             words.append(_word(row["continuation"], 103, y + 6))
     y += 14
@@ -324,6 +332,198 @@ def test_malformed_amount_raises_without_partial_rows() -> None:
     page = _page_a(rows, "900.00", "900.00")
     with pytest.raises(BankParseError):
         parse_pages([page], input_sha256=SHA, page_count=1)
+
+
+def test_damaged_date_with_description_and_reference_but_no_amounts_raises() -> None:
+    rows = [
+        {"date": "94/02/2026", "description": "SYNTH ONE", "reference": "SYN000001"},
+        {
+            "date": "02/01/2026",
+            "description": "SYNTH TWO",
+            "reference": "SYN000002",
+            "credit": "50.00",
+            "balance": "950.00",
+        },
+    ]
+    with pytest.raises(BankParseError):
+        parse_pages([_page_a(rows, "1,000.00", "950.00")], input_sha256=SHA, page_count=1)
+
+
+def test_no_date_balance_line_between_rows_raises() -> None:
+    rows = [
+        {
+            "date": "01/01/2026",
+            "description": "SYNTH ONE",
+            "reference": "SYN000001",
+            "debit": "100.00",
+            "balance": "900.00",
+        },
+        {"date": "N/A", "description": "NOTE", "reference": "SYN000002", "balance": "999.00"},
+        {
+            "date": "03/01/2026",
+            "description": "SYNTH THREE",
+            "reference": "SYN000003",
+            "credit": "50.00",
+            "balance": "950.00",
+        },
+    ]
+    with pytest.raises(BankParseError):
+        parse_pages([_page_a(rows, "1,000.00", "950.00")], input_sha256=SHA, page_count=1)
+
+
+def test_narration_with_balance_label_and_valid_date_is_a_transaction() -> None:
+    rows = [
+        {
+            "date": "01/01/2026",
+            "description": "SYNTH ONE",
+            "reference": "SYN000001",
+            "debit": "100.00",
+            "balance": "900.00",
+        },
+        {
+            "date": "02/01/2026",
+            "description": "Closing Balance settlement",
+            "reference": "SYN000002",
+            "debit": "50.00",
+            "balance": "850.00",
+        },
+        {
+            "date": "03/01/2026",
+            "description": "SYNTH THREE",
+            "reference": "SYN000003",
+            "credit": "25.00",
+            "balance": "875.00",
+        },
+    ]
+    result = parse_pages([_page_a(rows, "1,000.00", "875.00")], input_sha256=SHA, page_count=1)
+    assert result.status == "PARSED"
+    assert len(result.rows) == 3
+    assert result.rows[1].description == "Closing Balance settlement"
+    assert str(result.rows[1].debit) == "50.00"
+    assert str(result.rows[1].balance) == "850.00"
+
+
+def test_no_date_balance_label_with_movement_raises() -> None:
+    rows = [
+        {
+            "date": "01/01/2026",
+            "description": "SYNTH ONE",
+            "reference": "SYN000001",
+            "debit": "100.00",
+            "balance": "900.00",
+        },
+        {
+            "description": "Closing Balance settlement",
+            "reference": "SYN000002",
+            "debit": "50.00",
+            "balance": "950.00",
+        },
+        {
+            "date": "03/01/2026",
+            "description": "SYNTH THREE",
+            "reference": "SYN000003",
+            "credit": "25.00",
+            "balance": "975.00",
+        },
+    ]
+    with pytest.raises(BankParseError):
+        parse_pages([_page_a(rows, "1,000.00", "975.00")], input_sha256=SHA, page_count=1)
+
+
+def test_transaction_with_opening_balance_narration_is_not_used_as_opening() -> None:
+    rows = [
+        {
+            "date": "01/01/2026",
+            "description": "Opening Balance adjustment",
+            "reference": "SYN000001",
+            "credit": "50.00",
+            "balance": "1,050.00",
+        },
+        {
+            "date": "02/01/2026",
+            "description": "SYNTH TWO",
+            "reference": "SYN000002",
+            "debit": "100.00",
+            "balance": "950.00",
+        },
+    ]
+    result = parse_pages([_page_a(rows, "1,000.00", "950.00")], input_sha256=SHA, page_count=1)
+    assert result.status == "PARSED"
+    assert str(result.opening_balance) == "1000.00"
+    assert len(result.rows) == 2
+
+
+def test_parse_pdf_repairs_unresolved_ocr_page_when_engine_available(monkeypatch) -> None:
+    import core.bank.parser as parser
+
+    real = parser.extract_pages
+
+    def garbled(*args: object, **kwargs: object) -> object:
+        result = real(*args, **kwargs)
+        pages = list(result.pages)
+        pages[0] = dataclasses.replace(pages[0], decision="OCR", reason_code="garbled_text_layer")
+        return dataclasses.replace(result, pages=tuple(pages))
+
+    monkeypatch.setattr(parser, "extract_pages", garbled)
+    result = parse_pdf(
+        FIXTURES / "layout_a_001.digital.pdf",
+        ocr_engine=_ocr_engine(
+            FIXTURES / "layout_a_001.digital.pdf", FIXTURES / "layout_a_001.digital.pdf"
+        ),
+    )
+    assert result.status == "PARSED"
+    assert len(result.rows) == 24
+    page_one_ocr = [row for row in result.rows if row.sources.date.page == 1]
+    assert page_one_ocr
+    assert all(row.sources.date.origin == "OCR" for row in page_one_ocr)
+
+
+def test_parse_pdf_wraps_ocr_failure_as_bank_parse_error() -> None:
+    with pytest.raises(BankParseError, match="OCR failed on page 1: NOT_INSTALLED"):
+        parse_pdf(FIXTURES / "layout_a_001.scanned.pdf", ocr_engine=NullOcrEngine())
+
+
+class _GeometryDriftEngine:
+    """Returns a correct-looking OCR result with the wrong page geometry."""
+
+    engine_id = "drift"
+    engine_version = "1"
+
+    def __init__(self, inner: FakeOcrEngine) -> None:
+        self._inner = inner
+
+    def availability(self) -> str:
+        return "INSTALLED"
+
+    def recognise(self, page: OcrPageRef, options: OcrOptions) -> OcrPageResult:
+        result = self._inner.recognise(page, options)
+        return dataclasses.replace(
+            result,
+            page_width=result.page_width + 10.0,
+            page_height=result.page_height + 10.0,
+        )
+
+
+def test_parse_pdf_rejects_ocr_result_with_wrong_page_geometry(monkeypatch) -> None:
+    import core.bank.parser as parser
+
+    real = parser.extract_pages
+
+    def garbled(*args: object, **kwargs: object) -> object:
+        result = real(*args, **kwargs)
+        pages = list(result.pages)
+        pages[0] = dataclasses.replace(pages[0], decision="OCR", reason_code="garbled_text_layer")
+        return dataclasses.replace(result, pages=tuple(pages))
+
+    monkeypatch.setattr(parser, "extract_pages", garbled)
+    engine = _GeometryDriftEngine(
+        _ocr_engine(
+            FIXTURES / "layout_a_001.digital.pdf",
+            FIXTURES / "layout_a_001.digital.pdf",
+        )
+    )
+    with pytest.raises(BankParseError, match="geometry does not match"):
+        parse_pdf(FIXTURES / "layout_a_001.digital.pdf", ocr_engine=engine)
 
 
 def test_cli_json_and_unknown_exit_code(tmp_path: Path) -> None:
