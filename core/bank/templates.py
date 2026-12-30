@@ -152,6 +152,48 @@ LAYOUT_B: Final = LayoutTemplate(
 )
 
 
+def _visual_lines(page: PageExtraction) -> list[tuple[float, str]]:
+    if not page.words:
+        return []
+    points = page.page_units == "points" and page.words[0].bbox.origin == "pdf"
+    ordered = sorted(
+        page.words,
+        key=lambda word: (word.bbox.to_float()[1], word.bbox.to_float()[0]),
+        reverse=points,
+    )
+    lines: list[tuple[float, list[Word]]] = []
+    for word in ordered:
+        y0 = word.bbox.to_float()[1]
+        if lines and abs(y0 - lines[-1][0]) <= 2.0:
+            lines[-1][1].append(word)
+        else:
+            lines.append((y0, [word]))
+    return [(y0, " ".join(word.text for word in words)) for y0, words in lines]
+
+
+def _header_text(page: PageExtraction) -> str:
+    """Return the text above the column-header row, in the extraction order."""
+
+    lines = _visual_lines(page)
+    header_y: float | None = None
+    for y0, line in lines:
+        lowered = line.lower()
+        if "date" in lowered and any(
+            token in lowered for token in ("balance", "withdrawal", "deposit", "credit", "debit")
+        ):
+            header_y = y0
+            break
+    if header_y is None:
+        return " ".join(text for _y0, text in lines[:3])
+    points = page.page_units == "points" and page.words[0].bbox.origin == "pdf"
+    selected = [
+        word.text
+        for word in page.words
+        if (word.bbox.to_float()[1] > header_y if points else word.bbox.to_float()[1] < header_y)
+    ]
+    return " ".join(selected)
+
+
 class TemplateRegistry:
     """Exact template registry. Unknown banks return ``None``; no fuzzy fallback."""
 
@@ -183,18 +225,20 @@ class TemplateRegistry:
         return None
 
     def detect(self, pages: Sequence[PageExtraction]) -> LayoutTemplate | None:
-        """Return the template whose exact bank name appears in the extracted text.
+        """Return the template whose bank name appears in the first page header.
 
-        Detection is exact and case-sensitive. A bank name in a footer/narration is
-        not a layout match; the header must contain it. The caller can inspect the
-        result and reject ambiguous layouts. This function has no fuzzy/fallback path.
+        Detection is exact and case-sensitive and requires the name in the header
+        band, not in a footer or narration. Ambiguous or missing headers return
+        ``None``; there is no fuzzy/fallback path.
         """
 
-        text = "\n".join(page.text for page in pages)
+        if not pages:
+            return None
+        header_text = _header_text(pages[0])
         matches = [
             template
             for template in self._templates
-            if any(bank in text for bank in template.bank_names)
+            if any(bank in header_text for bank in template.bank_names)
         ]
         if len(matches) == 1:
             return matches[0]
