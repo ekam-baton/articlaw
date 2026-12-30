@@ -660,12 +660,17 @@ def test_reference_continuation_delimiters_and_multi_word(continuation: str, exp
                 "reference": "SYN000001",
                 "debit": "100.00",
                 "balance": "900.00",
-                "continuation": continuation,
             }
         ],
         "1,000.00",
         "900.00",
     )
+    # The case under test is the row's only "Ref" line.
+    words = tuple(
+        dataclasses.replace(w, text=continuation) if w.text == "Ref SYN000001" else w
+        for w in page.words
+    )
+    page = dataclasses.replace(page, words=words)
 
     result = parse_pages([page], input_sha256=SHA, page_count=1)
 

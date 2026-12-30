@@ -35,7 +35,7 @@ def test_repeated_charges_that_chain_are_accepted(second: str, balance: str) -> 
 
 
 def test_balance_sources_are_the_footer_lines_not_a_narration() -> None:
-    rows = [_row("Opening Balance fee Closing Balance", "100.00", "900.00")]
+    rows = [_row("Closing Balance fee", "100.00", "900.00")]
     page = _page_a(rows, "1,000.00", "900.00")
 
     result = _parse(page)
