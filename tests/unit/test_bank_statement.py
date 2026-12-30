@@ -630,6 +630,44 @@ def test_parse_pdf_wraps_ocr_failure_as_bank_parse_error() -> None:
         parse_pdf(FIXTURES / "layout_a_001.scanned.pdf", ocr_engine=NullOcrEngine())
 
 
+def test_parse_pdf_refuses_unresolved_ocr_page_without_engine(monkeypatch) -> None:
+    import core.bank.parser as parser
+
+    real = parser.extract_pages
+
+    def garbled(*args: object, **kwargs: object) -> object:
+        result = real(*args, **kwargs)
+        pages = list(result.pages)
+        pages[0] = dataclasses.replace(pages[0], decision="OCR", reason_code="garbled_text_layer")
+        return dataclasses.replace(result, pages=tuple(pages))
+
+    monkeypatch.setattr(parser, "extract_pages", garbled)
+    with pytest.raises(BankParseError, match="no usable native text and no OCR engine"):
+        parse_pdf(FIXTURES / "layout_a_001.digital.pdf")
+
+
+def test_parse_pdf_rejects_unusable_page_even_with_engine(monkeypatch) -> None:
+    import core.bank.parser as parser
+
+    real = parser.extract_pages
+
+    def unusable(*args: object, **kwargs: object) -> object:
+        result = real(*args, **kwargs)
+        pages = list(result.pages)
+        pages[0] = dataclasses.replace(pages[0], decision="UNUSABLE", reason_code="UNUSABLE")
+        return dataclasses.replace(result, pages=tuple(pages))
+
+    monkeypatch.setattr(parser, "extract_pages", unusable)
+    with pytest.raises(BankParseError, match="page 1 is unusable"):
+        parse_pdf(
+            FIXTURES / "layout_a_001.digital.pdf",
+            ocr_engine=_ocr_engine(
+                FIXTURES / "layout_a_001.digital.pdf",
+                FIXTURES / "layout_a_001.digital.pdf",
+            ),
+        )
+
+
 class _GeometryDriftEngine:
     """Returns a correct-looking OCR result with the wrong page geometry."""
 
