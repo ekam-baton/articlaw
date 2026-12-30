@@ -68,6 +68,9 @@ def _page_a(
     opening: str,
     closing: str,
     page_number: int = 1,
+    *,
+    include_header_bank: bool = True,
+    post_closing: list[dict[str, str]] | None = None,
 ) -> PageExtraction:
     def word(
         text: str,
@@ -79,7 +82,9 @@ def _page_a(
     ) -> Word:
         return _word(text, x, y, size=size, bold=bold, align=align, page=page_number)
 
-    words = [word("Northwind Example Bank (fictional)", 40, 40)]
+    words = []
+    if include_header_bank:
+        words.append(word("Northwind Example Bank (fictional)", 40, 40))
     words += [
         word("Date", 40, 150),
         word("Narration", 100, 150),
@@ -92,7 +97,7 @@ def _page_a(
     words += [word("Opening Balance", 103, y - 4), word(opening, 462, y - 4, align="r")]
     y += 14
     for row in rows:
-        y += 14
+        y += 14 + int(row.get("gap_before", 0))
         if row.get("date"):
             words.append(word(row["date"], 43, y - 4))
         words.append(word(row["description"], 103, y - 4))
@@ -105,8 +110,28 @@ def _page_a(
             words.append(word(row["balance"], 552, y - 4, align="r"))
         if row.get("continuation"):
             words.append(word(row["continuation"], 103, y + 6))
+        if row.get("continuation_debit"):
+            words.append(word(row["continuation_debit"], 392, y + 6, align="r"))
+        if row.get("continuation_credit"):
+            words.append(word(row["continuation_credit"], 462, y + 6, align="r"))
+        if row.get("continuation_balance"):
+            words.append(word(row["continuation_balance"], 552, y + 6, align="r"))
+        if row.get("outside"):
+            words.append(word(row["outside"], 560, y - 4))
     y += 14
     words += [word("Closing Balance", 103, y - 4), word(closing, 552, y - 4, align="r")]
+    for entry in post_closing or []:
+        y += 14
+        if entry.get("date"):
+            words.append(word(entry["date"], 43, y - 4))
+        words.append(word(entry["description"], 103, y - 4))
+        words.append(word(entry["reference"], 258, y - 4))
+        if entry.get("debit"):
+            words.append(word(entry["debit"], 392, y - 4, align="r"))
+        if entry.get("credit"):
+            words.append(word(entry["credit"], 462, y - 4, align="r"))
+        if entry.get("balance"):
+            words.append(word(entry["balance"], 552, y - 4, align="r"))
     return PageExtraction(
         page_number=page_number,
         page_width=595,
@@ -123,17 +148,34 @@ def _page_a(
     )
 
 
-def _page_b(rows: list[dict[str, str]], opening: str, closing: str) -> PageExtraction:
+def _page_b(
+    rows: list[dict[str, str]],
+    opening: str,
+    closing: str,
+    *,
+    total_debits: str | None = None,
+    total_credits: str | None = None,
+) -> PageExtraction:
+    from core import money
+
+    if total_debits is None:
+        total_debits = (
+            f"{money.total(money.parse_amount(r['debit']) for r in rows if r.get('debit')):,.2f}"
+        )
+    if total_credits is None:
+        total_credits = (
+            f"{money.total(money.parse_amount(r['credit']) for r in rows if r.get('credit')):,.2f}"
+        )
     words = [_word("Lumen Demo Co-operative Bank (fictional)", 42, 46)]
     y = 122
     words += [
-        _word("Opening balance", 310, y),
+        _word("Opening balance", 120, y),
         _word(opening, 545, y, align="r"),
-        _word("Total debits", 310, y + 12),
-        _word("0.00", 545, y + 12, align="r"),
-        _word("Total credits", 310, y + 24),
-        _word("0.00", 545, y + 24, align="r"),
-        _word("Closing balance", 310, y + 36, bold=True),
+        _word("Total debits", 120, y + 12),
+        _word(total_debits, 545, y + 12, align="r"),
+        _word("Total credits", 120, y + 24),
+        _word(total_credits, 545, y + 24, align="r"),
+        _word("Closing balance", 120, y + 36, bold=True),
         _word(closing, 545, y + 36, align="r"),
     ]
     head = 202
@@ -157,6 +199,14 @@ def _page_b(rows: list[dict[str, str]], opening: str, closing: str) -> PageExtra
             words.append(_word(row["debit"], 470, y - 14, align="r"))
         words.append(_word(row["balance"], 550, y - 14, align="r"))
         words.append(_word("Ref " + row["reference"], 112, y - 4, size=7))
+        if row.get("continuation"):
+            words.append(_word(row["continuation"], 112, y + 6, size=7))
+        if row.get("continuation_credit"):
+            words.append(_word(row["continuation_credit"], 400, y + 6, align="r"))
+        if row.get("continuation_debit"):
+            words.append(_word(row["continuation_debit"], 470, y + 6, align="r"))
+        if row.get("continuation_balance"):
+            words.append(_word(row["continuation_balance"], 550, y + 6, align="r"))
     return PageExtraction(
         page_number=1,
         page_width=595,
@@ -330,17 +380,17 @@ def test_multiline_narration_is_appended() -> None:
             "continuation": "CONTINUATION DETAIL",
             "reference": "SYN000001",
             "debit": "100.00",
-            "balance": "1,000.00",
+            "balance": "800.00",
         },
         {
             "date": "02/01/2026",
             "description": "NEFT-SYNTH CUSTOMER",
             "reference": "SYN000002",
             "credit": "50.00",
-            "balance": "950.00",
+            "balance": "850.00",
         },
     ]
-    page = _page_a(rows, "900.00", "950.00")
+    page = _page_a(rows, "900.00", "850.00")
     result = parse_pages([page], input_sha256=SHA, page_count=1)
     assert result.status == "PARSED"
     assert result.rows[0].description == "UPI-DEMO MERCHANT 27 CONTINUATION DETAIL"
