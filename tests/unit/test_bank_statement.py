@@ -31,7 +31,13 @@ PASSPHRASE = "synthetic-test-only"  # noqa: S105
 
 
 def _word(
-    text: str, x: float, y: float, size: int = 8, bold: bool = False, align: str = "l"
+    text: str,
+    x: float,
+    y: float,
+    size: int = 8,
+    bold: bool = False,
+    align: str = "l",
+    page: int = 1,
 ) -> Word:
     if align == "r":
         x0, x1 = max(0.0, x - 40.0), x
@@ -49,7 +55,7 @@ def _word(
         ),
         source=SourceRef(
             input_sha256=SHA,
-            page=1,
+            page=page,
             origin="NATIVE",
             engine="fake",
             engine_version="1",
@@ -57,42 +63,57 @@ def _word(
     )
 
 
-def _page_a(rows: list[dict[str, str]], opening: str, closing: str) -> PageExtraction:
-    words = [_word("Northwind Example Bank (fictional)", 40, 40)]
+def _page_a(
+    rows: list[dict[str, str]],
+    opening: str,
+    closing: str,
+    page_number: int = 1,
+) -> PageExtraction:
+    def word(
+        text: str,
+        x: float,
+        y: float,
+        size: int = 8,
+        bold: bool = False,
+        align: str = "l",
+    ) -> Word:
+        return _word(text, x, y, size=size, bold=bold, align=align, page=page_number)
+
+    words = [word("Northwind Example Bank (fictional)", 40, 40)]
     words += [
-        _word("Date", 40, 150),
-        _word("Narration", 100, 150),
-        _word("Chq/Ref No.", 255, 150),
-        _word("Withdrawal", 325, 150),
-        _word("Deposit", 395, 150),
-        _word("Balance", 465, 150),
+        word("Date", 40, 150),
+        word("Narration", 100, 150),
+        word("Chq/Ref No.", 255, 150),
+        word("Withdrawal", 325, 150),
+        word("Deposit", 395, 150),
+        word("Balance", 465, 150),
     ]
     y = 166
-    words += [_word("Opening Balance", 103, y - 4), _word(opening, 462, y - 4, align="r")]
+    words += [word("Opening Balance", 103, y - 4), word(opening, 462, y - 4, align="r")]
     y += 14
     for row in rows:
         y += 14
         if row.get("date"):
-            words.append(_word(row["date"], 43, y - 4))
-        words.append(_word(row["description"], 103, y - 4))
-        words.append(_word(row["reference"], 258, y - 4))
+            words.append(word(row["date"], 43, y - 4))
+        words.append(word(row["description"], 103, y - 4))
+        words.append(word(row["reference"], 258, y - 4))
         if row.get("debit"):
-            words.append(_word(row["debit"], 392, y - 4, align="r"))
+            words.append(word(row["debit"], 392, y - 4, align="r"))
         if row.get("credit"):
-            words.append(_word(row["credit"], 462, y - 4, align="r"))
+            words.append(word(row["credit"], 462, y - 4, align="r"))
         if row.get("balance"):
-            words.append(_word(row["balance"], 552, y - 4, align="r"))
+            words.append(word(row["balance"], 552, y - 4, align="r"))
         if row.get("continuation"):
-            words.append(_word(row["continuation"], 103, y + 6))
+            words.append(word(row["continuation"], 103, y + 6))
     y += 14
-    words += [_word("Closing Balance", 103, y - 4), _word(closing, 552, y - 4, align="r")]
+    words += [word("Closing Balance", 103, y - 4), word(closing, 552, y - 4, align="r")]
     return PageExtraction(
-        page_number=1,
+        page_number=page_number,
         page_width=595,
         page_height=842,
         rotation=0,
         words=tuple(words),
-        text=" ".join(word.text for word in words),
+        text=" ".join(item.text for item in words),
         decision="NATIVE",
         reason_code="pdfminer_text_layer",
         engine="fake",
@@ -317,6 +338,132 @@ def test_multiline_narration_is_appended() -> None:
     assert result.status == "PARSED"
     assert result.rows[0].description == "UPI-DEMO MERCHANT 27 CONTINUATION DETAIL"
     assert result.rows[1].date.isoformat() == "2026-01-02"
+
+
+def test_multipage_statement_parses_all_rows() -> None:
+    page_one = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            },
+            {
+                "date": "02/01/2026",
+                "description": "SYNTH TWO",
+                "reference": "SYN000002",
+                "credit": "50.00",
+                "balance": "950.00",
+            },
+        ],
+        "1,000.00",
+        "950.00",
+        page_number=1,
+    )
+    page_two = _page_a(
+        [
+            {
+                "date": "03/01/2026",
+                "description": "SYNTH THREE",
+                "reference": "SYN000003",
+                "debit": "25.00",
+                "balance": "925.00",
+            },
+            {
+                "date": "04/01/2026",
+                "description": "SYNTH FOUR",
+                "reference": "SYN000004",
+                "credit": "10.00",
+                "balance": "935.00",
+            },
+        ],
+        "950.00",
+        "935.00",
+        page_number=2,
+    )
+    result = parse_pages([page_one, page_two], input_sha256=SHA, page_count=2)
+    assert result.status == "PARSED"
+    assert [row.n for row in result.rows] == [1, 2, 3, 4]
+    assert [row.sources.date.page for row in result.rows] == [1, 1, 2, 2]
+    assert str(result.opening_balance) == "1000.00"
+    assert str(result.closing_balance) == "935.00"
+
+
+def test_row_split_across_pages_raises() -> None:
+    page_one = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SPLIT",
+                "reference": "SYN000001",
+                "debit": "100.00",
+            }
+        ],
+        "1,000.00",
+        "900.00",
+        page_number=1,
+    )
+    page_two = _page_a(
+        [
+            {
+                "date": "02/01/2026",
+                "description": "SYNTH TWO",
+                "reference": "SYN000002",
+                "credit": "50.00",
+                "balance": "850.00",
+            }
+        ],
+        "900.00",
+        "850.00",
+        page_number=2,
+    )
+    with pytest.raises(BankParseError):
+        parse_pages([page_one, page_two], input_sha256=SHA, page_count=2)
+
+
+def test_valid_date_without_amount_raises() -> None:
+    rows = [
+        {
+            "date": "01/01/2026",
+            "description": "NO AMOUNT",
+            "reference": "SYN000001",
+        },
+        {
+            "date": "02/01/2026",
+            "description": "SYNTH TWO",
+            "reference": "SYN000002",
+            "credit": "50.00",
+            "balance": "950.00",
+        },
+    ]
+    with pytest.raises(BankParseError):
+        parse_pages([_page_a(rows, "1,000.00", "950.00")], input_sha256=SHA, page_count=1)
+
+
+def test_no_date_narration_line_appends_to_current_row() -> None:
+    rows = [
+        {
+            "date": "01/01/2026",
+            "description": "SYNTH ONE",
+            "reference": "SYN000001",
+            "debit": "100.00",
+            "balance": "900.00",
+        },
+        {"description": "CONTINUED NARRATION", "reference": "SYN000001"},
+        {
+            "date": "02/01/2026",
+            "description": "SYNTH TWO",
+            "reference": "SYN000002",
+            "credit": "50.00",
+            "balance": "950.00",
+        },
+    ]
+    result = parse_pages([_page_a(rows, "1,000.00", "950.00")], input_sha256=SHA, page_count=1)
+    assert result.status == "PARSED"
+    assert len(result.rows) == 2
+    assert result.rows[0].description == "SYNTH ONE CONTINUED NARRATION"
 
 
 def test_malformed_amount_raises_without_partial_rows() -> None:
