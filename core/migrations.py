@@ -178,6 +178,32 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
                 )""",
         ),
     ),
+    Migration(
+        version=4,
+        name="ocr_failure_records",
+        statements=(
+            f"""CREATE TABLE job_ocr_failures (
+                    failure_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                    payload_sha256 TEXT NOT NULL CHECK ({_hash_check("payload_sha256")}),
+                    page_number INTEGER CHECK (
+                        page_number IS NULL OR page_number BETWEEN 1 AND 1000
+                    ),
+                    reason_code TEXT NOT NULL CHECK (length(reason_code) BETWEEN 1 AND 128),
+                    engine_id TEXT CHECK (engine_id IS NULL OR length(engine_id) BETWEEN 1 AND 128),
+                    install_hint TEXT CHECK (
+                        install_hint IS NULL OR length(install_hint) BETWEEN 1 AND 1024
+                    ),
+                    availability TEXT CHECK (
+                        availability IS NULL OR availability IN (
+                            'INSTALLED', 'MODEL_MISSING', 'NOT_INSTALLED', 'UNSUPPORTED'
+                        )
+                    ),
+                    created_at TEXT NOT NULL
+                )""",
+            "CREATE INDEX job_ocr_failures_job_idx ON job_ocr_failures(job_id, created_at DESC)",
+        ),
+    ),
 )
 
 

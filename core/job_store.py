@@ -45,7 +45,7 @@ import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -68,6 +68,7 @@ from core.state_machine import (
 
 __all__ = [
     "ConfirmationPending",
+    "ConcurrentModification",
     "ACTORS",
     "DatabaseBehindAudit",
     "ExtractionNotFound",
@@ -77,6 +78,7 @@ __all__ = [
     "InputRecord",
     "InputView",
     "InvalidJobRequest",
+    "OcrFailureRecord",
     "JobNotFound",
     "JobReason",
     "JobStore",
@@ -131,6 +133,10 @@ class InputUnavailable(JobStoreError):
 
 class StaleBase(JobStoreError):
     """Another writer committed between phase 1 and phase 2. Retryable."""
+
+
+class ConcurrentModification(JobStoreError):
+    """The base the caller read changed before commit; the caller must re-read and retry."""
 
 
 class JobStoreCorruptError(JobStoreError):
@@ -314,6 +320,52 @@ class PayloadCommit:
             raise InvalidJobRequest("payload must be non-empty bytes")
         if hashlib.sha256(bytes(self.payload)).hexdigest() != self.payload_sha256:
             raise InvalidJobRequest("payload hash does not match payload bytes")
+
+
+@dataclass(frozen=True, slots=True)
+class OcrFailureRecord:
+    """A durable OCR failure: page/engine/reason plus the install hint and availability.
+
+    Deliberately excludes the failure detail, which can contain document text or a password.
+    """
+
+    job_id: str
+    payload_sha256: str
+    page_number: int | None
+    reason_code: str
+    engine_id: str | None
+    install_hint: str | None
+    availability: str | None
+    created_at: str
+
+    def __post_init__(self) -> None:
+        if _JOB_ID_RE.fullmatch(self.job_id) is None:
+            raise InvalidJobRequest("invalid job id")
+        if _HASH_RE.fullmatch(self.payload_sha256) is None:
+            raise InvalidJobRequest("invalid payload hash")
+        if self.page_number is not None and (
+            type(self.page_number) is not int or not 1 <= self.page_number <= 1000
+        ):
+            raise InvalidJobRequest("invalid OCR failure page number")
+        if not isinstance(self.reason_code, str) or not 1 <= len(self.reason_code) <= 128:
+            raise InvalidJobRequest("invalid OCR failure reason")
+        if self.engine_id is not None and (
+            not isinstance(self.engine_id, str) or not 1 <= len(self.engine_id) <= 128
+        ):
+            raise InvalidJobRequest("invalid OCR failure engine id")
+        if self.install_hint is not None and (
+            not isinstance(self.install_hint, str) or not 1 <= len(self.install_hint) <= 1024
+        ):
+            raise InvalidJobRequest("invalid OCR failure install hint")
+        if self.availability is not None and self.availability not in (
+            "INSTALLED",
+            "MODEL_MISSING",
+            "NOT_INSTALLED",
+            "UNSUPPORTED",
+        ):
+            raise InvalidJobRequest("invalid OCR failure availability")
+        if not isinstance(self.created_at, str) or not self.created_at:
+            raise InvalidJobRequest("invalid OCR failure timestamp")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1110,6 +1162,94 @@ class JobStore:
             return self.get_job(job_id)
         raise StaleBase("the store kept changing; retry")
 
+    def get_ocr_failure(self, job_id: str) -> OcrFailureRecord | None:
+        """Return the latest durable OCR failure for a job, or None if none was recorded."""
+        _check_job_id(job_id)
+        with self._read_txn():
+            row = self._conn.execute(
+                "SELECT job_id, payload_sha256, page_number, reason_code, engine_id,"
+                " install_hint, availability, created_at"
+                " FROM job_ocr_failures WHERE job_id = ?"
+                " ORDER BY created_at DESC, failure_id DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return OcrFailureRecord(
+            job_id=str(row[0]),
+            payload_sha256=str(row[1]),
+            page_number=None if row[2] is None else int(row[2]),
+            reason_code=str(row[3]),
+            engine_id=None if row[4] is None else str(row[4]),
+            install_hint=None if row[5] is None else str(row[5]),
+            availability=None if row[6] is None else str(row[6]),
+            created_at=str(row[7]),
+        )
+
+    def commit_ocr_result(
+        self,
+        job_id: str,
+        *,
+        key: str,
+        actor: str,
+        pages: tuple[PageCommit, ...] | list[PageCommit],
+        payload: PayloadCommit | None = None,
+        reason: JobReason | None = None,
+        expected_payload_sha256: str | None = None,
+        ocr_failure: OcrFailureRecord | None = None,
+    ) -> JobView:
+        """Commit an OCR page set, and on success its replacement payload, atomically.
+
+        T-010 success is EXTRACTED -> EXTRACTED: the job stays EXTRACTED while its page
+        rows and payload are replaced in one audited transaction. T-010 failure is
+        EXTRACTED -> FAILED, marks the failed page UNUSABLE, leaves non-OCR pages as the
+        last successful set, and deletes any prior payload. Retry with the same key is
+        idempotent; a changed result conflicts.
+        """
+        _check_job_id(job_id)
+        _check_key(key)
+        _check_actor(actor)
+        page_tuple = tuple(pages)
+        if not page_tuple or any(not isinstance(page, PageCommit) for page in page_tuple):
+            raise InvalidJobRequest("pages must be a non-empty sequence of PageCommit")
+        if payload is not None and not isinstance(payload, PayloadCommit):
+            raise InvalidJobRequest("payload must be a PayloadCommit")
+        if payload is not None and reason is not None:
+            raise InvalidJobRequest("an OCR success cannot carry a failure reason")
+        if payload is None:
+            if reason is None:
+                raise InvalidJobRequest("an OCR failure requires a reason")
+            if reason not in (JobReason.STAGE_ERROR, JobReason.WORKER_INTERRUPTED):
+                raise InvalidJobRequest("an OCR failure requires a worker/stage error reason")
+        view = self.get_input(job_id)
+        target = S.EXTRACTED if payload is not None else S.FAILED
+        for _ in range(MAX_ATTEMPTS):
+            intent = secrets.token_hex(32)
+            self._phase1(intent, job_id)
+            self._fault("after_phase1")
+            try:
+                n = self._phase2(
+                    intent,
+                    job_id,
+                    key,
+                    target,
+                    reason,
+                    actor,
+                    None,
+                    pages=page_tuple,
+                    payload=payload,
+                    expected_input=view,
+                    include_input_hash=False,
+                    expected_payload_sha256=expected_payload_sha256,
+                    ocr_failure=ocr_failure,
+                    ocr=True,
+                )
+            except StaleBase:
+                continue
+            self._confirm_after_commit(job_id, n)
+            return self.get_job(job_id)
+        raise StaleBase("the store kept changing; retry")
+
     # ------------------------------------------------------------------ the writer
 
     def _write(
@@ -1156,6 +1296,9 @@ class JobStore:
         payload: PayloadCommit | None = None,
         expected_input: InputView | None = None,
         include_input_hash: bool = True,
+        ocr: bool = False,
+        expected_payload_sha256: str | None = None,
+        ocr_failure: OcrFailureRecord | None = None,
     ) -> int:
         """Return the transition number now committed for this request (new or replayed).
 
@@ -1190,6 +1333,9 @@ class JobStore:
                         payload=payload,
                         expected_input=expected_input,
                         include_input_hash=include_input_hash,
+                        expected_payload_sha256=expected_payload_sha256,
+                        ocr_failure=ocr_failure,
+                        ocr=ocr,
                     )
                 except (JobStoreError, StateMachineError) as exc:
                     self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
@@ -1214,6 +1360,9 @@ class JobStore:
         payload: PayloadCommit | None = None,
         expected_input: InputView | None = None,
         include_input_hash: bool = True,
+        ocr: bool = False,
+        expected_payload_sha256: str | None = None,
+        ocr_failure: OcrFailureRecord | None = None,
     ) -> int:
         effective_target = S.CREATED if target is None else target
         idem = _idem(job_id, raw_key)
@@ -1230,9 +1379,9 @@ class JobStore:
                 expected_input.page_count,
             ):
                 raise InputUnavailable("the staged input no longer matches the recorded input")
-            self._validate_extraction_pages(pages, payload, current)
+            self._validate_extraction_pages(pages, payload, current, ocr=ocr)
         else:
-            self._validate_extraction_pages(pages, payload, None)
+            self._validate_extraction_pages(pages, payload, None, ocr=ocr)
 
         existing = self._conn.execute(
             "SELECT n, request, to_state, reason, pages_sha256, payload_sha256"
@@ -1251,15 +1400,49 @@ class JobStore:
             self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
             return int(existing[0])
 
-        if target is None:
+        if ocr and payload is not None:
+            # T-010 success: EXTRACTED -> EXTRACTED, an audited no-op state update that
+            # replaces the complete page set and payload atomically.
+            if target is not S.EXTRACTED or reason is not None:
+                raise InvalidJobRequest("an OCR success must target EXTRACTED without a reason")
+            before, count = self._load(job_id)
+            self._validate_job(job_id)
+            if before.state is not S.EXTRACTED:
+                raise IllegalTransition("OCR success requires an EXTRACTED job")
+            if expected_payload_sha256 is not None:
+                current_payload = self._current_payload(job_id)
+                current_hash = current_payload[0] if current_payload is not None else None
+                if current_hash != expected_payload_sha256:
+                    raise ConcurrentModification("the extraction changed since it was read")
+            if pages is None:
+                raise InvalidJobRequest("OCR success requires a page set")
+            current_pages = self._current_page_commits(job_id)
+            current_payload = self._current_payload(job_id)
+            if (
+                tuple(pages) == current_pages
+                and current_payload is not None
+                and current_payload[0] == payload.payload_sha256
+                and current_payload[1] == payload.payload
+            ):
+                raise IdempotencyConflict("OCR result already committed under another key")
+            record = replace(before, last_key=idem, reason=None, failed_from=None)
+            from_state = S.EXTRACTED.value
+            n = count + 1
+        elif target is None:
             if self._conn.execute("SELECT 1 FROM jobs WHERE job_id = ?", (job_id,)).fetchone():
                 raise IdempotencyConflict("job already exists")
             record = JobRecord(state=S.CREATED, last_key=idem)
-            from_state: str | None = None
+            from_state = None
             n = 1
         else:
             before, count = self._load(job_id)
             self._validate_job(job_id)  # never build on a history that does not hold together
+            if ocr and expected_payload_sha256 is not None:
+                current_payload = self._current_payload(job_id)
+                if current_payload is None or current_payload[0] != expected_payload_sha256:
+                    raise ConcurrentModification(
+                        "the extraction changed before the OCR failure was recorded"
+                    )
             record = transition(before, target, None if reason is None else reason.value, idem)
             self._check_reason_shape(before.state, target, reason)
             if input_record is not None and before.state is not S.CREATED:
@@ -1313,13 +1496,54 @@ class JobStore:
             pages_sha256,
             payload_sha256,
         )
+        if ocr_failure is not None:
+            if payload is not None:
+                raise InvalidJobRequest("an OCR failure record requires no payload")
+            current_payload = self._current_payload(job_id)
+            if current_payload is None or current_payload[0] != ocr_failure.payload_sha256:
+                raise ConcurrentModification(
+                    "the extraction changed before the OCR failure was recorded"
+                )
+            self._insert_ocr_failure(job_id, ocr_failure, now)
         if pages is not None:
+            if ocr:
+                self._conn.execute("DELETE FROM job_pages WHERE job_id = ?", (job_id,))
             self._insert_pages(job_id, pages)
             if payload is not None:
+                if ocr:
+                    self._conn.execute("DELETE FROM job_payloads WHERE job_id = ?", (job_id,))
                 self._insert_payload(job_id, payload, now)
+            elif ocr:
+                # A terminal OCR failure leaves no consumable extraction payload.
+                self._conn.execute("DELETE FROM job_payloads WHERE job_id = ?", (job_id,))
         self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))
         self._fault("before_commit")
         return n
+
+    def _current_page_commits(self, job_id: str) -> tuple[PageCommit, ...]:
+        rows = self._conn.execute(
+            "SELECT page, decision, reason_code, page_width, page_height, rotation"
+            " FROM job_pages WHERE job_id = ? ORDER BY page",
+            (job_id,),
+        ).fetchall()
+        return tuple(
+            PageCommit(
+                int(row[0]),
+                str(row[1]),
+                str(row[2]),
+                float(row[3]),
+                float(row[4]),
+                int(row[5]),
+            )
+            for row in rows
+        )
+
+    def _current_payload(self, job_id: str) -> tuple[str, bytes] | None:
+        row = self._conn.execute(
+            "SELECT payload_sha256, payload FROM job_payloads WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        return None if row is None else (str(row[0]), bytes(row[1]))
 
     @staticmethod
     def _pages_sha256(pages: tuple[PageCommit, ...] | None) -> str | None:
@@ -1343,6 +1567,8 @@ class JobStore:
         pages: tuple[PageCommit, ...] | None,
         payload: PayloadCommit | None,
         input_view: InputView | None,
+        *,
+        ocr: bool = False,
     ) -> None:
         if pages is None:
             if payload is not None:
@@ -1355,6 +1581,11 @@ class JobStore:
         if [page.page for page in pages] != list(range(1, input_view.page_count + 1)):
             raise InvalidJobRequest("page numbers must be 1..input page count without gaps")
         if payload is None:
+            if ocr:
+                # T-010 failure may leave other pages intact; the failed page is UNUSABLE.
+                if not any(page.decision == "UNUSABLE" for page in pages):
+                    raise InvalidJobRequest("an OCR failure must mark the failed page UNUSABLE")
+                return
             if any(page.decision != "UNUSABLE" for page in pages):
                 raise InvalidJobRequest("a failed extraction may only contain UNUSABLE pages")
             return
@@ -1551,6 +1782,24 @@ class JobStore:
                 payload.page_count,
                 payload.payload_sha256,
                 payload.payload,
+                now,
+            ),
+        )
+
+    def _insert_ocr_failure(self, job_id: str, record: OcrFailureRecord, now: str) -> None:
+        self._conn.execute(
+            "INSERT INTO job_ocr_failures"
+            " (job_id, payload_sha256, page_number, reason_code, engine_id,"
+            "  install_hint, availability, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                job_id,
+                record.payload_sha256,
+                record.page_number,
+                record.reason_code,
+                record.engine_id,
+                record.install_hint,
+                record.availability,
                 now,
             ),
         )
@@ -1768,6 +2017,12 @@ class JobStore:
                 else:
                     if r.from_state != record.state.value:
                         raise JobStoreCorruptError("a transition does not follow the previous one")
+                    if to is record.state and reason is None:
+                        # T-010 audited OCR no-op: EXTRACTED -> EXTRACTED with new key.
+                        record = replace(record, last_key=r.idem)
+                        if r.request != _request(job_id, to, reason, r.actor):
+                            raise JobStoreCorruptError("a transition's request hash does not match")
+                        continue
                     before = record
                     record = transition(
                         before, to, None if reason is None else reason.value, r.idem
