@@ -71,6 +71,8 @@ def _page_a(
     *,
     include_header_bank: bool = True,
     post_closing: list[dict[str, str]] | None = None,
+    pre_header: list[str] | None = None,
+    page_width: int = 595,
 ) -> PageExtraction:
     def word(
         text: str,
@@ -83,6 +85,9 @@ def _page_a(
         return _word(text, x, y, size=size, bold=bold, align=align, page=page_number)
 
     words = []
+    if pre_header:
+        for index, text in enumerate(pre_header):
+            words.append(word(text, 40, 20 + index * 14))
     if include_header_bank:
         words.append(word("Northwind Example Bank (fictional)", 40, 40))
     words += [
@@ -100,8 +105,12 @@ def _page_a(
         y += 14 + int(row.get("gap_before", 0))
         if row.get("date"):
             words.append(word(row["date"], 43, y - 4))
-        words.append(word(row["description"], 103, y - 4))
-        words.append(word(row["reference"], 258, y - 4))
+        description_text = row.get("description", "")
+        if description_text:
+            words.append(word(description_text, 103, y - 4))
+        reference_text = row.get("reference", "")
+        if reference_text:
+            words.append(word(reference_text, 258, y - 4))
         if row.get("debit"):
             words.append(word(row["debit"], 392, y - 4, align="r"))
         if row.get("credit"):
@@ -124,8 +133,12 @@ def _page_a(
         y += 14
         if entry.get("date"):
             words.append(word(entry["date"], 43, y - 4))
-        words.append(word(entry["description"], 103, y - 4))
-        words.append(word(entry["reference"], 258, y - 4))
+        description_text = entry.get("description", "")
+        if description_text:
+            words.append(word(description_text, 103, y - 4))
+        reference_text = entry.get("reference", "")
+        if reference_text:
+            words.append(word(reference_text, 258, y - 4))
         if entry.get("debit"):
             words.append(word(entry["debit"], 392, y - 4, align="r"))
         if entry.get("credit"):
@@ -134,7 +147,7 @@ def _page_a(
             words.append(word(entry["balance"], 552, y - 4, align="r"))
     return PageExtraction(
         page_number=page_number,
-        page_width=595,
+        page_width=page_width,
         page_height=842,
         rotation=0,
         words=tuple(words),

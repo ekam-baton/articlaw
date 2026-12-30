@@ -360,6 +360,26 @@ def _line_amount_for_label(line: _Line, template: LayoutTemplate) -> tuple[str, 
     return "", None
 
 
+def _reference_continuation_value(text: str, prefix: str) -> str:
+    match = re.match(
+        rf"^{re.escape(prefix)}[\s:.\-]+(.*)$",
+        text.strip(),
+        flags=re.IGNORECASE,
+    )
+    return match.group(1).strip() if match else ""
+
+
+def _reference_value_has_amount(value: str) -> bool:
+    for token in value.split():
+        try:
+            _parse_amount(token, "reference")
+        except BankParseError:
+            continue
+        if "." in token or "," in token or token.startswith(("+", "-")):
+            return True
+    return False
+
+
 def _is_reference_continuation(text: str, prefix: str) -> bool:
     """True only for a delimited ``Ref`` token, not a word such as ``Refund``."""
 
@@ -367,7 +387,9 @@ def _is_reference_continuation(text: str, prefix: str) -> bool:
     if not stripped.upper().startswith(prefix.upper()):
         return False
     remainder = stripped[len(prefix) :]
-    return bool(remainder) and remainder[0] in " \t:.-"
+    if not remainder or remainder[0] not in " \t:.-":
+        return False
+    return bool(_reference_continuation_value(text, prefix))
 
 
 def _line_words_outside_columns(line: _Line, template: LayoutTemplate) -> bool:
@@ -432,10 +454,26 @@ _HEADER_TEXT_MARKERS = (
 )
 
 
+def _is_period_header(line: _Line, template: LayoutTemplate) -> bool:
+    text = line.text.lower()
+    if len(re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", text)) < 2:
+        return False
+    return any(separator in text for separator in ("-", "–", "—", "to", ","))
+
+
+def _is_account_header(line: _Line, template: LayoutTemplate) -> bool:
+    text = line.text.strip().lower()
+    return (
+        text.startswith("a/c") or text.startswith("account no") or text.startswith("account number")
+    )
+
+
 def _is_header_text(line: _Line, template: LayoutTemplate) -> bool:
     """True for bank/title/account lines that are not a continuation row."""
 
     text = line.text.lower()
+    if _is_period_header(line, template) or _is_account_header(line, template):
+        return True
     if any(marker in text for marker in _HEADER_TEXT_MARKERS):
         return True
     return any(bank.lower() in text for bank in template.bank_names)
@@ -452,6 +490,29 @@ def _line_has_numeric_amount(line: _Line, template: LayoutTemplate) -> bool:
     return False
 
 
+def _line_has_outside_date_or_amount(line: _Line, template: LayoutTemplate) -> bool:
+    for word in line.words:
+        x0, _y0, x1, _y1 = word.bbox.to_float()
+        centre = (x0 + x1) / 2
+        if any(column.contains(centre) for column in template.columns):
+            continue
+        text = word.text.strip()
+        if not text:
+            continue
+        try:
+            _date(text, template)
+            return True
+        except BankParseError:
+            pass
+        try:
+            _parse_amount(text, "amount")
+        except BankParseError:
+            continue
+        if "." in text or "," in text or text.startswith(("+", "-", "₹")):
+            return True
+    return False
+
+
 def _has_later_transaction(lines: Sequence[_Line], index: int, template: LayoutTemplate) -> bool:
     for later in lines[index + 1 :]:
         if _has_date(later, template) and _looks_like_transaction(later, template):
@@ -463,6 +524,10 @@ def _is_split_continuation(line: _Line, template: LayoutTemplate) -> bool:
     if _has_date(line, template) or _is_note_line(line, template):
         return False
     return _line_has_transaction_evidence(line, template)
+
+
+def _row_identity(row: BankRow) -> tuple[object, ...]:
+    return (row.date, row.description, row.reference)
 
 
 def _row_key(row: BankRow) -> tuple[object, ...]:
@@ -481,6 +546,13 @@ def _contains_any_label(text: str, labels: Sequence[str]) -> bool:
     return any(label.lower() in lowered for label in labels)
 
 
+def _is_transaction_like_for_totals(line: _Line, template: LayoutTemplate) -> bool:
+    # Transaction rows carry a date; footer total lines do not. This keeps the
+    # actual Total debits/Total credits lines while excluding a row whose
+    # narration happens to contain the words "Total debits".
+    return _has_date(line, template)
+
+
 def _find_printed_totals(
     pages: Sequence[PageExtraction], template: LayoutTemplate
 ) -> tuple[Decimal | None, Decimal | None]:
@@ -488,6 +560,8 @@ def _find_printed_totals(
     total_credits: Decimal | None = None
     for page in pages:
         for line in _build_lines(page):
+            if _is_transaction_like_for_totals(line, template):
+                continue
             label_text = " ".join(
                 _line_value(line, template, role)[0]
                 for role in ("description", "reference", "credit", "debit")
@@ -519,6 +593,8 @@ def _parse_pages(
             seen_rows += 1
             current = None
 
+    previous_balance = None
+
     for page in pages:
         # A row never spans pages; flush any open row before the next page's header.
         if current is not None:
@@ -541,6 +617,39 @@ def _parse_pages(
             )
             if first_row is not None and _is_split_continuation(first_row, template):
                 raise BankParseError("page starts with a continuation; the row spans a page break")
+            if previous_balance is not None:
+                page_lines = _build_lines(page)
+                first_data_index = next(
+                    (
+                        index
+                        for index, line in enumerate(page_lines)
+                        if not (
+                            _is_header(line, template)
+                            or _is_summary_line(line, template)
+                            or _is_header_text(line, template)
+                        )
+                    ),
+                    None,
+                )
+                if first_data_index is not None:
+                    for line in page_lines[:first_data_index]:
+                        if not _is_summary_line(line, template):
+                            continue
+                        description_text, _ = _line_value(line, template, "description")
+                        if _contains_any_label(
+                            description_text,
+                            template.total_debit_labels + template.total_credit_labels,
+                        ):
+                            continue
+                        balance_text, _ = _line_amount_for_label(line, template)
+                        if not balance_text:
+                            continue
+                        carry_balance = _parse_amount(balance_text, "balance")
+                        if carry_balance != previous_balance:
+                            raise BankParseError(
+                                f"page {page.page_number} carry-forward balance {carry_balance} "
+                                f"differs from the previous closing {previous_balance}"
+                            )
         for line in _build_lines(page):
             date_text, date_source = _line_value(line, template, "date")
             # Fail closed: never skip or merge a line that looks like a transaction.
@@ -550,7 +659,11 @@ def _parse_pages(
                 )
             if (
                 not _is_note_line(line, template)
-                and _line_has_transaction_evidence(line, template)
+                and not _is_header_text(line, template)
+                and (
+                    _line_has_transaction_evidence(line, template)
+                    or _line_has_outside_date_or_amount(line, template)
+                )
                 and _line_words_outside_columns(line, template)
             ):
                 raise BankParseError("text outside the template columns")
@@ -564,6 +677,19 @@ def _parse_pages(
                     # note/footer without any digits in the date column (for example
                     # "Continued on next") is not a date row.
                     if current is None:
+                        if (
+                            not _is_header(line, template)
+                            and not _is_summary_line(line, template)
+                            and not _is_note_line(line, template)
+                            and not _is_header_text(line, template)
+                            and (
+                                _line_has_numeric_amount(line, template)
+                                or _line_value(line, template, "reference")[0].strip()
+                            )
+                        ):
+                            raise BankParseError(
+                                f"page {page.page_number} has a row with an unreadable date"
+                            ) from exc
                         continue
                     if not any(character.isdigit() for character in date_text):
                         has_amount_or_reference = (
@@ -633,8 +759,13 @@ def _parse_pages(
                 continue
             if abs(line.y0 - current.last_y) > 40.0:
                 # Footer/end-of-statement/notes outside the row's vertical band.
-                if _line_has_transaction_evidence(line, template) and not _is_note_line(
-                    line, template
+                if (
+                    not _is_note_line(line, template)
+                    and not _is_header_text(line, template)
+                    and (
+                        _line_has_transaction_evidence(line, template)
+                        or _line_has_outside_date_or_amount(line, template)
+                    )
                 ):
                     raise BankParseError(
                         "transaction evidence beyond the 40pt row gap; refusing to skip it"
@@ -646,16 +777,16 @@ def _parse_pages(
                 ref_text, ref_source = _line_value(line, template, "description")
                 prefix = template.reference_line_prefix
                 if ref_source is not None and _is_reference_continuation(ref_text, prefix):
-                    value = ref_text.strip()[len(prefix) :].strip()
+                    value = _reference_continuation_value(ref_text, prefix)
+                    if _reference_value_has_amount(value):
+                        raise BankParseError("reference continuation line carries an amount")
                     debit_text, _ = _line_value(line, template, "debit")
                     credit_text, _ = _line_value(line, template, "credit")
                     balance_text, _ = _line_value(line, template, "balance")
                     if debit_text or credit_text or balance_text:
                         raise BankParseError("reference continuation line carries an amount")
-                    if not value or any(character.isspace() for character in value):
-                        raise BankParseError(
-                            "reference continuation line is not a single reference value"
-                        )
+                    if not value:
+                        raise BankParseError("reference continuation line is not a reference value")
                     current.set_reference(value, ref_source)
                     current.last_y = line.y0
                     continue
@@ -681,6 +812,8 @@ def _parse_pages(
 
             # Otherwise this is a header/footer/notes line; ignore it.
 
+        previous_balance = rows[-1].balance if rows else None
+
     flush()
 
     # Opening/closing labels are matched in the description column and require the
@@ -704,14 +837,21 @@ def _parse_pages(
     if seen_rows != len(rows):
         raise BankParseError("internal row-count mismatch")
 
-    seen_row_keys: set[tuple[object, ...]] = set()
+    seen_rows_by_identity: dict[tuple[object, ...], BankRow] = {}
     for row in rows:
-        key = _row_key(row)
-        if key in seen_row_keys:
+        identity = _row_identity(row)
+        previous = seen_rows_by_identity.get(identity)
+        if previous is not None:
+            if _row_key(previous) == _row_key(row):
+                raise BankParseError(
+                    f"duplicate transaction row {row.n} (possible wrong-page OCR result)"
+                )
             raise BankParseError(
-                f"duplicate transaction row {row.n} (possible wrong-page OCR result)"
+                "duplicate transaction identity at rows "
+                f"{previous.n}/{row.n} with different amounts "
+                "(possible wrong-page OCR result)"
             )
-        seen_row_keys.add(key)
+        seen_rows_by_identity[identity] = row
 
     for previous, current_row in zip(rows[:-1], rows[1:], strict=True):
         if current_row.date < previous.date:

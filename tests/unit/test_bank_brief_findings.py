@@ -541,3 +541,238 @@ def test_parse_pdf_wraps_non_ocr_engine_error(monkeypatch, tmp_path: Path) -> No
 
     with pytest.raises(BankParseError, match="OCR failed"):
         parse_pdf(pdf, ocr_engine=_BoomOcrEngine(page_one))
+
+
+def test_modified_wrong_page_ocr_conflicting_identity_raises() -> None:
+    page_one = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            }
+        ],
+        "1,000.00",
+        "900.00",
+        page_number=1,
+    )
+    page_two = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "credit": "50.00",
+                "balance": "950.00",
+            }
+        ],
+        "900.00",
+        "950.00",
+        page_number=2,
+    )
+
+    with pytest.raises(BankParseError, match="duplicate|identity"):
+        parse_pages([page_one, page_two], input_sha256=SHA, page_count=2)
+
+
+def test_outside_date_line_without_in_column_evidence_raises() -> None:
+    page = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            },
+            {
+                "date": "",
+                "description": "",
+                "reference": "",
+                "outside": "02/01/2026",
+            },
+            {
+                "date": "03/01/2026",
+                "description": "SYNTH THREE",
+                "reference": "SYN000003",
+                "credit": "50.00",
+                "balance": "950.00",
+            },
+        ],
+        "1,000.00",
+        "950.00",
+        page_width=700,
+    )
+
+    with pytest.raises(BankParseError, match="outside"):
+        parse_pages([page], input_sha256=SHA, page_count=1)
+
+
+@pytest.mark.parametrize("narration", ["Total debits memo", "TOTAL CREDITS RECEIVED"])
+def test_printed_totals_scan_ignores_transaction_narration(narration: str) -> None:
+    page = _page_b(
+        [
+            {
+                "date": "01-Sep-2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            },
+            {
+                "date": "02-Sep-2026",
+                "description": narration,
+                "reference": "SYN000002",
+                "credit": "50.00",
+                "balance": "950.00",
+            },
+        ],
+        "1,000.00",
+        "950.00",
+    )
+
+    result = parse_pages([page], input_sha256=SHA, page_count=1)
+
+    assert result.status == "PARSED"
+    assert len(result.rows) == 2
+
+
+@pytest.mark.parametrize(
+    ("continuation", "expected"),
+    [
+        ("Ref-ABC123", "ABC123"),
+        ("Ref.done", "done"),
+        ("Ref ABC 123", "ABC 123"),
+        ("Ref ABC123 salary", "ABC123 salary"),
+    ],
+)
+def test_reference_continuation_delimiters_and_multi_word(continuation: str, expected: str) -> None:
+    page = _page_b(
+        [
+            {
+                "date": "01-Sep-2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+                "continuation": continuation,
+            }
+        ],
+        "1,000.00",
+        "900.00",
+    )
+
+    result = parse_pages([page], input_sha256=SHA, page_count=1)
+
+    assert result.status == "PARSED"
+    assert result.rows[0].reference == expected
+
+
+def test_first_row_malformed_date_with_reference_raises() -> None:
+    page = _page_a(
+        [
+            {
+                "date": "x",
+                "description": "DAMAGED FIRST",
+                "reference": "SYN000002",
+            },
+            {
+                "date": "02/01/2026",
+                "description": "SYNTH TWO",
+                "reference": "SYN000003",
+                "credit": "50.00",
+                "balance": "1,050.00",
+            },
+        ],
+        "1,000.00",
+        "1,050.00",
+    )
+
+    with pytest.raises(BankParseError, match="unreadable date"):
+        parse_pages([page], input_sha256=SHA, page_count=1)
+
+
+def test_page_two_carry_forward_balance_mismatch_raises() -> None:
+    page_one = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            }
+        ],
+        "1,000.00",
+        "900.00",
+        page_number=1,
+    )
+    page_two = _page_a(
+        [
+            {
+                "date": "",
+                "description": "Carried forward",
+                "reference": "",
+                "balance": "940.00",
+            },
+            {
+                "date": "02/01/2026",
+                "description": "SYNTH TWO",
+                "reference": "SYN000002",
+                "credit": "50.00",
+                "balance": "950.00",
+            },
+        ],
+        "900.00",
+        "950.00",
+        page_number=2,
+    )
+
+    with pytest.raises(BankParseError, match="carry-forward|differs"):
+        parse_pages([page_one, page_two], input_sha256=SHA, page_count=2)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "A/c SYN-ACC-7001-FAKE",
+        "01/01/2026 - 31/01/2026",
+    ],
+)
+def test_page_two_account_and_period_headers_parse(header: str) -> None:
+    page_one = _page_a(
+        [
+            {
+                "date": "01/01/2026",
+                "description": "SYNTH ONE",
+                "reference": "SYN000001",
+                "debit": "100.00",
+                "balance": "900.00",
+            }
+        ],
+        "1,000.00",
+        "900.00",
+        page_number=1,
+    )
+    page_two = _page_a(
+        [
+            {
+                "date": "02/01/2026",
+                "description": "SYNTH TWO",
+                "reference": "SYN000002",
+                "credit": "50.00",
+                "balance": "950.00",
+            }
+        ],
+        "900.00",
+        "950.00",
+        page_number=2,
+        pre_header=[header],
+    )
+
+    result = parse_pages([page_one, page_two], input_sha256=SHA, page_count=2)
+
+    assert result.status == "PARSED"
+    assert len(result.rows) == 2
