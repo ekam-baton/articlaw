@@ -332,8 +332,7 @@ def test_missing_page_is_detected() -> None:
     findings = verify_parse_result(result).findings
     assert any(
         finding.rule_id == _RULE_MISSING_PAGES
-        and finding.severity == "BLOCKER"
-        and finding.overridable is False
+        and finding.severity == "WARNING"
         and finding.page == 2
         for finding in findings
     )
@@ -461,3 +460,24 @@ def test_identity_property(opening: str, debit: str, credit: str) -> None:
         for finding in findings
         if finding.rule_id in {_RULE_STATEMENT_IDENTITY, _RULE_RUNNING_BALANCE}
     ]
+
+
+def test_repeated_charges_that_chain_do_not_block_export() -> None:
+    day = date(2026, 4, 1)
+    first = _row(1, day, "SYNTH CHARGE", "R1", debit=Decimal("9.00"), balance=Decimal("991.00"))
+    second = _row(2, day, "SYNTH CHARGE", "R1", debit=Decimal("9.00"), balance=Decimal("982.00"))
+    result = verify_parse_result(_result((first, second), closing=Decimal("982.00")))
+
+    assert result.ok
+    assert [(f.rule_id, f.severity, f.row_n) for f in result.findings] == [
+        (_RULE_DUPLICATE_ROWS, "WARNING", 2)
+    ]
+
+
+def test_page_without_rows_is_a_warning_not_a_dead_end() -> None:
+    row = _row(1, date(2026, 4, 1), "SYNTH", "R1", debit=ONE_HUNDRED, balance=NINETY_NINE)
+    result = verify_parse_result(_result((row,), closing=NINETY_NINE, page_count=2))
+
+    assert result.ok
+    (finding,) = result.findings
+    assert (finding.severity, finding.overridable, finding.page) == ("WARNING", True, 2)
