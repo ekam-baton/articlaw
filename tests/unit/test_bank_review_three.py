@@ -84,3 +84,11 @@ def _with_orphan(description: str) -> PageExtraction:
 def test_damaged_line_with_lookalike_words_is_refused(description: str) -> None:
     with pytest.raises(BankParseError):
         _parse(_with_orphan(description))
+
+
+def test_the_same_charge_repeated_under_one_reference_is_accepted() -> None:
+    rows = [_row("SYNTH CHARGE", "9.00", "991.00"), _row("SYNTH CHARGE", "9.00", "982.00")]
+
+    result = _parse(_page_a(rows, "1,000.00", "982.00"))
+
+    assert [str(row.balance) for row in result.rows] == ["991.00", "982.00"]
