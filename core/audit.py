@@ -207,6 +207,11 @@ def _reason(value: object) -> str:
     return value
 
 
+def check_override_reason(value: object) -> str:
+    """Raise ``AuditSchemaError`` unless ``value`` is acceptable as an ``override_reason``."""
+    return _reason(value)
+
+
 def _validated_event(event: Mapping[str, object], allowed: frozenset[str]) -> dict[str, Any]:
     """Validate caller-controlled fields and return them with every optional field present."""
     if not isinstance(event, Mapping):
