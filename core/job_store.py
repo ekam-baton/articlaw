@@ -1082,18 +1082,45 @@ class JobStore:
         )
 
     def retry_job(self, job_id: str, *, key: str, actor: str) -> JobView:
-        """Leave FAILED for the state that failed (T-003 rules and retry budget apply)."""
+        """Leave FAILED for a retryable state, returning to INGESTED when an EXTRACTED
+        failure has no committed artifacts (T-003 rules and retry budget apply).
+
+        A FAILED job whose ``failed_from`` is EXTRACTED but which has no committed
+        extraction payload must go back to INGESTED, not to EXTRACTED. Re-entering
+        EXTRACTED without a payload would present the pipeline with an extraction
+        stage that claims to be done while carrying no pages or payload (for
+        example an OCR failure after the EXTRACT marker was committed). The
+        payload/page check is what distinguishes a genuine EXTRACTED result from
+        a stage marker that failed before its result was committed.
+        """
         _check_job_id(job_id)
         record, _ = self._trusted_state(job_id)
         if record.state is not S.FAILED or record.failed_from is None:
             raise IllegalTransition("not a legal transition")
+        target = retry_target(record.failed_from)
+        if target is S.EXTRACTED and not self._has_extraction_artifacts(job_id):
+            # No committed payload/pages: the extraction did not succeed. Re-run
+            # from INGESTED so the pipeline re-attempts extraction instead of
+            # resuming a stage with no result.
+            target = S.INGESTED
         return self._write(
             job_id,
             _check_key(key),
-            retry_target(record.failed_from),
+            target,
             JobReason.RETRY_REQUESTED,
             _check_actor(actor),
         )
+
+    def _has_extraction_artifacts(self, job_id: str) -> bool:
+        """True only when a committed payload and at least one page exist."""
+        with self._read_txn():
+            payload = self._conn.execute(
+                "SELECT 1 FROM job_payloads WHERE job_id = ? LIMIT 1", (job_id,)
+            ).fetchone()
+            pages = self._conn.execute(
+                "SELECT 1 FROM job_pages WHERE job_id = ? LIMIT 1", (job_id,)
+            ).fetchone()
+        return payload is not None and pages is not None
 
     def cancel_job(self, job_id: str, *, key: str, reason: JobReason, actor: str) -> JobView:
         """Cancel a job (T-003 legality). Allowed pairs: owner/cancelled_by_owner and
@@ -1534,14 +1561,15 @@ class JobStore:
                 )
             self._insert_ocr_failure(job_id, ocr_failure)
         if pages is not None:
-            if ocr:
+            clear_artifacts = ocr or from_state == S.INGESTED.value
+            if clear_artifacts:
                 self._conn.execute("DELETE FROM job_pages WHERE job_id = ?", (job_id,))
             self._insert_pages(job_id, pages)
             if payload is not None:
-                if ocr:
+                if clear_artifacts:
                     self._conn.execute("DELETE FROM job_payloads WHERE job_id = ?", (job_id,))
                 self._insert_payload(job_id, payload, now)
-            elif ocr:
+            elif clear_artifacts:
                 # A terminal OCR failure leaves no consumable extraction payload.
                 self._conn.execute("DELETE FROM job_payloads WHERE job_id = ?", (job_id,))
         self._conn.execute("DELETE FROM pending_ops WHERE intent = ?", (intent,))

@@ -206,7 +206,15 @@ def transition(
     if record.state is S.FAILED and target is not S.CANCELLED:
         # Retry: only back to the state that failed, and only within the budget.
         assert record.failed_from is not None  # guaranteed by JobRecord invariants  # noqa: S101
-        if target is not retry_target(record.failed_from):
+        allowed = retry_target(record.failed_from)
+        # Recovery path: a FAILED job that failed at EXTRACTED but has no
+        # committed extraction payload must be able to re-run extraction from
+        # INGESTED. The job store only requests this target after verifying
+        # that no payload/pages exist; allowing it here keeps the static
+        # transition table intact while repairing that state.
+        if record.failed_from is S.EXTRACTED and target is S.INGESTED:
+            allowed = S.INGESTED
+        if target is not allowed:
             raise IllegalTransition("not a legal transition")
         if record.retries >= MAX_RETRIES:
             raise RetryLimitExceeded("retry limit reached")
