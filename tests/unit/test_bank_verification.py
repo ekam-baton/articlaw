@@ -332,7 +332,8 @@ def test_missing_page_is_detected() -> None:
     findings = verify_parse_result(result).findings
     assert any(
         finding.rule_id == _RULE_MISSING_PAGES
-        and finding.severity == "WARNING"
+        and finding.severity == "BLOCKER"
+        and finding.overridable
         and finding.page == 2
         for finding in findings
     )
@@ -474,10 +475,28 @@ def test_repeated_charges_that_chain_do_not_block_export() -> None:
     ]
 
 
-def test_page_without_rows_is_a_warning_not_a_dead_end() -> None:
+def test_page_without_rows_needs_an_override_not_a_dead_end() -> None:
     row = _row(1, date(2026, 4, 1), "SYNTH", "R1", debit=ONE_HUNDRED, balance=NINETY_NINE)
     result = verify_parse_result(_result((row,), closing=NINETY_NINE, page_count=2))
 
-    assert result.ok
     (finding,) = result.findings
-    assert (finding.severity, finding.overridable, finding.page) == ("WARNING", True, 2)
+    assert (finding.severity, finding.overridable, finding.page) == ("BLOCKER", True, 2)
+
+
+def test_parsed_repeated_charge_reaches_verification_as_a_warning() -> None:
+    row = {
+        "date": "01/01/2026",
+        "description": "SYNTH CHARGE",
+        "reference": "SYN000001",
+        "debit": "9.00",
+    }
+    page = _page_a(
+        [{**row, "balance": "991.00"}, {**row, "balance": "982.00"}], "1,000.00", "982.00"
+    )
+
+    result = verify_parse_result(parse_pages([page], input_sha256=SHA, page_count=1))
+
+    assert result.ok
+    assert [(f.severity, f.message, f.row_n) for f in result.findings] == [
+        ("WARNING", "same charge posted again under the same details", 2)
+    ]

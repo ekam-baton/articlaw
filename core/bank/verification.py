@@ -171,14 +171,15 @@ def _duplicate_findings(rows: Sequence[BankRow]) -> tuple[Finding, ...]:
                 rule_version=_RULE_VERSION,
                 severity="WARNING",
                 overridable=True,
-                message="duplicate transaction identity with different amounts",
+                message=(
+                    "same charge posted again under the same details"
+                    if (previous.debit, previous.credit) == (row.debit, row.credit)
+                    else "duplicate transaction identity with different amounts"
+                ),
                 row_n=row.n,
                 page=row.page,
                 source=row.sources.balance,
-                details=(
-                    f"row {previous.n} and row {row.n} share date/description/reference "
-                    "but have different amounts",
-                ),
+                details=(f"row {previous.n} and row {row.n} share date/description/reference",),
             )
         )
     return tuple(findings)
@@ -350,9 +351,9 @@ def _missing_pages_findings(result: ParseResult) -> tuple[Finding, ...]:
             Finding(
                 rule_id=_RULE_MISSING_PAGES,
                 rule_version=_RULE_VERSION,
-                # A summary or cover page is normal. A lost page of rows breaks
-                # the balance chain, and unextracted pages are refused earlier.
-                severity="WARNING",
+                # A cover or summary page is normal, but nothing here proves this is one:
+                # the reviewer must check the page and type a reason.
+                severity="BLOCKER",
                 overridable=True,
                 message=f"statement declares page {page} but no row carries it",
                 page=page,

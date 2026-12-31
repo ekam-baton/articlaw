@@ -642,7 +642,10 @@ def _check_duplicate_row(row: BankRow, seen_by_identity: dict[tuple[object, ...]
     is_reversal = (
         previous.debit is not None and row.credit is not None and previous.debit == row.credit
     ) or (previous.credit is not None and row.debit is not None and previous.credit == row.debit)
-    if is_reversal:
+    # The same charge posted again (same side and amount, a new balance) is normal; the
+    # balance chain proves the arithmetic and T-013 warns the reviewer about it.
+    repeated = previous.debit == row.debit and previous.credit == row.credit
+    if is_reversal or repeated:
         seen_by_identity[identity] = row
         return
     raise BankParseError("duplicate transaction identity with different amounts")
