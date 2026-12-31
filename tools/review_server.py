@@ -150,6 +150,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, "Not found")
             return
         server = self.server
+        port = server.server_port
+        origin = self.headers.get("Origin")
+        if origin not in (None, f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+            self._send(403, "Forbidden")
+            return
         try:
             length = int(self.headers.get("Content-Length", ""))
             if not 0 < length <= _MAX_BODY:
@@ -179,7 +184,7 @@ class _Handler(BaseHTTPRequestHandler):
             if server.store.get_job(server.job_id).state is JobState.NEEDS_REVIEW:
                 self._page(refused.problems, status=422)
             else:
-                self._send(409, escape(str(refused)))
+                self._send(409, f"{escape(str(refused))}. Go back and submit again.")
             return
         server.done = True
         self._send(200, f"<h2>Exported</h2><p>{escape(str(server.output))}</p>")

@@ -127,21 +127,32 @@ def export_approved(store: JobStore, job_id: str, output: Path) -> Path:
     if output.exists() or manifest.exists():
         raise ReviewRefused("the output file already exists; choose another name")
     data = write_statement(packet.result.rows, output)
-    file_sha = hashlib.sha256(data).hexdigest()
-    body = {
-        "job_id": job_id,
-        "input_sha256": packet.result.input_sha256,
-        "review_sha256": packet.sha256,
-        "xlsx_sha256": file_sha,
-        "layout": packet.result.layout_id,
-        "rows": len(packet.result.rows),
-        "finding_rule_versions": sorted({f.rule_version for f in packet.findings}),
-    }
-    write_new_file(manifest, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
-    store.record_review_event(
-        job_id,
-        action="export.written",
-        object_hashes={"review_sha256": packet.sha256, "xlsx_sha256": file_sha},
-    )
-    store.advance_stage(job_id, Stage.EXPORT, key=f"export-{file_sha[:32]}", actor="owner")
+    created = [output]  # only files this call made are ever removed
+    try:
+        file_sha = hashlib.sha256(data).hexdigest()
+        body = {
+            "job_id": job_id,
+            "input_sha256": packet.result.input_sha256,
+            "review_sha256": packet.sha256,
+            "xlsx_sha256": file_sha,
+            "layout": packet.result.layout_id,
+            "rows": len(packet.result.rows),
+            "finding_rule_versions": sorted({f.rule_version for f in packet.findings}),
+        }
+        write_new_file(manifest, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+        created.append(manifest)
+        store.record_review_event(
+            job_id,
+            action="export.written",
+            object_hashes={"review_sha256": packet.sha256, "xlsx_sha256": file_sha},
+        )
+        store.advance_stage(job_id, Stage.EXPORT, key=f"export-{file_sha[:32]}", actor="owner")
+    except BaseException as exc:
+        # An error while confirming can follow a committed transition: keep those files.
+        if store.get_job(job_id).state is not JobState.EXPORTED:
+            for path in created:
+                path.unlink(missing_ok=True)
+        if not isinstance(exc, Exception):
+            raise
+        raise ReviewRefused("the export failed and nothing was exported; try again") from None
     return manifest

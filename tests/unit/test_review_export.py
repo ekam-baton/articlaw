@@ -206,12 +206,15 @@ def test_only_the_review_gate_calls_approve_job() -> None:
 
 
 def _request(
-    url: str, data: dict[str, object] | None = None, host: str | None = None
+    url: str,
+    data: dict[str, object] | None = None,
+    host: str | None = None,
+    origin: str | None = None,
 ) -> tuple[int, str]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     body = None if data is None else urllib.parse.urlencode(data, doseq=True).encode()
     request = urllib.request.Request(  # noqa: S310 (localhost)
-        url, data=body, headers={"Host": host} if host else {}
+        url, data=body, headers={k: v for k, v in (("Host", host), ("Origin", origin)) if v}
     )
     try:
         with opener.open(request, timeout=30) as response:
@@ -249,7 +252,9 @@ def test_page_is_local_token_protected_and_exports(tmp_path: Path, fixtures: Pat
     sha = re.search(r'name="sha" value="(\w+)"', page).group(1)  # type: ignore[union-attr]
     rows = re.findall(r'name="row" value="(\d+)"', page)
     submit = f"{base}/submit?t={server.token}"
-    status, page = _request(submit, {"sha": sha, "row": rows[:-1]})
+    assert _request(submit, {"sha": sha, "row": rows}, origin="http://evil.example")[0] == 403
+    assert not out.exists()
+    status, page = _request(submit, {"sha": sha, "row": rows[:-1]}, origin=base)
     assert status == 422
     assert "not reviewed" in page
     assert not out.exists()
@@ -257,3 +262,30 @@ def test_page_is_local_token_protected_and_exports(tmp_path: Path, fixtures: Pat
     thread.join(30)
     assert out.is_file()
     assert Path(f"{out}.manifest.json").is_file()
+
+
+@pytest.mark.parametrize("failing", ["manifest", "audit", "state"])
+def test_a_failed_export_leaves_nothing_and_can_be_retried(
+    ready: tuple[JobStore, str, Path], monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    store, job_id, out = ready
+    _approve(store, job_id)
+
+    def boom(*_: object, **__: object) -> None:
+        raise OSError("synthetic failure")
+
+    with monkeypatch.context() as patch:
+        if failing == "manifest":
+            patch.setattr(review, "write_new_file", boom)
+        elif failing == "audit":
+            patch.setattr(store, "record_review_event", boom)
+        else:
+            patch.setattr(store, "advance_stage", boom)
+        with pytest.raises(review.ReviewRefused, match="nothing was exported"):
+            review.export_approved(store, job_id, out)
+    assert list(out.parent.glob("out.xlsx*")) == []
+    assert _state(store, job_id) is JobState.APPROVED
+
+    review.export_approved(store, job_id, out)
+    assert out.is_file()
+    assert _state(store, job_id) is JobState.EXPORTED
