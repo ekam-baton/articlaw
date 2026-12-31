@@ -91,7 +91,13 @@ def test_every_pair_matches_the_oracle_exactly() -> None:
             legal = (origin, target) in ORACLE or (
                 origin is S.FAILED
                 and failed_from is not None
-                and target is RETRY_ORACLE[failed_from]
+                and (
+                    target is RETRY_ORACLE[failed_from]
+                    # A FAILED EXTRACTED job with no committed payload may retry
+                    # from INGESTED; the job store verifies the absence of
+                    # artifacts before requesting that recovery.
+                    or (failed_from is S.EXTRACTED and target is S.INGESTED)
+                )
             )
             checked += 1
             if legal:
@@ -102,7 +108,13 @@ def test_every_pair_matches_the_oracle_exactly() -> None:
                 with pytest.raises(IllegalTransition):
                     transition(record, target, reason, "key-1")
     assert checked == 90 + 10 * len(FAILABLE)  # 9 non-FAILED origins x 10 + FAILED x origins x 10
-    expected = ORACLE | {(S.FAILED, RETRY_ORACLE[f]) for f in FAILABLE}
+    expected = (
+        ORACLE
+        | {(S.FAILED, RETRY_ORACLE[f]) for f in FAILABLE}
+        | {
+            (S.FAILED, S.INGESTED)  # the EXTRACTED-no-payload recovery
+        }
+    )
     assert accepted == expected
 
 
@@ -205,16 +217,20 @@ def test_retries_are_bounded_and_counted() -> None:
     assert step(failed, S.CANCELLED, keys(), "retries exhausted").state is S.CANCELLED
 
 
-def test_retry_goes_back_to_the_failed_state_only() -> None:
+def test_retry_goes_back_to_the_failed_state_with_extract_recovery() -> None:
     keys = Keys()
     record = drive(JobRecord(), [S.INGESTED, S.EXTRACTED], keys)
     failed = step(record, S.FAILED, keys(), "worker died")
     assert failed.failed_from is S.EXTRACTED
-    for wrong in (S.CREATED, S.INGESTED, S.VERIFIED, S.NEEDS_REVIEW, S.FAILED, S.EXPORTED):
+    # A FAILED EXTRACTED job with no committed payload may recover from INGESTED;
+    # the job store is responsible for checking that no payload/pages exist.
+    for wrong in (S.CREATED, S.VERIFIED, S.NEEDS_REVIEW, S.FAILED, S.EXPORTED):
         with pytest.raises(IllegalTransition):
             step(failed, wrong, keys(), "again" if wrong is S.FAILED else None)
     resumed = step(failed, S.EXTRACTED, keys())
     assert resumed.state is S.EXTRACTED and resumed.failed_from is None
+    recovered = step(failed, S.INGESTED, keys())
+    assert recovered.state is S.INGESTED and recovered.failed_from is None
 
 
 def test_failed_export_must_be_re_reviewed() -> None:
