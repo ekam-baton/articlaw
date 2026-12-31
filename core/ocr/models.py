@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
-from core.pdf.models import BBox
+from core.pdf.models import BBox, PageExtraction, SourceRef, Word
 
 EngineAvailability = Literal["INSTALLED", "MODEL_MISSING", "NOT_INSTALLED", "UNSUPPORTED"]
 _OcrOrigin = Literal["OCR"]
@@ -274,6 +274,120 @@ class OcrPageResult:
             warnings=tuple(str(w) for w in warnings_value),
             dpi=dpi_value,
         )
+
+
+def validate_ocr_result(
+    page: PageExtraction,
+    result: OcrPageResult,
+    engine_id: str,
+    engine_version: str,
+) -> None:
+    """Reject engine identity/geometry/box mistakes before they become accepted text.
+
+    Shared by the OCR pipeline and the bank parser so both paths apply the same
+    gate to an engine result.
+    """
+
+    if result.page_number != page.page_number:
+        raise OcrFailure(
+            "PAGE_MISMATCH",
+            page_number=page.page_number,
+            engine_id=engine_id,
+            detail=(
+                f"The engine returned page {result.page_number} for input page {page.page_number}."
+            ),
+        )
+    if result.engine_id != engine_id or result.engine_version != engine_version:
+        raise OcrFailure(
+            "MALFORMED",
+            page_number=page.page_number,
+            engine_id=engine_id,
+            detail="The engine returned a different engine identity.",
+        )
+    if (
+        not math.isclose(result.page_width, page.page_width, rel_tol=0.0, abs_tol=1e-9)
+        or not math.isclose(result.page_height, page.page_height, rel_tol=0.0, abs_tol=1e-9)
+        or result.page_units != page.page_units
+        or result.page_origin != ("pdf" if page.page_units == "points" else "image")
+    ):
+        raise OcrFailure(
+            "PAGE_MISMATCH",
+            page_number=page.page_number,
+            engine_id=engine_id,
+            detail="The engine returned page geometry that does not match the input page.",
+        )
+    if not result.text.strip() or not result.lines:
+        raise OcrFailure(
+            "EMPTY",
+            page_number=page.page_number,
+            engine_id=engine_id,
+            detail="The OCR engine returned an empty page result.",
+        )
+    tolerance = 1e-6 * max(1.0, page.page_width, page.page_height)
+    for line in result.lines:
+        if line.bbox.units != result.page_units or line.bbox.origin != result.page_origin:
+            raise OcrFailure(
+                "OUT_OF_PAGE_BOX",
+                page_number=page.page_number,
+                engine_id=engine_id,
+                detail="An OCR line box does not use the page units/origin.",
+            )
+        x0, y0, x1, y1 = line.bbox.to_float()
+        if (
+            x0 < -tolerance
+            or y0 < -tolerance
+            or x1 > page.page_width + tolerance
+            or y1 > page.page_height + tolerance
+        ):
+            raise OcrFailure(
+                "OUT_OF_PAGE_BOX",
+                page_number=page.page_number,
+                engine_id=engine_id,
+                detail="An OCR line box is outside the page.",
+            )
+
+
+def ocr_page_as_extraction(
+    page: PageExtraction,
+    result: OcrPageResult,
+    *,
+    input_sha256: str,
+    engine_id: str,
+    engine_version: str,
+) -> PageExtraction:
+    """Validate and convert one OCR result into a ``PageExtraction``."""
+
+    validate_ocr_result(page, result, engine_id, engine_version)
+    words = tuple(
+        Word(
+            text=line.text,
+            bbox=line.bbox,
+            confidence=line.confidence,
+            source=SourceRef(
+                input_sha256=input_sha256,
+                page=page.page_number,
+                origin="OCR",
+                engine=engine_id,
+                engine_version=engine_version,
+            ),
+        )
+        for line in result.lines
+    )
+    return PageExtraction(
+        page_number=page.page_number,
+        page_width=result.page_width,
+        page_height=result.page_height,
+        rotation=page.rotation,
+        words=words,
+        text=result.text,
+        decision="OCR",
+        reason_code="ocr_ok",
+        engine=engine_id,
+        engine_version=engine_version,
+        page_units=result.page_units,
+        image_area_ratio=page.image_area_ratio,
+        dpi=result.dpi,
+    )
 
 
 @runtime_checkable

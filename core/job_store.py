@@ -24,13 +24,8 @@ Privacy: raw idempotency keys are never stored, audited or logged (only domain-s
 values); reasons are a closed enumeration (the audit carries only a hash of the code); there is no
 free text. Error messages never echo keys, reasons or content.
 
-Approval: there is NO production path to APPROVED. ``advance_stage`` takes a worker stage, and the
-stage table has no entry for APPROVED. Real authenticated approval belongs to the review
-interface task (T-014); tests approve through ``tests/support/simulated_human.py``.
-
-Known limitations: actors are unauthenticated labels; one ``JobStore`` instance is not
-thread-safe (use one per thread or process); every audit append verifies the whole chain (O(size),
-by design of core/audit.py).
+Approval: no worker stage reaches APPROVED. The one path is ``approve_job``, which requires an
+audited completed review and is called only by ``core.review``. It does not authenticate the person.
 """
 
 from __future__ import annotations
@@ -43,7 +38,7 @@ import re
 import secrets
 import sqlite3
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -1072,6 +1067,55 @@ class JobStore:
                     "outcome": "failed",
                 }
             )
+
+    def record_review_event(
+        self,
+        job_id: str,
+        *,
+        action: str,
+        object_hashes: Mapping[str, str],
+        override_reason: str | None = None,
+    ) -> None:
+        """Audit one owner review or export action: hashes (and a screened reason) only.
+
+        No state change. The action is not ``job.*``, so reconciliation ignores it.
+        """
+        _check_job_id(job_id)
+        if action not in ("review.override", "review.completed", "export.written"):
+            raise InvalidJobRequest("not a review action")
+        with self._txn():
+            self._maintenance_check()
+            self._trusted_state(job_id)
+            event: dict[str, object] = {
+                "actor": "owner",
+                "action": action,
+                "job_id": job_id,
+                "object_hashes": dict(object_hashes),
+                "outcome": "ok",
+            }
+            if override_reason is not None:
+                event["override_reason"] = override_reason
+            self._audit.append(event)
+
+    def has_completed_review(self, job_id: str, review_sha256: str) -> bool:
+        """True when the audit log records a completed review of exactly this content."""
+        return any(
+            e.action == "review.completed"
+            and e.job_id == job_id
+            and e.object_hashes.get("review_sha256") == review_sha256
+            for e in self._audit.iter_entries().entries
+        )
+
+    def approve_job(self, job_id: str, *, review_sha256: str, key: str) -> JobView:
+        """NEEDS_REVIEW to APPROVED as ``owner``, only after ``review.completed`` for this content.
+
+        The review rules themselves are enforced by ``core.review.submit_review``, the only
+        production caller. There is no authentication: "owner" means whoever runs this process.
+        """
+        _check_job_id(job_id)
+        if not self.has_completed_review(job_id, review_sha256):
+            raise IllegalTransition("approval requires a completed review of this content")
+        return self._write(job_id, _check_key(key), S.APPROVED, None, "owner")
 
     def fail_job(self, job_id: str, reason: JobReason, *, key: str, actor: str) -> JobView:
         """Move a job to FAILED with ``stage_error`` or ``worker_interrupted``."""
