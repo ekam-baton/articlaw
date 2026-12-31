@@ -49,7 +49,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 from core.audit import GENESIS_HASH, AuditEntry, AuditLog, AuditSnapshot, canonical_bytes
 from core.ingest.errors import IngestStorageError
@@ -67,6 +67,11 @@ from core.state_machine import (
 )
 
 __all__ = [
+    "WorkerRunning",
+    "WorkerExclusion",
+    "StoreStatus",
+    "MaintenanceRefused",
+    "MaintenanceMode",
     "ConfirmationPending",
     "ConcurrentModification",
     "ACTORS",
@@ -129,6 +134,39 @@ class InputNotFound(JobStoreError):
 class InputUnavailable(JobStoreError):
     """The input is recorded but its staged file is missing or no longer matches the record.
     ``ingest_pdf`` with the same bytes republishes it."""
+
+
+class MaintenanceMode(JobStoreError):
+    """Maintenance is active: nothing may be written until it is exited."""
+
+
+class MaintenanceRefused(JobStoreError):
+    """Maintenance cannot be entered or exited in the current state."""
+
+
+class WorkerRunning(MaintenanceRefused):
+    """The worker lock is held, so a worker is running."""
+
+
+class WorkerExclusion(Protocol):
+    """The single-worker lock, as maintenance needs it (T-006B)."""
+
+    def acquire(self) -> bool:
+        """Take the lock without waiting; False when someone else holds it."""
+
+    def release(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class StoreStatus:
+    """Read-only counts and hashes. No document content."""
+
+    schema_version: int
+    head: str
+    pending_operations: int
+    unconfirmed_rows: int
+    maintenance_active: bool
+    worker_lock_held: bool | None  # best effort; None when no lock was given
 
 
 class StaleBase(JobStoreError):
@@ -776,7 +814,60 @@ class JobStore:
         return _timestamp(self._clock())
 
     def _maintenance_check(self) -> None:
-        """Step 2 of the writer order. Empty in T-006A; T-006B fills it (maintenance mode)."""
+        """Step 2 of the writer order: inside the write lock, refuse during maintenance."""
+        if self.maintenance_active():
+            raise MaintenanceMode("maintenance is active")
+
+    # ------------------------------------------------------------------ maintenance
+
+    def maintenance_active(self) -> bool:
+        return self._conn.execute("SELECT 1 FROM maintenance").fetchone() is not None
+
+    def _count(self, sql: str) -> int:
+        return int(self._conn.execute(sql).fetchone()[0])
+
+    def enter_maintenance(self, lock: WorkerExclusion) -> None:
+        """Block every write. Needs the worker lock and no unfinished operation."""
+        if not lock.acquire():
+            raise WorkerRunning("a worker is running")
+        try:
+            with self._txn():
+                if self.maintenance_active():
+                    raise MaintenanceRefused("maintenance is already active")
+                if self._count("SELECT COUNT(*) FROM pending_ops") or self._count(
+                    "SELECT COUNT(*) FROM job_transitions WHERE conf_state = 0"
+                ):
+                    raise MaintenanceRefused("unfinished operations: reconcile first")
+                self._conn.execute(
+                    "INSERT INTO maintenance (id, entered_at) VALUES (1, ?)", (self._now(),)
+                )
+        finally:
+            lock.release()
+
+    def exit_maintenance(self) -> None:
+        """The one write allowed during maintenance. Touches no job data, audits nothing."""
+        with self._txn():
+            if not self.maintenance_active():
+                raise MaintenanceRefused("maintenance is not active")
+            self._conn.execute("DELETE FROM maintenance")
+
+    def status(self, lock: WorkerExclusion | None = None) -> StoreStatus:
+        held: bool | None = None
+        if lock is not None:
+            held = not lock.acquire()
+            if not held:
+                lock.release()
+        with self._read_txn():
+            return StoreStatus(
+                schema_version=self._count("SELECT MAX(version) FROM schema_migrations"),
+                head=self.head(),
+                pending_operations=self._count("SELECT COUNT(*) FROM pending_ops"),
+                unconfirmed_rows=self._count(
+                    "SELECT COUNT(*) FROM job_transitions WHERE conf_state = 0"
+                ),
+                maintenance_active=self.maintenance_active(),
+                worker_lock_held=held,
+            )
 
     # ------------------------------------------------------------------ reads
 
@@ -1360,7 +1451,7 @@ class JobStore:
         deferred: Exception | None = None
         n = 0
         with self._txn():
-            self._maintenance_check()  # step 2: empty in T-006A
+            self._maintenance_check()  # step 2
             now = self._now()  # clock read once, while the write lock is held
             pending = self._conn.execute(
                 "SELECT base FROM pending_ops WHERE intent = ?", (intent,)
@@ -1881,6 +1972,7 @@ class JobStore:
 
     def _confirm_in_txn(self, job_id: str, n: int) -> bool:
         """Append ``job.store.committed`` once and set ``conf_state = 1``. True if it changed."""
+        self._maintenance_check()
         row = self._conn.execute(
             "SELECT conf_state, audit_entry_hash FROM job_transitions WHERE job_id = ? AND n = ?",
             (job_id, n),

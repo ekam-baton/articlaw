@@ -204,6 +204,16 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
             "CREATE INDEX job_ocr_failures_job_idx ON job_ocr_failures(job_id, created_at DESC)",
         ),
     ),
+    Migration(
+        version=5,
+        name="maintenance",
+        statements=(
+            """CREATE TABLE maintenance (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                entered_at TEXT NOT NULL
+            )""",
+        ),
+    ),
 )
 
 

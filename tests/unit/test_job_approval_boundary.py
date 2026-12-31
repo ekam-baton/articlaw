@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -53,11 +54,13 @@ def test_stage_enum_has_no_approval_stage() -> None:
 
 
 def test_no_worker_lock_or_thread_code() -> None:
-    forbidden = ("threading.Thread", "heartbeat", "lease", "fencing", "filelock", "multiprocessing")
+    forbidden = ("threading.Thread", "heartbeat", "fencing", "filelock", "multiprocessing")
     for name in JOB_MODULES:
         text = (CORE / name).read_text("utf-8").lower()
         for word in forbidden:
             assert word.lower() not in text, (name, word)
+        # Lease code was removed from scope (O-13); "release" of the worker lock is not it.
+        assert not re.search(r"(?<![a-z])lease", text), name
 
 
 def test_advance_stage_rejects_an_approval_attempt(tmp_path: Path) -> None:
